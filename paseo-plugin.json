@@ -1,0 +1,15 @@
+{
+  "id": "archived-session-cleanup",
+  "name": "Archived session cleanup",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.15.0"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev"
+    ]
+  ]
+}

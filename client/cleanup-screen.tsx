@@ -1,0 +1,488 @@
+import {
+  type PluginSurfaceProps,
+  usePaseo,
+  useRpc,
+} from "@getpaseo/plugin/client";
+import {
+  SettingsAction,
+  SettingsCard,
+  SettingsRow,
+  SettingsSection,
+  ScrollView,
+} from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Pressable, View } from "react-native";
+
+import {
+  cleanupArchivedSessions,
+  listArchivedSessions,
+  type ArchivedSessionItem,
+  type CleanupResult,
+  unarchiveArchivedSessions,
+  type UnarchiveResult,
+} from "../shared/contracts";
+
+export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
+  const list = useRpc(listArchivedSessions);
+  const cleanup = useRpc(cleanupArchivedSessions);
+  const unarchive = useRpc(unarchiveArchivedSessions);
+  const paseo = usePaseo();
+  const toast = useToast();
+  const [items, setItems] = useState<ArchivedSessionItem[]>([]);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [results, setResults] = useState<CleanupResult[]>([]);
+  const [unarchiveResults, setUnarchiveResults] = useState<UnarchiveResult[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [confirming, setConfirming] = useState<string | "batch" | null>(null);
+  const loadGeneration = useRef(0);
+
+  const load = useCallback(async (showLoading = true) => {
+    const generation = ++loadGeneration.current;
+    if (showLoading) setLoading(true);
+    try {
+      const response = await list({});
+      if (generation !== loadGeneration.current) return;
+      setItems(response.items);
+      setUnarchiveResults([]);
+      setSelected((current) => {
+        const available = new Set(response.items.map((item) => item.agentId));
+        return new Set([...current].filter((id) => available.has(id)));
+      });
+    } catch (error) {
+      if (generation !== loadGeneration.current) return;
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (generation === loadGeneration.current && showLoading) setLoading(false);
+    }
+  }, [list, toast]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    const lifetime = new AbortController();
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let receivedSnapshot = false;
+    let releaseSubscription = () => {};
+    const refresh = () => {
+      if (lifetime.signal.aborted) return;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
+        void load(false);
+      }, 150);
+    };
+
+    void paseo.agents
+      .list({
+        filter: { includeArchived: true },
+        subscribe: {},
+        signal: lifetime.signal,
+      })
+      .then(({ subscription }) => {
+        releaseSubscription = () => void subscription.release();
+        subscription.subscribe({
+          snapshot: () => {
+            if (receivedSnapshot) refresh();
+            receivedSnapshot = true;
+          },
+          update: refresh,
+        });
+      })
+      .catch((error) => {
+        if (!lifetime.signal.aborted) {
+          console.error("Archived session observation failed", error);
+        }
+      });
+
+    return () => {
+      lifetime.abort();
+      if (refreshTimer) clearTimeout(refreshTimer);
+      releaseSubscription();
+    };
+  }, [load, paseo]);
+
+  const styles = useMemo(
+    () => ({
+      controls: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 10,
+      },
+      iconButton: {
+        width: layout.compact ? 44 : 36,
+        height: layout.compact ? 44 : 36,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+      },
+      iconButtonPressed: {
+        opacity: 0.7,
+      },
+      selectionRow: {
+        flexDirection: "row" as const,
+        alignItems: "stretch" as const,
+        backgroundColor: theme.colors.surface1,
+      },
+      checkboxColumn: {
+        width: layout.compact ? 44 : 40,
+        alignItems: "center" as const,
+        paddingTop: layout.compact ? 16 : 14,
+        paddingLeft: 8,
+      },
+      settingsContent: {
+        flex: 1,
+        minWidth: 0,
+      },
+      headerActions: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        gap: 6,
+      },
+      headerIconButton: {
+        width: layout.compact ? 36 : 32,
+        height: layout.compact ? 36 : 32,
+        alignItems: "center" as const,
+        justifyContent: "center" as const,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+      },
+      screen: {
+        flex: 1,
+        minHeight: 0,
+      },
+      screenContent: {
+        flexGrow: 1,
+      },
+    }),
+    [layout.compact, theme.colors.surface1, theme.colors.surface2],
+  );
+
+  const toggle = useCallback((agentId: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(agentId)) next.delete(agentId);
+      else next.add(agentId);
+      return next;
+    });
+  }, []);
+
+  const allSelected = items.length > 0 && selected.size === items.length;
+  const someSelected = selected.size > 0 && !allSelected;
+  const toggleAll = useCallback(() => {
+    setSelected((current) => {
+      if (items.length > 0 && current.size === items.length) return new Set();
+      return new Set(items.map((item) => item.agentId));
+    });
+  }, [items]);
+
+  const runCleanup = useCallback(
+    async (agentIds: string[]) => {
+      if (agentIds.length === 0) return;
+      setBusy(true);
+      try {
+        const response = await cleanup({ agentIds });
+        setResults(response.results);
+        const failures = response.results.filter((result) => result.status !== "deleted");
+        if (failures.length > 0) {
+          toast.error(failures[0]?.error ?? "Some sessions could not be deleted");
+        } else {
+          toast.show("Archived sessions deleted", { variant: "success" });
+        }
+        setSelected(new Set());
+        setConfirming(null);
+        await load();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [cleanup, load, toast],
+  );
+
+  const resultByAgentId = useMemo(
+    () => new Map(results.map((result) => [result.agentId, result])),
+    [results],
+  );
+
+  const unarchiveResultByAgentId = useMemo(
+    () => new Map(unarchiveResults.map((result) => [result.agentId, result])),
+    [unarchiveResults],
+  );
+
+  const runUnarchive = useCallback(
+    async (agentIds: string[]) => {
+      if (agentIds.length === 0) return;
+      setBusy(true);
+      try {
+        const response = await unarchive({ agentIds });
+        setUnarchiveResults(response.results);
+        const failure = response.results.find((result) => result.status !== "unarchived");
+        if (failure) {
+          toast.error(failure.error ?? "Failed to restore archived session");
+        } else {
+          toast.show("Session restored", { variant: "success" });
+        }
+        await load();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [load, toast, unarchive],
+  );
+
+  let sessionContent;
+  if (loading) {
+    sessionContent = (
+      <SettingsCard>
+        <SettingsRow label="Loading archived sessions...">
+          <ActivityIndicator color={theme.colors.accent} />
+        </SettingsRow>
+      </SettingsCard>
+    );
+  } else if (items.length === 0) {
+    sessionContent = (
+      <SettingsCard>
+        <SettingsRow
+          label="No archived sessions"
+          hint="Archive an agent, then refresh this settings screen."
+        />
+      </SettingsCard>
+    );
+  } else {
+    sessionContent = (
+      <SettingsCard>
+        <View style={styles.selectionRow}>
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityState={{
+              checked: allSelected ? true : someSelected ? "mixed" : false,
+            }}
+            accessibilityLabel={allSelected ? "Unselect all archived sessions" : "Select all archived sessions"}
+            disabled={busy}
+            hitSlop={8}
+            onPress={toggleAll}
+            style={({ pressed }) => [
+              styles.checkboxColumn,
+              pressed && styles.iconButtonPressed,
+            ]}
+          >
+            <Icon
+              name={allSelected ? "CheckSquare2" : someSelected ? "MinusSquare" : "Square"}
+              size={layout.compact ? 22 : 20}
+              color={
+                allSelected || someSelected
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted
+              }
+            />
+          </Pressable>
+          <View style={styles.settingsContent}>
+            <SettingsRow
+              label={allSelected ? "Unselect all" : "Select all"}
+              hint={`${selected.size} of ${items.length} selected`}
+            />
+          </View>
+        </View>
+        {items.flatMap((item) => {
+          const result = resultByAgentId.get(item.agentId);
+          const unarchiveResult = unarchiveResultByAgentId.get(item.agentId);
+          const isConfirming = confirming === item.agentId;
+          const rows = [
+            <View key={`session-${item.agentId}`} style={styles.selectionRow}>
+              <Pressable
+                accessibilityRole="checkbox"
+                accessibilityState={{ checked: selected.has(item.agentId) }}
+                accessibilityLabel={`Select ${
+                  item.title?.trim() || item.agentId
+                } for cleanup`}
+                disabled={busy}
+                hitSlop={8}
+                onPress={() => toggle(item.agentId)}
+                style={({ pressed }) => [
+                  styles.checkboxColumn,
+                  pressed && styles.iconButtonPressed,
+                ]}
+              >
+                <Icon
+                  name={selected.has(item.agentId) ? "CheckSquare2" : "Square"}
+                  size={layout.compact ? 22 : 20}
+                  color={
+                    selected.has(item.agentId)
+                      ? theme.colors.accent
+                      : theme.colors.foregroundMuted
+                  }
+                />
+              </Pressable>
+              <View style={styles.settingsContent}>
+                <SettingsRow
+                  label={item.title?.trim() || item.agentId}
+                  hint={[item.provider, item.cwd, `Archived ${item.archivedAt}`].join("\n")}
+                  error={
+                    result && result.status !== "deleted"
+                      ? result.error ?? result.status
+                      : unarchiveResult?.status === "failed"
+                        ? unarchiveResult.error ?? "failed"
+                        : null
+                  }
+                  testID={`archived-session-${item.agentId}`}
+                >
+                  <View style={styles.controls}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Unarchive ${item.title?.trim() || item.agentId}`}
+                      disabled={busy}
+                      hitSlop={8}
+                      onPress={() => void runUnarchive([item.agentId])}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        pressed && styles.iconButtonPressed,
+                      ]}
+                    >
+                      <Icon
+                        name="ArchiveRestore"
+                        size={layout.compact ? 20 : 18}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Delete ${item.title?.trim() || item.agentId}`}
+                      disabled={busy}
+                      hitSlop={8}
+                      onPress={() => setConfirming(item.agentId)}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        pressed && styles.iconButtonPressed,
+                      ]}
+                    >
+                      <Icon
+                        name="Trash2"
+                        size={layout.compact ? 20 : 18}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                  </View>
+                </SettingsRow>
+              </View>
+            </View>,
+          ];
+          if (isConfirming) {
+            rows.push(
+              <SettingsAction
+                key={`confirm-${item.agentId}`}
+                label="Confirm deletion"
+                hint="Delete this provider session and its Paseo record. Working directories are kept."
+                actionLabel="Delete"
+                onPress={() => void runCleanup([item.agentId])}
+                disabled={busy}
+              />,
+              <SettingsAction
+                key={`cancel-${item.agentId}`}
+                label="Keep this session"
+                actionLabel="Cancel"
+                onPress={() => setConfirming(null)}
+                disabled={busy}
+              />,
+            );
+          }
+          return rows;
+        })}
+      </SettingsCard>
+    );
+  }
+
+  return (
+    <ScrollView
+      testID="archived-session-scroll"
+      style={styles.screen}
+      contentContainerStyle={styles.screenContent}
+      contentInsetAdjustmentBehavior="automatic"
+      keyboardShouldPersistTaps="handled"
+      nestedScrollEnabled
+    >
+      <SettingsCard>
+        <SettingsRow
+          testID="archived-session-host"
+          label={host.label || host.id}
+          hint="归档清理 v0.1.4 · 仅显示和操作此主机的会话"
+        />
+      </SettingsCard>
+      <SettingsSection
+        title="Sessions"
+        info="Provider session data is deleted first. Paseo records are kept when provider deletion fails. Working directories are never removed."
+        trailing={
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Refresh archived sessions"
+              disabled={loading || busy}
+              hitSlop={8}
+              onPress={() => void load()}
+              style={({ pressed }) => [
+                styles.headerIconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={layout.compact ? 20 : 18}
+                color={loading || busy ? theme.colors.foregroundMuted : theme.colors.foreground}
+              />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Delete selected archived sessions"
+              disabled={selected.size === 0 || busy}
+              hitSlop={8}
+              onPress={() => setConfirming("batch")}
+              style={({ pressed }) => [
+                styles.headerIconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+            >
+              <Icon
+                name="Trash2"
+                size={layout.compact ? 20 : 18}
+                color={
+                  selected.size > 0 && !busy
+                    ? theme.colors.statusDanger
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+          </View>
+        }
+      >
+        {confirming === "batch" ? (
+          <SettingsCard>
+            <SettingsAction
+              label="Confirm batch deletion"
+              hint={`Permanently delete ${selected.size} selected session${
+                selected.size === 1 ? "" : "s"
+              }.`}
+              actionLabel="Delete"
+              onPress={() => void runCleanup([...selected])}
+              disabled={busy}
+            />
+            <SettingsAction
+              label="Keep selected sessions"
+              actionLabel="Cancel"
+              onPress={() => setConfirming(null)}
+              disabled={busy}
+            />
+          </SettingsCard>
+        ) : null}
+
+        {sessionContent}
+      </SettingsSection>
+    </ScrollView>
+  );
+}
