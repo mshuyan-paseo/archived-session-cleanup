@@ -7,19 +7,20 @@ export function resolveCommand(
   platform: NodeJS.Platform = process.platform,
   exists: (candidate: string) => boolean = existsSync,
 ): string {
-  if (path.isAbsolute(command) || command.includes("/") || command.includes("\\")) {
+  const platformPath = platform === "win32" ? path.win32 : path.posix;
+  if (platformPath.isAbsolute(command) || command.includes("/") || command.includes("\\")) {
     return command;
   }
 
   const directories = [
-    ...(env.PATH ?? "").split(path.delimiter).filter(Boolean),
-    ...(env.APPDATA ? [path.join(env.APPDATA, "npm")] : []),
+    ...(env.PATH ?? "").split(platformPath.delimiter).filter(Boolean),
+    ...(env.APPDATA ? [platformPath.join(env.APPDATA, "npm")] : []),
   ];
   const extensions = platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
 
   for (const directory of directories) {
     for (const extension of extensions) {
-      const candidate = path.join(directory, `${command}${extension}`);
+      const candidate = platformPath.join(directory, `${command}${extension}`);
       if (exists(candidate)) return candidate;
     }
   }

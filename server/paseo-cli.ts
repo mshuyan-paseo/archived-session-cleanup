@@ -23,8 +23,9 @@ export function resolvePaseoCli(options: ResolvePaseoCliOptions = {}): string {
   const configured = env.PASEO_CLI_PATH?.trim();
   if (configured) return configured;
 
-  const resourcesRoot = path.join(path.dirname(execPath), "resources", "bin");
-  const bundled = path.join(resourcesRoot, platform === "win32" ? "paseo.cmd" : "paseo");
+  const platformPath = platform === "win32" ? path.win32 : path.posix;
+  const resourcesRoot = platformPath.join(platformPath.dirname(execPath), "resources", "bin");
+  const bundled = platformPath.join(resourcesRoot, platform === "win32" ? "paseo.cmd" : "paseo");
   if (exists(bundled)) return bundled;
 
   return resolveCommand("paseo", env, platform, exists);
