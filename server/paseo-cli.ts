@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 
+import { resolveCommand } from "./command-resolution";
 import { runCommandWithDefault, type RunCommand } from "./run-command";
+import { assertSafeId } from "./safe-id";
 
 export type { RunCommand } from "./run-command";
 
@@ -25,7 +27,7 @@ export function resolvePaseoCli(options: ResolvePaseoCliOptions = {}): string {
   const bundled = path.join(resourcesRoot, platform === "win32" ? "paseo.cmd" : "paseo");
   if (exists(bundled)) return bundled;
 
-  return "paseo";
+  return resolveCommand("paseo", env, platform, exists);
 }
 
 export interface DeletePaseoAgentDependencies {
@@ -49,7 +51,7 @@ export async function deletePaseoAgent(
       platform: dependencies.platform,
       exists: dependencies.exists,
     });
-  await runCommandWithDefault(dependencies.runCommand, command, ["agent", "delete", agentId], {
+  await runCommandWithDefault(dependencies.runCommand, command, ["agent", "delete", assertSafeId(agentId, "Paseo agent")], {
     env: dependencies.env,
   });
 }
@@ -75,7 +77,7 @@ export async function reloadPaseoAgent(
       platform: dependencies.platform,
       exists: dependencies.exists,
     });
-  await runCommandWithDefault(dependencies.runCommand, command, ["agent", "reload", agentId], {
+  await runCommandWithDefault(dependencies.runCommand, command, ["agent", "reload", assertSafeId(agentId, "Paseo agent")], {
     env: dependencies.env,
   });
 }

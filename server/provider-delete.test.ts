@@ -121,4 +121,43 @@ describe("deleteProviderSession", () => {
       await rm(configDir, { recursive: true, force: true });
     }
   });
+
+  test("refuses unsafe session IDs before touching the CLI or filesystem", async () => {
+    const configDir = await mkdtemp(path.join(tmpdir(), "paseo-plugin-claude-"));
+    const cwd = "/tmp/paseo-plugin-project";
+    const projectDir = path.join(configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+    const sibling = path.join(configDir, "projects", "keep.jsonl");
+    const calls: string[][] = [];
+    const runCommand: RunCommand = async (_command, args) => {
+      calls.push(args);
+      return { stdout: "", stderr: "" };
+    };
+    const record = (provider: string, sessionId: string, nativeHandle?: string) => ({
+      id: "agent-1",
+      provider,
+      cwd,
+      archivedAt: "2026-10-22T00:00:00.000Z",
+      persistence: { provider, sessionId, ...(nativeHandle ? { nativeHandle } : {}) },
+    });
+
+    try {
+      await mkdir(projectDir, { recursive: true });
+      await writeFile(sibling, "{}\n", "utf8");
+
+      await expect(
+        deleteProviderSession(record("claude", "../keep"), { env: { CLAUDE_CONFIG_DIR: configDir } }),
+      ).rejects.toThrow(/Refusing unsafe Claude session ID/);
+      await expect(deleteProviderSession(record("codex", "ok", "--all"), { runCommand })).rejects.toThrow(
+        /Refusing unsafe Codex thread ID/,
+      );
+      await expect(deleteProviderSession(record("opencode", "ses 1 & x"), { runCommand })).rejects.toThrow(
+        /Refusing unsafe OpenCode session ID/,
+      );
+
+      expect(calls).toEqual([]);
+      await expect(access(sibling)).resolves.toBeUndefined();
+    } finally {
+      await rm(configDir, { recursive: true, force: true });
+    }
+  });
 });

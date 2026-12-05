@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import {
   deletePaseoAgent,
+  reloadPaseoAgent,
   resolvePaseoCli,
   type RunCommand,
 } from "./paseo-cli";
@@ -41,5 +42,21 @@ describe("deletePaseoAgent", () => {
     await deletePaseoAgent("agent-1", { runCommand, command: "paseo" });
 
     expect(calls).toEqual([{ command: "paseo", args: ["agent", "delete", "agent-1"] }]);
+  });
+
+  test("refuses unsafe agent IDs without running the CLI", async () => {
+    const calls: string[][] = [];
+    const runCommand: RunCommand = async (_command, args) => {
+      calls.push(args);
+      return { stdout: "", stderr: "" };
+    };
+
+    await expect(deletePaseoAgent("--all", { runCommand, command: "paseo" })).rejects.toThrow(
+      /Refusing unsafe Paseo agent ID/,
+    );
+    await expect(reloadPaseoAgent("a b", { runCommand, command: "paseo" })).rejects.toThrow(
+      /Refusing unsafe Paseo agent ID/,
+    );
+    expect(calls).toEqual([]);
   });
 });

@@ -6,6 +6,7 @@ import path from "node:path";
 import type { ArchivedAgentRecord } from "./cleanup";
 import { resolveCommand } from "./command-resolution";
 import { runCommandWithDefault, type CommandResult, type RunCommand } from "./run-command";
+import { assertSafeId } from "./safe-id";
 
 export type { RunCommand } from "./run-command";
 
@@ -24,7 +25,7 @@ export async function deleteProviderSession(
   try {
     switch (record.provider) {
       case "codex": {
-        const threadId = persistence.nativeHandle ?? persistence.sessionId;
+        const threadId = assertSafeId(persistence.nativeHandle ?? persistence.sessionId, "Codex thread");
         await runCommand(
           dependencies,
           "codex",
@@ -34,7 +35,7 @@ export async function deleteProviderSession(
         return "deleted";
       }
       case "opencode": {
-        const args = ["session", "delete", persistence.sessionId];
+        const args = ["session", "delete", assertSafeId(persistence.sessionId, "OpenCode session")];
         if (await openCodeSupportsStandalone(dependencies, record.cwd))
           args.push("--standalone");
         await runCommand(
@@ -46,7 +47,11 @@ export async function deleteProviderSession(
         return "deleted";
       }
       case "claude":
-        await deleteClaudeSession(record, persistence.sessionId, dependencies.env ?? process.env);
+        await deleteClaudeSession(
+          record,
+          assertSafeId(persistence.sessionId, "Claude session"),
+          dependencies.env ?? process.env,
+        );
         return "deleted";
       default:
         return "unsupported";
