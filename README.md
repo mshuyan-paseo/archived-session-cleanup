@@ -241,10 +241,10 @@ cross-host child reclaim and Paseo-config provider executable resolution.
 runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;
 no production `~/.paseo`, `~/.dsh`, `~/.gemini` or Devin data is touched.
 
-2026-12-09 (v0.3.3 maintenance): moved the last deprecated
-`@getpaseo/plugin/client/react-native` import to `@getpaseo/plugin/client/ui`
-(the old entry only re-exported the UI module and is scheduled for removal), so
-every client surface imports from the supported entry. The SDK moved to
+2026-12-09 (v0.3.3 maintenance): moved the last deprecated React Native client
+compatibility import to the supported `client/ui` entry (the old alias only
+re-exported the UI module and is scheduled for removal), so every client surface
+imports from the supported entry. The SDK moved to
 `@getpaseo/plugin@0.20.3` / `@getpaseo/client@0.20.3` and
 `requirements.paseo` to `>=0.20.3`; compatibility tests now accept
 0.20.3/0.21.0/1.0.0 and reject 0.20.2 and older. The archived-cleanup screen
