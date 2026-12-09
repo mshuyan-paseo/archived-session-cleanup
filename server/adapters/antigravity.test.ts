@@ -68,7 +68,6 @@ describe("antigravityAdapter", () => {
     expect(antigravityAdapter.matches("antigravity-forms")).toBe(true);
     expect(antigravityAdapter.matches("codex")).toBe(false);
     expect(antigravityAdapter.capabilities).toEqual({
-      softArchive: false,
       hardDelete: true,
       detectEphemeral: true,
     });
@@ -183,18 +182,21 @@ describe("antigravityAdapter", () => {
     insert.run(nonZero, 3);
     db.close();
 
-    const items = await antigravityAdapter.scanEphemeralOrphans!({
+    const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
       activeNativeSessionIds: new Set([zeroOwned]),
     });
-    expect(items).toEqual([
-      {
-        provider: "antigravity",
-        nativeSessionId: zeroOrphan,
-        reason: "zero_step_conversation",
-        detail: null,
-      },
-    ]);
+    expect(result).toEqual({
+      items: [
+        {
+          provider: "antigravity",
+          nativeSessionId: zeroOrphan,
+          reason: "zero_step_conversation",
+          detail: null,
+        },
+      ],
+      warnings: [],
+    });
   });
 
   test("scan ignores SQLite tombstone rows whose conversation file is already deleted", async () => {
@@ -213,25 +215,56 @@ describe("antigravityAdapter", () => {
     insert.run(tombstone, 0);
     db.close();
 
-    const items = await antigravityAdapter.scanEphemeralOrphans!({
+    const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
       activeNativeSessionIds: new Set(),
     });
-    expect(items).toEqual([
-      {
-        provider: "antigravity",
-        nativeSessionId: realOrphan,
-        reason: "zero_step_conversation",
-        detail: null,
-      },
-    ]);
+    expect(result).toEqual({
+      items: [
+        {
+          provider: "antigravity",
+          nativeSessionId: realOrphan,
+          reason: "zero_step_conversation",
+          detail: null,
+        },
+      ],
+      warnings: [],
+    });
   });
 
-  test("scan returns empty when the database is missing", async () => {
-    const items = await antigravityAdapter.scanEphemeralOrphans!({
+  test("scan returns a clean empty result when the database is missing", async () => {
+    const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
       activeNativeSessionIds: new Set(),
     });
-    expect(items).toEqual([]);
+    expect(result).toEqual({ items: [], warnings: [] });
+  });
+
+  test("an existing but corrupt database surfaces a warning instead of silence", async () => {
+    const dbDir = path.join(root, ".gemini", "antigravity-cli");
+    await mkdir(dbDir, { recursive: true });
+    await writeFile(path.join(dbDir, "conversation_summaries.db"), "this is not a sqlite file");
+    const result = await antigravityAdapter.scanEphemeralOrphans!({
+      home: root,
+      activeNativeSessionIds: new Set(),
+    });
+    expect(result.items).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("antigravity conversation scan failed");
+  });
+
+  test("an existing database with a changed schema surfaces a warning", async () => {
+    const dbDir = path.join(root, ".gemini", "antigravity-cli");
+    await mkdir(dbDir, { recursive: true });
+    const db = await openFixtureDb(path.join(dbDir, "conversation_summaries.db"));
+    db.exec("CREATE TABLE unrelated_table (x TEXT)");
+    db.close();
+    const result = await antigravityAdapter.scanEphemeralOrphans!({
+      home: root,
+      activeNativeSessionIds: new Set(),
+    });
+    expect(result.items).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("antigravity conversation scan failed");
   });
 });

@@ -1,36 +1,24 @@
-import {
-  cleanupArchivedAgent,
-  type ArchivedAgentRecord,
-} from "./cleanup";
-import { deletePaseoAgent, reloadPaseoAgent, type RunCommand } from "./paseo-cli";
+/**
+ * Archived-session RPC services (task G module 5).
+ *
+ * Every read goes through `gateway.listAgents(paseo)` (official SDK, full
+ * pagination) — no direct disk reads. Deletion goes through
+ * `gateway.deleteAgent`, which resolves only after the daemon's `agent_deleted`
+ * ack, so the former 3s/100ms disk-polling existence check is gone. Provider
+ * and native session ids are pre-extracted BEFORE deletion and carried in each
+ * result for the audit log.
+ */
+
+import type { PaseoApi } from "@getpaseo/client";
+
+import type { CleanupResult } from "../shared/contracts";
+import { extractNativeSessionId } from "./adapters/registry";
+import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
+import type { PaseoGateway } from "./paseo/gateway";
 import { deleteProviderSession } from "./provider-delete";
-import { readAgentRecords } from "./storage";
-import {
-  restorePaseoWorkspace,
-  type RestorePaseoWorkspaceDependencies,
-} from "./workspace-restore";
 
-interface UnarchivePaseoAgentDependencies {
-  readAgentRecords?: typeof readAgentRecords;
-  reloadPaseoAgent?: (agentId: string) => Promise<void>;
-  restorePaseoWorkspace?: (workspaceId: string) => Promise<void>;
-  workspaceRestoreDependencies?: RestorePaseoWorkspaceDependencies;
-}
-
-async function waitForPaseoRecordDeletion(
-  agentId: string,
-  readRecords: typeof readAgentRecords = readAgentRecords,
-) {
-  const deadline = Date.now() + 3000;
-  do {
-    if (!(await readRecords()).some((record) => record.id === agentId)) return false;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  } while (Date.now() < deadline);
-  return true;
-}
-
-export async function listArchivedSessions() {
-  const records = await readAgentRecords();
+export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGateway) {
+  const records = await gateway.listAgents(paseo);
   return records
     .filter((record) => record.archivedAt)
     .sort((left, right) => String(right.archivedAt).localeCompare(String(left.archivedAt)))
@@ -43,58 +31,66 @@ export async function listArchivedSessions() {
     }));
 }
 
-export interface CleanupSessionsOptions {
+export interface CleanupSessionsDependencies {
+  paseo: PaseoApi;
+  gateway: PaseoGateway;
+  /** Injectable for tests; defaults to the adapter registry facade. */
+  deleteProviderSession?: (
+    record: ArchivedAgentRecord,
+  ) => Promise<"deleted" | "missing" | "unsupported">;
   /**
-   * Called right after the provider session is confirmed deleted/missing and
-   * before the Paseo record deletion runs, so observers of `agent_deleted`
-   * already see the native deletion completed in the ledger.
+   * Registered right before `gateway.deleteAgent` so the observer never
+   * enqueues a residual for this plugin's own confirmed cleanup.
    */
-  onProviderDeleted?: (agentId: string) => Promise<void> | void;
+  suppressAgentDeletion?: (agentId: string) => void;
 }
 
 export async function cleanupArchivedSessions(
   agentIds: string[],
-  options: CleanupSessionsOptions = {},
-) {
-  const records = await readAgentRecords();
-  const results = [];
+  dependencies: CleanupSessionsDependencies,
+): Promise<CleanupResult[]> {
+  const { paseo, gateway } = dependencies;
+  const deleteProvider = dependencies.deleteProviderSession ?? deleteProviderSession;
+  const records = await gateway.listAgents(paseo);
+  const results: CleanupResult[] = [];
 
   for (const agentId of agentIds) {
     const record = records.find((candidate) => candidate.id === agentId);
     if (!record) {
       results.push({
         agentId,
-        status: "not_found" as const,
+        status: "not_found",
         providerDeleted: false,
         paseoDeleted: false,
         error: null,
+        provider: null,
+        nativeSessionId: null,
       });
       continue;
     }
     if (!record.archivedAt) {
       results.push({
         agentId,
-        status: "not_archived" as const,
+        status: "not_archived",
         providerDeleted: false,
         paseoDeleted: false,
         error: null,
+        provider: record.provider,
+        nativeSessionId: extractNativeSessionId(record),
       });
       continue;
     }
 
     const result = await cleanupArchivedAgent({
-      record: record as ArchivedAgentRecord,
+      record,
       allRecords: records,
       dependencies: {
-        deleteProviderSession: async (candidate) => {
-          const providerResult = await deleteProviderSession(candidate);
-          if (providerResult === "deleted" || providerResult === "missing") {
-            await options.onProviderDeleted?.(candidate.id);
-          }
-          return providerResult;
+        deleteProviderSession: deleteProvider,
+        deletePaseoAgent: async (id) => {
+          dependencies.suppressAgentDeletion?.(id);
+          // Resolves after the daemon's agent_deleted ack; no disk polling.
+          await gateway.deleteAgent(id);
         },
-        deletePaseoAgent: (id) => deletePaseoAgent(id),
-        paseoRecordExists: (id) => waitForPaseoRecordDeletion(id),
       },
     });
     results.push(result);
@@ -103,33 +99,37 @@ export async function cleanupArchivedSessions(
   return results;
 }
 
+export interface UnarchiveSessionsDependencies {
+  paseo: PaseoApi;
+  gateway: PaseoGateway;
+}
+
 export async function unarchiveArchivedSessions(
   agentIds: string[],
-  dependencies: UnarchivePaseoAgentDependencies = {},
+  dependencies: UnarchiveSessionsDependencies,
 ) {
-  const readRecords = dependencies.readAgentRecords ?? readAgentRecords;
-  const reloadAgent = dependencies.reloadPaseoAgent ?? reloadPaseoAgent;
-  const restoreWorkspace =
-    dependencies.restorePaseoWorkspace ??
-    ((workspaceId: string) =>
-      restorePaseoWorkspace(workspaceId, dependencies.workspaceRestoreDependencies));
-  const records = await readRecords();
+  const { paseo, gateway } = dependencies;
+  const records = await gateway.listAgents(paseo);
   const results = [];
 
   for (const agentId of agentIds) {
-    if (!records.some((candidate) => candidate.id === agentId)) {
+    const record = records.find((candidate) => candidate.id === agentId);
+    if (!record) {
       results.push({ agentId, status: "not_found" as const, error: null });
       continue;
     }
-    const record = records.find((candidate) => candidate.id === agentId)!;
 
     try {
       if (record.workspaceId) {
-        await restoreWorkspace(record.workspaceId);
+        await gateway.restoreWorkspace(record.workspaceId);
       }
-      await reloadAgent(agentId);
-      const refreshedRecords = await readRecords();
-      if (refreshedRecords.find((candidate) => candidate.id === agentId)?.archivedAt) {
+      // ref.reload(): the daemon refresh path clears the archived state and
+      // the gateway returns the freshly re-fetched snapshot.
+      const refreshed = await gateway.reloadAgent(paseo, agentId);
+      if (!refreshed) {
+        throw new Error("Paseo returned no snapshot after reload");
+      }
+      if (refreshed.archivedAt) {
         throw new Error("Paseo returned the session as archived");
       }
       results.push({ agentId, status: "unarchived" as const, error: null });

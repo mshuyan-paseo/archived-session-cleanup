@@ -1,17 +1,5 @@
-import { randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-  type FileHandle,
-} from "node:fs/promises";
+import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
@@ -21,24 +9,25 @@ import { assertSafeId } from "../safe-id";
 import { extractNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
-  EphemeralOrphanItem,
   EphemeralScanContext,
+  EphemeralScanResult,
   NativeTarget,
   ProviderLifecycleAdapter,
 } from "./types";
-import { isMissingSessionError, sleep } from "./util";
+import { isMissingSessionError } from "./util";
 
 /**
- * DSH keeps native sessions under `<home>/.dsh`. Soft-archive state lives in
- * `storages/workspace.json` (`global.archivedSessionIds`); transcripts live in
+ * DSH keeps native sessions under `<home>/.dsh`. Transcripts live in
  * `sessions/<project-slug>/<sessionDir>/session.v4.jsonl.zstd` and per-session
- * projections in `storages/session_projcache/sessions/`. Project slugs are opaque
- * directory names on disk — never derived from a record's cwd.
+ * projections in `storages/session_projcache/sessions/`. Project slugs are
+ * opaque directory names on disk — never derived from a record's cwd.
+ *
+ * Architecture convergence (task G, option A): the plugin no longer reads,
+ * writes or locks DSH's private `storages/workspace.json`. Native soft-archive
+ * state belongs to DSH itself; this adapter only deletes confirmed session
+ * directories/projections and scans read-only for header-only orphan shells.
  */
 
-const WORKSPACE_LOCK_NAME = "workspace.json.lock";
-const WORKSPACE_LOCK_RETRIES = 10;
-const WORKSPACE_LOCK_RETRY_DELAY_MS = 50;
 const SESSION_TRANSCRIPT_NAME = "session.v4.jsonl.zstd";
 /** Header-only shells compress to well under this; real transcripts never do. */
 const EPHEMERAL_SIZE_LIMIT_BYTES = 500;
@@ -61,22 +50,8 @@ const zstdDecompressSync = (
   zlib as unknown as { zstdDecompressSync?: (data: NodeJS.ArrayBufferView) => Buffer }
 ).zstdDecompressSync;
 
-/** Loose view of storages/workspace.json; every unknown field is preserved. */
-interface WorkspaceGlobal {
-  archivedSessionIds: string[];
-  [key: string]: unknown;
-}
-interface WorkspaceJson {
-  global: WorkspaceGlobal;
-  [key: string]: unknown;
-}
-
 function dshRoot(home: string | undefined): string {
   return path.join(home ?? homedir(), ".dsh");
-}
-
-function storagesDir(home: string | undefined): string {
-  return path.join(dshRoot(home), "storages");
 }
 
 function isFileMissing(error: unknown): boolean {
@@ -96,121 +71,6 @@ export function assertSafeDshSessionId(id: unknown): string {
     throw new Error(`Refusing unsafe DSH session ID shape: ${JSON.stringify(safe).slice(0, 80)}`);
   }
   return safe;
-}
-
-/** Every archive-array spelling of one session id (raw, prefixed, stripped). */
-function sessionIdVariants(id: string): string[] {
-  return [...new Set([id, `session-${id}`, id.replace(/^session-/, "")])];
-}
-
-async function acquireWorkspaceLock(storagesDirectory: string): Promise<FileHandle> {
-  const lockPath = path.join(storagesDirectory, WORKSPACE_LOCK_NAME);
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      // "wx" fails with EEXIST when another writer holds the lock.
-      return await open(lockPath, "wx");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (attempt >= WORKSPACE_LOCK_RETRIES) {
-        throw new Error(`Timed out acquiring DSH workspace.json lock: ${lockPath}`);
-      }
-      await sleep(WORKSPACE_LOCK_RETRY_DELAY_MS);
-    }
-  }
-}
-
-/**
- * Serialize workspace.json writers with an exclusive lock file. The lock is
- * always released in finally, even when the guarded action throws.
- */
-export async function withWorkspaceJsonLock<T>(
-  storagesDirectory: string,
-  action: () => Promise<T>,
-): Promise<T> {
-  await mkdir(storagesDirectory, { recursive: true });
-  const handle = await acquireWorkspaceLock(storagesDirectory);
-  const lockPath = path.join(storagesDirectory, WORKSPACE_LOCK_NAME);
-  try {
-    return await action();
-  } finally {
-    try {
-      await handle.close();
-    } catch {
-      // Best effort: releasing the lock file matters more than the handle.
-    }
-    try {
-      await unlink(lockPath);
-    } catch {
-      // A concurrent cleanup may already have removed it.
-    }
-  }
-}
-
-async function readWorkspaceJson(workspacePath: string): Promise<WorkspaceJson> {
-  let raw: string;
-  try {
-    raw = await readFile(workspacePath, "utf8");
-  } catch (error) {
-    if (isFileMissing(error)) return { global: { archivedSessionIds: [] } };
-    throw error;
-  }
-  const parsed: unknown = JSON.parse(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    // Never overwrite a workspace document we cannot understand.
-    throw new Error("DSH workspace.json is not a JSON object");
-  }
-  const doc = parsed as { global?: unknown; [key: string]: unknown };
-  const rawGlobal = doc.global;
-  const global: WorkspaceGlobal =
-    rawGlobal && typeof rawGlobal === "object" && !Array.isArray(rawGlobal)
-      ? (rawGlobal as WorkspaceGlobal)
-      : { archivedSessionIds: [] };
-  if (!Array.isArray(global.archivedSessionIds)) global.archivedSessionIds = [];
-  return { ...doc, global };
-}
-
-async function writeWorkspaceJsonAtomic(
-  workspacePath: string,
-  doc: WorkspaceJson,
-): Promise<void> {
-  const tmpPath = path.join(path.dirname(workspacePath), `workspace.json.${randomUUID()}.tmp`);
-  try {
-    await writeFile(tmpPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
-    await rename(tmpPath, workspacePath);
-  } catch (error) {
-    await unlink(tmpPath).catch(() => {});
-    throw error;
-  }
-}
-
-/**
- * Shared lock + read-modify-atomic-write for global.archivedSessionIds.
- * `mutate` returns the next array, or null to leave the file untouched
- * (idempotent no-op). All other document fields are preserved verbatim.
- */
-export async function updateWorkspaceJson(
-  storagesDirectory: string,
-  mutate: (archivedSessionIds: string[]) => string[] | null,
-): Promise<void> {
-  await withWorkspaceJsonLock(storagesDirectory, async () => {
-    const workspacePath = path.join(storagesDirectory, "workspace.json");
-    const doc = await readWorkspaceJson(workspacePath);
-    const current = doc.global.archivedSessionIds;
-    const next = mutate(current);
-    if (next === null) return;
-    doc.global.archivedSessionIds = next;
-    await writeWorkspaceJsonAtomic(workspacePath, doc);
-  });
-}
-
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    await stat(filePath);
-    return true;
-  } catch (error) {
-    if (isFileMissing(error)) return false;
-    throw error;
-  }
 }
 
 /**
@@ -281,60 +141,13 @@ async function removeProjcacheEntries(
   return removed;
 }
 
-/** DSH syncs soft-archive state and deletes transcripts, projcache and flags. */
+/** DSH deletes transcripts and projcache only; workspace.json is never touched. */
 export const dshAdapter: ProviderLifecycleAdapter = {
   id: "dsh",
   matches: (provider) => provider === "dsh" || provider === "dsh-managed",
-  capabilities: { softArchive: true, hardDelete: true, detectEphemeral: true },
+  capabilities: { hardDelete: true, detectEphemeral: true },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
-  },
-  async archiveNative(
-    target: NativeTarget,
-    dependencies: AdapterDependencies = {},
-  ): Promise<void> {
-    if (target.nativeSessionId === null) throw new Error("DSH archive requires a native session id");
-    const id = assertSafeDshSessionId(target.nativeSessionId);
-    await updateWorkspaceJson(storagesDir(dependencies.home), (ids) =>
-      // Never store two prefix spellings of the same session.
-      sessionIdVariants(id).some((variant) => ids.includes(variant)) ? null : [...ids, id],
-    );
-  },
-  async unarchiveNative(
-    target: NativeTarget,
-    dependencies: AdapterDependencies = {},
-  ): Promise<void> {
-    if (target.nativeSessionId === null) throw new Error("DSH unarchive requires a native session id");
-    const id = assertSafeDshSessionId(target.nativeSessionId);
-    const variants = new Set(sessionIdVariants(id));
-    await updateWorkspaceJson(storagesDir(dependencies.home), (ids) => {
-      const next = ids.filter((entry) => !variants.has(entry));
-      return next.length === ids.length ? null : next;
-    });
-  },
-  async listNativeArchivedIds(
-    dependencies: AdapterDependencies = {},
-  ): Promise<ReadonlySet<string>> {
-    const workspacePath = path.join(storagesDir(dependencies.home), "workspace.json");
-    let raw: string;
-    try {
-      raw = await readFile(workspacePath, "utf8");
-    } catch (error) {
-      if (isFileMissing(error)) return new Set<string>();
-      throw error;
-    }
-    const parsed: unknown = JSON.parse(raw);
-    const ids = new Set<string>();
-    const archived = (parsed as WorkspaceJson | null)?.global?.archivedSessionIds;
-    if (Array.isArray(archived)) {
-      for (const entry of archived) {
-        if (typeof entry !== "string") continue;
-        ids.add(entry);
-        // The audit compares against unwrapped UUIDs too.
-        if (entry.startsWith("session-")) ids.add(entry.slice("session-".length));
-      }
-    }
-    return ids;
   },
   async deleteNative(
     target: NativeTarget,
@@ -350,34 +163,32 @@ export const dshAdapter: ProviderLifecycleAdapter = {
           path.join(root, "storages", "session_projcache", "sessions"),
           candidates,
         )) || removed;
-      const workspacePath = path.join(storagesDir(dependencies.home), "workspace.json");
-      if (await fileExists(workspacePath)) {
-        const variants = new Set(sessionIdVariants(id));
-        await updateWorkspaceJson(storagesDir(dependencies.home), (ids) => {
-          const next = ids.filter((entry) => !variants.has(entry));
-          if (next.length === ids.length) return null;
-          removed = true;
-          return next;
-        });
-      }
       return removed ? "deleted" : "missing";
     } catch (error) {
       if (isMissingSessionError(error)) return "missing";
       throw error;
     }
   },
-  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralOrphanItem[]> {
-    // Read-only scan; graceful degradation on runtimes without zstd.
-    if (typeof zstdDecompressSync !== "function") return [];
+  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const sessionsRoot = path.join(dshRoot(context.home), "sessions");
     let slugs: Dirent[];
     try {
       slugs = await readdir(sessionsRoot, { withFileTypes: true });
     } catch (error) {
-      if (isFileMissing(error)) return [];
+      if (isFileMissing(error)) return { items: [], warnings: [] };
       throw error;
     }
-    const items: EphemeralOrphanItem[] = [];
+    // The sessions store exists but this runtime cannot decompress zstd:
+    // surface the degraded scan instead of silently reporting "no orphans".
+    if (typeof zstdDecompressSync !== "function") {
+      return {
+        items: [],
+        warnings: [
+          "dsh ephemeral scan skipped: this Node runtime has no zlib.zstdDecompressSync (requires Node >= 23.8); header-only shells cannot be inspected",
+        ],
+      };
+    }
+    const items: EphemeralScanResult["items"] = [];
     for (const slug of slugs) {
       if (!slug.isDirectory()) continue;
       const slugDir = path.join(sessionsRoot, slug.name);
@@ -430,6 +241,6 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         }
       }
     }
-    return items;
+    return { items, warnings: [] };
   },
 };

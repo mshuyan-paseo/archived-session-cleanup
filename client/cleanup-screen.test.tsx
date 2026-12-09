@@ -38,9 +38,8 @@ const harness = vi.hoisted(() => {
     generatedAt: "2026-11-07T00:00:00.000Z",
     counts: {
       orphanWorkspaceAgents: 2,
-      unsyncedNativeArchives: 1,
       ephemeralOrphans: 3,
-      pendingDeleteRetries: 0,
+      uncleanedNativeResiduals: 1,
     },
     orphanWorkspaceAgents: [
       {
@@ -51,15 +50,14 @@ const harness = vi.hoisted(() => {
         reason: "workspace_archived" as const,
       },
     ],
-    unsyncedNativeArchives: [],
     ephemeralOrphans: [],
-    pendingDeleteRetries: [],
+    uncleanedNativeResiduals: [],
     warnings: state.auditWarnings,
   }));
   const repairRpc = vi.fn(
     async (input: { categories: string[]; dryRun: boolean; confirmTargetIds?: string[] }) => {
       const category = input.categories[0]!;
-      if (category === "ephemeralOrphans" || category === "pendingDeleteRetries") {
+      if (category === "ephemeralOrphans" || category === "uncleanedNativeResiduals") {
         const targets = state.hardTargets;
         if (input.dryRun) {
           return {
@@ -308,7 +306,7 @@ async function renderScreen() {
   return renderer!;
 }
 
-test("shows the consistency audit section and loads four category counts", async () => {
+test("shows the consistency audit section and loads three category counts", async () => {
   const renderer = await renderScreen();
 
   // Before the first audit the section invites the user to run it.
@@ -324,14 +322,18 @@ test("shows the consistency audit section and loads four category counts", async
     renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label,
   ).toContain("(2)");
   expect(
-    renderer.root.findByProps({ testID: "audit-count-unsyncedNativeArchives" }).props.label,
-  ).toContain("(1)");
-  expect(
     renderer.root.findByProps({ testID: "audit-count-ephemeralOrphans" }).props.label,
   ).toContain("(3)");
   expect(
-    renderer.root.findByProps({ testID: "audit-count-pendingDeleteRetries" }).props.label,
-  ).toContain("(0)");
+    renderer.root.findByProps({ testID: "audit-count-uncleanedNativeResiduals" }).props.label,
+  ).toContain("(1)");
+  // The retired categories must no longer render.
+  expect(
+    renderer.root.findAllByProps({ testID: "audit-count-unsyncedNativeArchives" }),
+  ).toHaveLength(0);
+  expect(
+    renderer.root.findAllByProps({ testID: "audit-count-pendingDeleteRetries" }),
+  ).toHaveLength(0);
 
   await act(async () => renderer.unmount());
 });
@@ -370,7 +372,7 @@ test("dry-run previews planned actions without repair; repair re-audits", async 
 
 test("shows audit warnings prominently when reads or scans failed (G3)", async () => {
   harness.state.auditWarnings = [
-    "Skipped 1 unreadable agent record(s): C:\\home\\.paseo\\agents\\bad.json",
+    "Paseo agent list failed: daemon offline; audit results may be incomplete",
     'provider "devin" ephemeral scan failed: db locked',
   ];
   const renderer = await renderScreen();
@@ -380,7 +382,7 @@ test("shows audit warnings prominently when reads or scans failed (G3)", async (
 
   expect(renderer.root.findByProps({ testID: "audit-warnings" }).props.label).toContain("2");
   expect(renderer.root.findByProps({ testID: "audit-warning-0" }).props.error).toContain(
-    "unreadable agent record",
+    "Paseo agent list failed",
   );
   expect(renderer.root.findByProps({ testID: "audit-warning-1" }).props.error).toContain(
     "db locked",

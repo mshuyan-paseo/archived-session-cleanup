@@ -1,10 +1,16 @@
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { RunCommand } from "../run-command";
 
-/** What a provider adapter can do with its native sessions. */
+/**
+ * What a provider adapter can do with its native sessions.
+ *
+ * Architecture convergence (task G): native soft-archive sync was removed
+ * entirely — Paseo core owns archive semantics, and the plugin no longer
+ * rewrites any provider's private archive state (in particular DSH's
+ * `storages/workspace.json`). Only hard deletion of confirmed residuals and
+ * read-only ephemeral-orphan detection remain.
+ */
 export interface ProviderCapabilities {
-  /** The provider has its own soft-archive state the plugin can sync. */
-  softArchive: boolean;
   /** The plugin can permanently delete the native session. */
   hardDelete: boolean;
   /** The adapter can scan for clearly-identified ephemeral orphan shells. */
@@ -23,6 +29,16 @@ export interface EphemeralOrphanItem {
   detail: string | null;
 }
 
+/**
+ * Result of a read-only ephemeral scan. `warnings` carries every readable
+ * failure (missing module, locked/corrupt database, permission errors) so the
+ * audit can surface them instead of silently reporting "no orphans".
+ */
+export interface EphemeralScanResult {
+  items: EphemeralOrphanItem[];
+  warnings: string[];
+}
+
 export interface EphemeralScanContext {
   /**
    * Unwrapped native session ids owned by Paseo records (archived included).
@@ -32,9 +48,11 @@ export interface EphemeralScanContext {
   /** Provider storage root override for tests; defaults to the real home. */
   home?: string;
   env?: NodeJS.ProcessEnv;
+  /** Platform override for tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
 }
 
-/** A resolved native deletion/archive target. */
+/** A resolved native deletion target. */
 export interface NativeTarget {
   record: ArchivedAgentRecord;
   /** Unwrapped native session id (may be null when extraction failed). */
@@ -54,15 +72,10 @@ export interface ProviderLifecycleAdapter {
   capabilities: ProviderCapabilities;
   /** Unwrap plugin envelopes and pick the native session id, or null. */
   extractNativeSessionId(record: ArchivedAgentRecord): string | null;
-  /** Optional native soft-archive sync (providers with softArchive). */
-  archiveNative?(target: NativeTarget, dependencies?: AdapterDependencies): Promise<void>;
-  unarchiveNative?(target: NativeTarget, dependencies?: AdapterDependencies): Promise<void>;
-  /** Optional native archive membership listing for the consistency audit. */
-  listNativeArchivedIds?(dependencies?: AdapterDependencies): Promise<ReadonlySet<string>>;
   deleteNative(
     target: NativeTarget,
     dependencies?: AdapterDependencies,
   ): Promise<"deleted" | "missing" | "unsupported">;
   /** Read-only scan for strictly-identified ephemeral orphan shells. */
-  scanEphemeralOrphans?(context: EphemeralScanContext): Promise<EphemeralOrphanItem[]>;
+  scanEphemeralOrphans?(context: EphemeralScanContext): Promise<EphemeralScanResult>;
 }

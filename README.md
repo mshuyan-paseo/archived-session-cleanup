@@ -14,9 +14,10 @@ paseo plugin ls
 The development copy can stay in this workspace. After editing it, copy the changed files into
 `$env:USERPROFILE\.paseo\plugins\archived-session-cleanup`, then reload the plugin.
 
-The plugin reads archived agent records from `PASEO_HOME` (`~/.paseo` by default), deletes the
-provider session first, then calls `paseo agent delete` for the Paseo record. It never deletes a
-working directory.
+The plugin reads archived sessions through the official Paseo SDK (one gateway
+module, full pagination), deletes the provider session first, then deletes the
+Paseo record through the daemon API. It never forks the Paseo CLI, never reads
+Paseo's private agent record files, and never deletes a working directory.
 
 2026-10-30: Provider CLI deletion preserves a saved working directory when it still
 exists. If that directory was moved/removed or is a file, Codex/OpenCode ID-based
@@ -46,7 +47,8 @@ The UI hooks and scrolling APIs used here are available in the official 0.15.0
 SDK. Compatibility tests exercise the actual manifest against mobile, desktop,
 future stable versions, and a client below the supported API floor.
 
-2026-12-08: Architecture upgrade to a session lifecycle governance and
+2026-12-08 (superseded by the 2026-12-09 architecture convergence below):
+Architecture upgrade to a session lifecycle governance and
 consistency audit center, built only on the public `@getpaseo/plugin` /
 `@getpaseo/client` 0.20.2 APIs (manifest requirement stays `>=0.15.0`; newer
 client APIs are feature-detected at runtime). Decoupled modules:
@@ -96,6 +98,76 @@ ephemeral auto-cleanup and all timer-driven native hard deletion with its
 exponential-backoff retry loop. `scripts/release.mjs` now also synchronizes
 `shared/version.ts` (plain-text UTF-8 edit) with `package.json` and the
 manifest, covered by `scripts/release-selftest.mjs`.
+
+2026-12-09 (architecture convergence, task G): collapsed the four Paseo access
+channels (direct `.paseo/agents` disk reads, forked CLI subprocesses, two
+ad-hoc WebSocket clients, SDK) into a single gateway, removed all background
+auto-archive behavior, and split the high-frequency ledger into a pure
+in-memory observer plus a bounded residual queue. Version stays 0.2.0; the
+manifest requirement stays `>=0.15.0` (raising it to the SDK floor actually
+used is a next-release decision, not part of this rework). Current boundaries:
+
+- `server/paseo/gateway.ts` — the single Paseo communication gateway.
+  `listAgents(paseo)` / `reloadAgent(paseo, id)` use the official
+  `context.paseo` SDK with a complete `page: { limit, cursor }` /
+  `pageInfo: { hasMore, nextCursor }` pagination loop and map snapshots to one
+  unified record type (all `ArchivedAgentRecord` fields plus live `status`).
+  `deleteAgent` / `restoreWorkspace` fill the documented SDK gap (the
+  high-level `PaseoApi` does not expose them yet) over ONE managed local
+  `DaemonClient` ("archived-session-cleanup-gateway"): lazy connect with
+  concurrent-connect dedup, transport auto-reconnect, `dispose()` releases
+  everything. `deleteAgent` resolves only after the daemon's `agent_deleted`
+  ack — the former 3s/100ms disk-polling existence check is gone.
+  `startObservation` reuses the same client via `createPaseoApi` for the full
+  agent list subscription plus `status.server_info` resync.
+  `server/paseo/local-daemon.ts` owns loopback-only address/credential
+  discovery. `server/paseo-cli.ts` and `server/workspace-restore.ts` were
+  deleted.
+- `server/storage.ts` — only `resolvePaseoHome` and the read-only
+  `projects/workspaces.json` projection remain (the official
+  `WorkspaceDescriptorPayload` does not return archived workspaces yet, and
+  the audit must distinguish `workspace_archived` from `workspace_missing`).
+  Zero direct reads of `.paseo/agents/` remain anywhere in the source.
+- `server/safety/archive-guard.ts` — manual-repair-only archive safety for the
+  audit panel's `orphanWorkspaceAgents` fix. Fail-closed: in-flight reentrancy
+  protection, live target status via `ref.refresh()` (throw/empty refuses),
+  then a REAL-TIME full gateway list checks every same-host descendant's live
+  status before `ref.archive()`. The former `server/guard/lifecycle-guard.ts`
+  (workspace/agent archive hooks, DSH soft-archive sync, 60s reconcile timer)
+  was deleted: Paseo core natively owns archive cascades and detach protection.
+- `server/state/session-observer.ts` — pure in-memory `SessionIndex` fed by the
+  gateway observation and two read-only hooks (`agent.create.after`,
+  `agent.open.before`). Snapshots/updates/hooks never write disk. External
+  deletions enqueue a residual only when the native session is unshared
+  (protection layer 1, alias-aware) and the adapter supports hard deletion;
+  the plugin's own cleanup registers a suppression marker to avoid the
+  `agent_deleted` echo. Resurrected agents are dequeued automatically.
+- `server/state/pending-native-cleanup-store.ts` — bounded persistent queue at
+  `PASEO_HOME/plugins/archived-session-cleanup/pending-native-cleanups.json`.
+  Idempotent load, serial writes, dirty check (no change → no write), atomic
+  tmp+rename. Successful cleanup dequeues; failures keep `lastError`. One-time
+  lossless migration from the legacy ledger (both `plugins/` and the actually
+  written `plugin-data/` locations); the legacy file is preserved for rollback.
+  `server/ledger/store.ts` was deleted.
+- `server/adapters/` — capabilities converge to `{ hardDelete, detectEphemeral }`;
+  `archiveNative` / `unarchiveNative` / `listNativeArchivedIds` are gone.
+  DSH option A: `storages/workspace.json` is never read/written/locked;
+  deletion only removes `sessions/<slug>/<id>` and projcache pairs.
+  Antigravity/Devin scans probe database existence first and surface every
+  open/query failure as explicit `warnings` (no more `catch { return []; }`);
+  DSH warns when zstd is unavailable but sessions exist. All native-id
+  extraction goes through `registry.extractNativeSessionId` (single source of
+  truth).
+- `server/audit/` + `shared/contracts.ts` — three issue classes
+  (`orphanWorkspaceAgents`, `ephemeralOrphans`, `uncleanedNativeResiduals`).
+  Audit and repair share one real-time snapshot collection. The repair RPC
+  input is rejected at parse time (`.superRefine`) and again at the function
+  entry when an irreversible `dryRun: false` call lacks non-empty
+  `confirmTargetIds` — even with zero pending items. Shared-native protection
+  keeps three layers: observer enqueue gate, audit live-list filter, and a
+  fresh live re-check immediately before every irreversible deletion.
+  Cleanup results carry pre-extracted `provider`/`nativeSessionId` so the
+  audit log never records nulls after a successful delete.
 
 `shared/version.ts` is the single authoritative version for client surfaces
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24

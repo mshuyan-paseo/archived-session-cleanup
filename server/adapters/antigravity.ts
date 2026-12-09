@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -7,12 +8,13 @@ import { assertSafeId } from "../safe-id";
 import { extractNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
-  EphemeralOrphanItem,
   EphemeralScanContext,
+  EphemeralScanResult,
   NativeTarget,
   ProviderLifecycleAdapter,
 } from "./types";
 import {
+  errorMessage,
   isMissingSessionError,
   isRetryableLockError,
   runProviderCommand,
@@ -31,8 +33,9 @@ const LOCK_RETRY_DELAYS_MS = [100, 300, 900];
  * Minimal structural contract for the node:sqlite surface this adapter uses.
  * The repo's @types/node predates node:sqlite, so the module is loaded through
  * an indirect dynamic import and typed structurally; a literal
- * `import("node:sqlite")` would not typecheck here. Runtime availability is
- * probed inside the try/catch and degrades to an empty scan when absent.
+ * `import("node:sqlite")` would not typecheck here. When the database file
+ * exists but the module/open/query fails, the error is surfaced as a scan
+ * warning — never silently swallowed.
  */
 interface SqliteRow {
   [column: string]: unknown;
@@ -50,13 +53,13 @@ interface SqliteModule {
 
 /**
  * Antigravity (and antigravity-forms) keeps conversations in a local SQLite
- * store. Strategy 1A: no native soft-archive, archiving keeps the underlying
- * data; hard delete goes through `agy conversations clean --yes <id>`.
+ * store. No native soft-archive sync: archiving keeps the underlying data;
+ * hard delete goes through `agy conversations clean --yes <id>`.
  */
 export const antigravityAdapter: ProviderLifecycleAdapter = {
   id: "antigravity",
   matches: (provider) => provider === "antigravity" || provider === "antigravity-forms",
-  capabilities: { softArchive: false, hardDelete: true, detectEphemeral: true },
+  capabilities: { hardDelete: true, detectEphemeral: true },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
   },
@@ -94,10 +97,27 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
     // Unreachable: the final attempt always returns or throws above.
     throw new Error("Antigravity deletion retry loop exhausted");
   },
-  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralOrphanItem[]> {
+  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const baseDir = path.join(context.home ?? homedir(), ".gemini", "antigravity-cli");
     const dbPath = path.join(baseDir, "conversation_summaries.db");
     const conversationsDir = path.join(baseDir, "conversations");
+
+    // Existence probe first: a missing database means Antigravity is not
+    // installed (or has no data yet) on this machine — a clean empty scan.
+    try {
+      await stat(dbPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { items: [], warnings: [] };
+      // The store may exist but be unreadable; never hide that from the audit.
+      return {
+        items: [],
+        warnings: [
+          `antigravity conversation scan failed: cannot access ${dbPath}: ${errorMessage(error, "unknown error")}`,
+        ],
+      };
+    }
+
     // Only filter out SQLite tombstones when the conversations storage exists.
     const verifyOnDisk = existsSync(conversationsDir);
     let db: SqliteDatabase | null = null;
@@ -108,7 +128,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       const rows = db
         .prepare("SELECT conversation_id FROM conversation_summaries WHERE step_count = 0")
         .all();
-      const items: EphemeralOrphanItem[] = [];
+      const items: EphemeralScanResult["items"] = [];
       for (const row of rows) {
         const id = row.conversation_id;
         // Strict signature: a well-formed UUID with zero steps, not owned by
@@ -129,10 +149,16 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           detail: null,
         });
       }
-      return items;
-    } catch {
-      // Module unavailable, database missing, or permission error -> no scan.
-      return [];
+      return { items, warnings: [] };
+    } catch (error) {
+      // The database exists but the scan failed (module unavailable, locked,
+      // permission denied, corrupt, schema change): surface the exact error.
+      return {
+        items: [],
+        warnings: [
+          `antigravity conversation scan failed: ${errorMessage(error, "unknown error")}`,
+        ],
+      };
     } finally {
       try {
         db?.close();

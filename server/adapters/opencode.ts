@@ -15,7 +15,7 @@ import { isMissingSessionError, runProviderCommand } from "./util";
 export const opencodeAdapter: ProviderLifecycleAdapter = {
   id: "opencode",
   matches: (provider) => provider === "opencode",
-  capabilities: { softArchive: false, hardDelete: true, detectEphemeral: false },
+  capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return record.persistence?.sessionId ?? null;
   },

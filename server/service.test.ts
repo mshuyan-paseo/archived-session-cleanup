@@ -1,124 +1,268 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 
-import { cleanupArchivedSessions, unarchiveArchivedSessions } from "./service";
-import { readAgentRecords as readAgentRecordsMock } from "./storage";
-import { deletePaseoAgent } from "./paseo-cli";
-import { deleteProviderSession } from "./provider-delete";
+import type { PaseoApi } from "@getpaseo/client";
+
 import type { ArchivedAgentRecord } from "./cleanup";
+import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
+import {
+  cleanupArchivedSessions,
+  listArchivedSessions,
+  unarchiveArchivedSessions,
+} from "./service";
 
-// Every external boundary fails closed unless explicitly supplied by a test.
-vi.mock("./storage", () => ({
-  readAgentRecords: vi.fn(() => { throw new Error("Real storage forbidden"); }),
-  resolvePaseoHome: () => { throw new Error("Workspace client dependency was not injected"); },
-}));
-vi.mock("./paseo-cli", () => ({
-  deletePaseoAgent: vi.fn(() => { throw new Error("Real deletion forbidden"); }),
-  reloadPaseoAgent: vi.fn(() => { throw new Error("Real reload forbidden"); }),
-}));
-vi.mock("./provider-delete", () => ({ deleteProviderSession: vi.fn(() => { throw new Error("Provider deletion forbidden"); }) }));
+/** Task G module 5: services run exclusively on the gateway + official API. */
 
-function record(id = "agent-1", workspaceId: string | null = "workspace-1"): ArchivedAgentRecord {
-  return { id, workspaceId, provider: "codex", cwd: "synthetic-project", archivedAt: "2026-11-06T00:00:00Z" };
+function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
+  return {
+    id,
+    provider: "codex",
+    cwd: "C:\\project",
+    workspaceId: "workspace-1",
+    title: `Title ${id}`,
+    archivedAt: "2026-11-06T00:00:00.000Z",
+    persistence: { provider: "codex", sessionId: `thread-${id}` },
+    runtimeInfo: null,
+    labels: null,
+    background: false,
+    status: "closed",
+    ...overrides,
+  };
 }
 
-let records: ArchivedAgentRecord[];
+let records: PaseoAgentRecord[];
 let order: string[];
-const readAgentRecords = async () => records;
-const reloadPaseoAgent = async (id: string) => {
-  order.push(`reload:${id}`);
-  records = records.map((item) => item.id === id ? { ...item, archivedAt: null } : item);
-};
-const createClient = () => ({
-  connect: async () => { order.push("connect"); },
-  restoreWorkspace: async (id: string) => { order.push(`restore:${id}`); },
-  close: async () => { order.push("close"); },
+let gateway: PaseoGateway;
+let paseo: PaseoApi;
+let deleteProviderSession: Mock<
+  (record: ArchivedAgentRecord) => Promise<"deleted" | "missing" | "unsupported">
+>;
+
+beforeEach(() => {
+  records = [record("agent-1")];
+  order = [];
+  deleteProviderSession = vi.fn(async (_record: ArchivedAgentRecord) => {
+    order.push("provider-delete");
+    return "deleted" as const;
+  });
+  gateway = {
+    listAgents: vi.fn(async () => records),
+    reloadAgent: vi.fn(async (_paseo: PaseoApi, agentId: string) => {
+      order.push(`reload:${agentId}`);
+      const current = records.find((candidate) => candidate.id === agentId);
+      if (!current) return null;
+      const refreshed = { ...current, archivedAt: null };
+      records = records.map((candidate) => (candidate.id === agentId ? refreshed : candidate));
+      return refreshed;
+    }),
+    deleteAgent: vi.fn(async (agentId: string) => {
+      order.push(`paseo-delete:${agentId}`);
+      records = records.filter((candidate) => candidate.id !== agentId);
+    }),
+    restoreWorkspace: vi.fn(async (workspaceId: string) => {
+      order.push(`restore:${workspaceId}`);
+    }),
+    startObservation: vi.fn(() => () => {}),
+    dispose: vi.fn(async () => {}),
+  } as unknown as PaseoGateway;
+  paseo = {} as PaseoApi;
 });
 
-beforeEach(() => { records = [record()]; order = []; });
+describe("listArchivedSessions", () => {
+  test("lists only archived sessions, newest first, through the gateway", async () => {
+    records = [
+      record("old", { archivedAt: "2026-11-01T00:00:00.000Z" }),
+      record("active", { archivedAt: null }),
+      record("new", { archivedAt: "2026-11-05T00:00:00.000Z" }),
+    ];
+    const items = await listArchivedSessions(paseo, gateway);
+    expect(gateway.listAgents).toHaveBeenCalledWith(paseo);
+    expect(items).toEqual([
+      {
+        agentId: "new",
+        provider: "codex",
+        title: "Title new",
+        cwd: "C:\\project",
+        archivedAt: "2026-11-05T00:00:00.000Z",
+      },
+      {
+        agentId: "old",
+        provider: "codex",
+        title: "Title old",
+        cwd: "C:\\project",
+        archivedAt: "2026-11-01T00:00:00.000Z",
+      },
+    ]);
+  });
+});
+
+describe("cleanupArchivedSessions", () => {
+  test("deletes provider first, suppresses the echo, then gateway.deleteAgent (no polling)", async () => {
+    const suppressAgentDeletion = vi.fn((id: string) => order.push(`suppress:${id}`));
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      suppressAgentDeletion,
+    });
+
+    expect(results).toEqual([
+      {
+        agentId: "agent-1",
+        status: "deleted",
+        providerDeleted: true,
+        paseoDeleted: true,
+        error: null,
+        provider: "codex",
+        nativeSessionId: "thread-agent-1",
+      },
+    ]);
+    expect(order).toEqual(["provider-delete", "suppress:agent-1", "paseo-delete:agent-1"]);
+    expect(gateway.deleteAgent).toHaveBeenCalledTimes(1);
+    expect(gateway.deleteAgent).toHaveBeenCalledWith("agent-1");
+  });
+
+  test("results carry pre-extracted provider/native ids even after the record is gone", async () => {
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(records).toEqual([]); // record really deleted
+    expect(results[0]).toMatchObject({ provider: "codex", nativeSessionId: "thread-agent-1" });
+  });
+
+  test("missing sessions report not_found with null audit fields", async () => {
+    const results = await cleanupArchivedSessions(["ghost"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(results).toEqual([
+      {
+        agentId: "ghost",
+        status: "not_found",
+        providerDeleted: false,
+        paseoDeleted: false,
+        error: null,
+        provider: null,
+        nativeSessionId: null,
+      },
+    ]);
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(gateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("active sessions are refused but still carry their identity for the audit", async () => {
+    records = [record("agent-1", { archivedAt: null })];
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(results[0]).toMatchObject({
+      status: "not_archived",
+      provider: "codex",
+      nativeSessionId: "thread-agent-1",
+    });
+    expect(gateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("provider failure keeps the Paseo record and never suppresses", async () => {
+    deleteProviderSession.mockRejectedValue(new Error("provider failed"));
+    const suppressAgentDeletion = vi.fn();
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      suppressAgentDeletion,
+    });
+    expect(results[0]).toMatchObject({ status: "provider_failed", error: "provider failed" });
+    expect(gateway.deleteAgent).not.toHaveBeenCalled();
+    expect(suppressAgentDeletion).not.toHaveBeenCalled();
+    expect(records).toHaveLength(1);
+  });
+
+  test("shared native sessions are refused across provider aliases", async () => {
+    records = [
+      record("archived-ag", { provider: "antigravity", persistence: { provider: "antigravity", sessionId: "shared" } }),
+      record("live-forms", {
+        provider: "antigravity-forms",
+        archivedAt: null,
+        persistence: { provider: "antigravity-forms", sessionId: "shared" },
+      }),
+    ];
+    const results = await cleanupArchivedSessions(["archived-ag"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("provider_shared");
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(gateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("gateway.deleteAgent failure reports paseo_failed after provider deletion", async () => {
+    (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(results[0]).toMatchObject({
+      status: "paseo_failed",
+      providerDeleted: true,
+      error: "daemon denied",
+    });
+  });
+});
 
 describe("unarchiveArchivedSessions", () => {
-  test("restores the exact workspace before reloading and verifying the session", async () => {
-    const results = await unarchiveArchivedSessions(["agent-1"], {
-      readAgentRecords, reloadPaseoAgent, workspaceRestoreDependencies: { createClient },
-    });
+  test("restores the workspace before reloading and verifying the snapshot", async () => {
+    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
     expect(results).toEqual([{ agentId: "agent-1", status: "unarchived", error: null }]);
-    expect(order).toEqual(["connect", "restore:workspace-1", "close", "reload:agent-1"]);
+    expect(order).toEqual(["restore:workspace-1", "reload:agent-1"]);
   });
 
-  test("retains the existing injected workspace restore callback", async () => {
-    await unarchiveArchivedSessions(["agent-1"], {
-      readAgentRecords, reloadPaseoAgent,
-      restorePaseoWorkspace: async (id) => { order.push(`injected:${id}`); },
-      workspaceRestoreDependencies: { createClient: () => { throw new Error("Unexpected fallback"); } },
-    });
-    expect(order).toEqual(["injected:workspace-1", "reload:agent-1"]);
+  test("sessions without a workspace skip the restore step", async () => {
+    records = [record("agent-1", { workspaceId: null })];
+    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
+    expect(results[0]!.status).toBe("unarchived");
+    expect(order).toEqual(["reload:agent-1"]);
+    expect(gateway.restoreWorkspace).not.toHaveBeenCalled();
   });
 
-  test("does not reload on restore failure and continues independent batch items", async () => {
-    records.push(record("agent-2", null));
-    const results = await unarchiveArchivedSessions(["agent-1", "agent-2"], {
-      readAgentRecords, reloadPaseoAgent,
-      workspaceRestoreDependencies: {
-        createClient: () => ({ ...createClient(), restoreWorkspace: async () => { throw new Error("Workspace recovery denied"); } }),
-      },
-    });
+  test("restore failure skips reload and keeps batch items independent", async () => {
+    records.push(record("agent-2", { workspaceId: null }));
+    (gateway.restoreWorkspace as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error("Workspace recovery denied"),
+    );
+    const results = await unarchiveArchivedSessions(["agent-1", "agent-2"], { paseo, gateway });
     expect(results).toEqual([
       { agentId: "agent-1", status: "failed", error: "Workspace recovery denied" },
       { agentId: "agent-2", status: "unarchived", error: null },
     ]);
-    expect(order).toEqual(["connect", "close", "reload:agent-2"]);
+    expect(order).toEqual(["reload:agent-2"]);
   });
 
-  test("does not claim success if the reloaded session remains archived", async () => {
-    const results = await unarchiveArchivedSessions(["agent-1"], {
-      readAgentRecords, reloadPaseoAgent: async () => {},
-      workspaceRestoreDependencies: { createClient },
-    });
-    expect(results).toEqual([{ agentId: "agent-1", status: "failed", error: "Paseo returned the session as archived" }]);
+  test("a snapshot still archived after reload is reported as failed", async () => {
+    (gateway.reloadAgent as ReturnType<typeof vi.fn>).mockImplementation(async () => record("agent-1"));
+    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
+    expect(results).toEqual([
+      { agentId: "agent-1", status: "failed", error: "Paseo returned the session as archived" },
+    ]);
   });
 
-  test("missing sessions do not trigger a restore or reload", async () => {
-    const results = await unarchiveArchivedSessions(["missing"], {
-      readAgentRecords, reloadPaseoAgent, workspaceRestoreDependencies: { createClient },
-    });
+  test("a null reload snapshot is reported as failed", async () => {
+    (gateway.reloadAgent as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
+    expect(results).toEqual([
+      { agentId: "agent-1", status: "failed", error: "Paseo returned no snapshot after reload" },
+    ]);
+  });
+
+  test("missing sessions trigger neither restore nor reload", async () => {
+    const results = await unarchiveArchivedSessions(["missing"], { paseo, gateway });
     expect(results).toEqual([{ agentId: "missing", status: "not_found", error: null }]);
     expect(order).toEqual([]);
-  });
-});
-
-describe("cleanupArchivedSessions onProviderDeleted", () => {
-  function archivedRecord(): ArchivedAgentRecord {
-    return { ...record(), persistence: { provider: "codex", sessionId: "thread-1" } };
-  }
-
-  test("marks the native deletion before the Paseo record delete runs", async () => {
-    vi.mocked(readAgentRecordsMock).mockResolvedValueOnce([archivedRecord()]).mockResolvedValue([]);
-    vi.mocked(deleteProviderSession).mockResolvedValue("deleted");
-    const callOrder: string[] = [];
-    vi.mocked(deletePaseoAgent).mockImplementation(async () => {
-      callOrder.push("paseo-delete");
-    });
-
-    const results = await cleanupArchivedSessions(["agent-1"], {
-      onProviderDeleted: async (id) => {
-        callOrder.push(`provider-deleted:${id}`);
-      },
-    });
-
-    expect(results).toEqual([
-      { agentId: "agent-1", status: "deleted", providerDeleted: true, paseoDeleted: true, error: null },
-    ]);
-    expect(callOrder).toEqual(["provider-deleted:agent-1", "paseo-delete"]);
-  });
-
-  test("does not fire the callback when provider deletion fails", async () => {
-    vi.mocked(readAgentRecordsMock).mockResolvedValueOnce([archivedRecord()]).mockResolvedValue([]);
-    vi.mocked(deleteProviderSession).mockRejectedValue(new Error("provider failed"));
-    const callback = vi.fn();
-
-    const results = await cleanupArchivedSessions(["agent-1"], { onProviderDeleted: callback });
-
-    expect(results[0]!.status).toBe("provider_failed");
-    expect(callback).not.toHaveBeenCalled();
   });
 });

@@ -11,7 +11,7 @@ import { isMissingSessionError, runProviderCommand } from "./util";
 export const codexAdapter: ProviderLifecycleAdapter = {
   id: "codex",
   matches: (provider) => provider === "codex",
-  capabilities: { softArchive: false, hardDelete: true, detectEphemeral: false },
+  capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return record.persistence?.nativeHandle ?? record.persistence?.sessionId ?? null;
   },

@@ -1,3 +1,26 @@
+/**
+ * Consistency audit & repair (task G module 5).
+ *
+ * Three issue classes:
+ * 1. orphanWorkspaceAgents — unarchived agents in archived/missing workspaces;
+ * 2. ephemeralOrphans — strictly-identified ownerless provider shells;
+ * 3. uncleanedNativeResiduals — bounded queue of native sessions whose Paseo
+ *    record was deleted externally.
+ *
+ * Audit and repair share ONE real-time snapshot collection
+ * (`gateway.listAgents(paseo)` + read-only `projects/workspaces.json` +
+ * `pendingStore.list()`), so dry-run previews and executions never diverge.
+ * Adapter scan warnings and outer catch warnings are merged into the report.
+ *
+ * Shared-native protection keeps its full 3-layer defense:
+ *   layer 1 — session-observer refuses to enqueue shared sessions;
+ *   layer 2 — the audit filters queued items still shared with live agents;
+ *   layer 3 — repair re-fetches the LIVE agent list right before every
+ *             irreversible deleteNative call and skips shared sessions.
+ */
+
+import type { PaseoApi } from "@getpaseo/client";
+
 import type {
   AuditCategory,
   ConsistencyAuditReport,
@@ -5,33 +28,29 @@ import type {
   EphemeralOrphanItem,
   RepairResult,
 } from "../../shared/contracts";
-import type { ArchivedAgentRecord } from "../cleanup";
-import { extractNativeSessionId } from "../adapters/extract";
-import { allAdapters, getAdapter as registryGetAdapter } from "../adapters/registry";
+import {
+  allAdapters,
+  extractNativeSessionId,
+  getAdapter as registryGetAdapter,
+  resolveProviderFamily,
+} from "../adapters/registry";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
-import type { SafeArchiveOutcome } from "../guard/lifecycle-guard";
-import type { LedgerStore } from "../ledger/store";
+import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
+import type { SafeArchiveOutcome } from "../safety/archive-guard";
+import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
 import {
-  readAgentRecordsWithDiagnostics,
   readWorkspaceRecordsWithDiagnostics,
   resolvePaseoHome,
-  type AgentRecordsDiagnostics,
-  type PaseoWorkspaceRecord,
   type WorkspaceRecordsDiagnostics,
 } from "../storage";
-import {
-  appendDeletionAuditEntry,
-  type DeletionAuditEntry,
-} from "./audit-log";
+import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
 
 export interface AuditDependencies {
-  ledger: LedgerStore;
-  /** Legacy plain readers; wrapped into diagnostics without skip information. */
-  readAgentRecords?: (home?: string) => Promise<ArchivedAgentRecord[]>;
-  readWorkspaceRecords?: (home?: string) => Promise<PaseoWorkspaceRecord[]>;
-  /** Preferred diagnostics readers (P2/G3). */
-  readAgentRecordsWithDiagnostics?: (home?: string) => Promise<AgentRecordsDiagnostics>;
+  paseo: PaseoApi;
+  gateway: PaseoGateway;
+  pendingStore: PendingNativeCleanupStore;
+  /** Read-only workspace projection override for tests. */
   readWorkspaceRecordsWithDiagnostics?: (home?: string) => Promise<WorkspaceRecordsDiagnostics>;
   getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
   adapters?: readonly ProviderLifecycleAdapter[];
@@ -40,13 +59,12 @@ export interface AuditDependencies {
   /** Provider storage root override for tests. */
   home?: string;
   /**
-   * Guarded archiving supplied by `index.server.ts` from the lifecycle guard's
-   * unified safety contract (`archiveAgentSafely`: refresh + status guard +
-   * descendant protection). A bare `ref.archive()` must never be injected.
+   * Guarded archiving supplied by `index.server.ts` from the manual-repair
+   * safety guard (`archiveAgentSafely`: refresh + fail-closed status guard +
+   * real-time descendant protection). A bare `ref.archive()` must never be
+   * injected.
    */
   archiveAgent?: (agentId: string) => Promise<SafeArchiveOutcome>;
-  /** Calibrate the ledger from disk (writes the plugin's own ledger only). */
-  calibrateLedger?: boolean;
   now?: () => Date;
   /** Audit sink override for tests; defaults to the persistent audit log. */
   appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
@@ -55,76 +73,55 @@ export interface AuditDependencies {
 const HARD_DELETE_CONFIRM_ERROR =
   "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation";
 
-function resolveAgentReader(
-  dependencies: AuditDependencies,
-): (home?: string) => Promise<AgentRecordsDiagnostics> {
-  if (dependencies.readAgentRecordsWithDiagnostics) {
-    return dependencies.readAgentRecordsWithDiagnostics;
-  }
-  const plain = dependencies.readAgentRecords;
-  if (plain) {
-    return async (home) => ({
-      records: await plain(home),
-      directoryMissing: false,
-      unreadableFiles: [],
-      skippedCount: 0,
-    });
-  }
-  return readAgentRecordsWithDiagnostics;
+const LIVE_LIST_UNAVAILABLE_ERROR =
+  "Live Paseo agent list unavailable; refusing hard delete (fail-closed)";
+
+/** Layer 2/3 helper: is this native session still owned by another live agent? */
+export function isNativeSessionSharedWithLiveAgents(
+  provider: string,
+  nativeSessionId: string,
+  excludeAgentId: string,
+  agents: readonly PaseoAgentRecord[],
+): boolean {
+  const family = resolveProviderFamily(provider);
+  return agents.some(
+    (agent) =>
+      agent.id !== excludeAgentId &&
+      resolveProviderFamily(agent.provider) === family &&
+      extractNativeSessionId(agent) === nativeSessionId,
+  );
 }
 
-function resolveWorkspaceReader(
-  dependencies: AuditDependencies,
-): (home?: string) => Promise<WorkspaceRecordsDiagnostics> {
-  if (dependencies.readWorkspaceRecordsWithDiagnostics) {
-    return dependencies.readWorkspaceRecordsWithDiagnostics;
-  }
-  const plain = dependencies.readWorkspaceRecords;
-  if (plain) {
-    return async (home) => ({
-      records: await plain(home),
-      fileMissing: false,
-      readError: null,
-    });
-  }
-  return readWorkspaceRecordsWithDiagnostics;
+interface ConsistencySnapshot {
+  report: ConsistencyAuditReport;
+  agents: PaseoAgentRecord[];
+  /** False when the real-time agent list failed: hard deletes must refuse. */
+  agentsAvailable: boolean;
 }
 
-/**
- * Read-only consistency audit across four invariant classes:
- * 1. orphanWorkspaceAgents — unarchived agents in archived/missing workspaces;
- * 2. unsyncedNativeArchives — Paseo-archived agents whose soft-archive-capable
- *    provider has not archived the native session;
- * 3. ephemeralOrphans — strictly-identified ownerless provider shells;
- * 4. pendingDeleteRetries — ledger entries whose native deletion still retries.
- *
- * G3: corrupt/skipped reads and adapter scan failures are formatted into
- * `warnings` and returned to the UI instead of being silently swallowed.
- */
-export async function runConsistencyAudit(
+/** The ONE real-time snapshot collection shared by audit and repair. */
+async function collectConsistencySnapshot(
   dependencies: AuditDependencies,
-): Promise<ConsistencyAuditReport> {
+): Promise<ConsistencySnapshot> {
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
-  const readAgentDiag = resolveAgentReader(dependencies);
-  const readWorkspaceDiag = resolveWorkspaceReader(dependencies);
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const adapters = dependencies.adapters ?? allAdapters;
   const now = dependencies.now ?? (() => new Date());
   const warnings: string[] = [];
 
-  const agentDiagnostics = await readAgentDiag(paseoHome);
-  if (agentDiagnostics.directoryMissing) {
+  let agents: PaseoAgentRecord[] = [];
+  let agentsAvailable = true;
+  try {
+    agents = await dependencies.gateway.listAgents(dependencies.paseo);
+  } catch (error) {
+    agentsAvailable = false;
     warnings.push(
-      `Paseo agents directory missing under ${paseoHome}; audit results may be incomplete`,
+      `Paseo agent list failed: ${errorMessage(error, "unknown error")}; audit results may be incomplete`,
     );
   }
-  if (agentDiagnostics.skippedCount > 0) {
-    warnings.push(
-      `Skipped ${agentDiagnostics.skippedCount} unreadable agent record(s): ${agentDiagnostics.unreadableFiles.join(", ")}`,
-    );
-  }
-  const records = agentDiagnostics.records;
 
+  const readWorkspaceDiag =
+    dependencies.readWorkspaceRecordsWithDiagnostics ?? readWorkspaceRecordsWithDiagnostics;
   const workspaceDiagnostics = await readWorkspaceDiag(paseoHome);
   if (workspaceDiagnostics.readError) {
     warnings.push(`workspaces.json read failed: ${workspaceDiagnostics.readError}`);
@@ -133,89 +130,50 @@ export async function runConsistencyAudit(
       `workspaces.json missing under ${paseoHome}; workspace membership cannot be verified`,
     );
   }
-  const workspaces = workspaceDiagnostics.records;
+  const workspaceById = new Map(
+    workspaceDiagnostics.records.map((workspace) => [workspace.workspaceId, workspace]),
+  );
 
-  try {
-    if (dependencies.calibrateLedger !== false) {
-      await dependencies.ledger.syncFromDisk();
-    } else {
-      await dependencies.ledger.load();
-    }
-  } catch (error) {
-    warnings.push(`ledger calibration failed: ${errorMessage(error, "unknown error")}`);
-  }
-
-  const workspaceById = new Map(workspaces.map((workspace) => [workspace.workspaceId, workspace]));
   const orphanWorkspaceAgents: ConsistencyAuditReport["orphanWorkspaceAgents"] = [];
-  for (const record of records) {
-    if (record.archivedAt || !record.workspaceId) continue;
-    const workspace = workspaceById.get(record.workspaceId);
+  for (const agent of agents) {
+    if (agent.archivedAt || !agent.workspaceId) continue;
+    const workspace = workspaceById.get(agent.workspaceId);
     if (!workspace) {
       orphanWorkspaceAgents.push({
-        agentId: record.id,
-        provider: record.provider,
-        title: record.title ?? null,
-        workspaceId: record.workspaceId,
+        agentId: agent.id,
+        provider: agent.provider,
+        title: agent.title ?? null,
+        workspaceId: agent.workspaceId,
         reason: "workspace_missing",
       });
     } else if (workspace.archivedAt) {
       orphanWorkspaceAgents.push({
-        agentId: record.id,
-        provider: record.provider,
-        title: record.title ?? null,
-        workspaceId: record.workspaceId,
+        agentId: agent.id,
+        provider: agent.provider,
+        title: agent.title ?? null,
+        workspaceId: agent.workspaceId,
         reason: "workspace_archived",
       });
     }
   }
 
-  const unsyncedNativeArchives: ConsistencyAuditReport["unsyncedNativeArchives"] = [];
-  const archivedIdsCache = new Map<string, ReadonlySet<string>>();
-  for (const record of records) {
-    if (!record.archivedAt) continue;
-    const adapter = getAdapter(record.provider);
-    if (!adapter?.capabilities.softArchive || !adapter.listNativeArchivedIds) continue;
-    const nativeSessionId = adapter.extractNativeSessionId(record);
-    if (!nativeSessionId) continue;
-    let archivedIds = archivedIdsCache.get(adapter.id);
-    if (!archivedIds) {
-      try {
-        archivedIds = await adapter.listNativeArchivedIds({
-          env: dependencies.env,
-          home: dependencies.home,
-        });
-      } catch (error) {
-        warnings.push(
-          `provider "${adapter.id}" native archive listing failed: ${errorMessage(error, "unknown error")}`,
-        );
-        archivedIds = new Set<string>();
-      }
-      archivedIdsCache.set(adapter.id, archivedIds);
-    }
-    if (!archivedIds.has(nativeSessionId)) {
-      unsyncedNativeArchives.push({
-        agentId: record.id,
-        provider: record.provider,
-        nativeSessionId,
-      });
-    }
-  }
-
   const activeNativeSessionIds = new Set<string>();
-  for (const record of records) {
-    const nativeSessionId = extractNativeSessionId(record);
+  for (const agent of agents) {
+    const nativeSessionId = extractNativeSessionId(agent);
     if (nativeSessionId) activeNativeSessionIds.add(nativeSessionId);
   }
   const ephemeralOrphans: EphemeralOrphanItem[] = [];
   for (const adapter of adapters) {
     if (!adapter.capabilities.detectEphemeral || !adapter.scanEphemeralOrphans) continue;
     try {
-      const items = await adapter.scanEphemeralOrphans({
+      const scanResult = await adapter.scanEphemeralOrphans({
         activeNativeSessionIds,
         env: dependencies.env,
         home: dependencies.home,
       });
-      ephemeralOrphans.push(...items);
+      ephemeralOrphans.push(...scanResult.items);
+      // Merge adapter-reported warnings (locked/corrupt DB, missing module...).
+      warnings.push(...scanResult.warnings);
     } catch (error) {
       // A provider scan must never break the whole audit, but it must be
       // visible to the user (G3).
@@ -225,68 +183,94 @@ export async function runConsistencyAudit(
     }
   }
 
-  const pendingDeleteRetries: ConsistencyAuditReport["pendingDeleteRetries"] = dependencies.ledger
-    .entries()
-    .filter((entry) => entry.nativeSyncState === "pending_retry")
-    // Shared-native protection (layer 2): a native session still owned by
-    // another live Paseo agent must never surface as a cleanup target.
-    .filter(
-      (entry) =>
-        !(
-          entry.nativeSessionId !== null &&
-          dependencies.ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, entry.agentId)
-        ),
-    )
-    .map((entry) => ({
-      agentId: entry.agentId,
-      provider: entry.provider,
-      nativeSessionId: entry.nativeSessionId,
-      retryCount: entry.retryCount,
-      lastError: entry.lastError,
-    }));
+  let pendingItems: ReturnType<PendingNativeCleanupStore["list"]> = [];
+  try {
+    await dependencies.pendingStore.load();
+    pendingItems = dependencies.pendingStore.list();
+  } catch (error) {
+    warnings.push(
+      `pending cleanup queue load failed: ${errorMessage(error, "unknown error")}`,
+    );
+  }
+  // Shared-native protection layer 2: a queued residual still owned by another
+  // live Paseo agent must never surface as a cleanup target. When the live list
+  // is unavailable, sharing cannot be verified: items stay visible alongside
+  // the degraded-snapshot warning, but repair refuses to delete (fail-closed).
+  const uncleanedNativeResiduals: ConsistencyAuditReport["uncleanedNativeResiduals"] = [];
+  for (const item of pendingItems) {
+    if (
+      agentsAvailable &&
+      isNativeSessionSharedWithLiveAgents(item.provider, item.nativeSessionId, item.agentId, agents)
+    ) {
+      continue;
+    }
+    uncleanedNativeResiduals.push({
+      agentId: item.agentId,
+      provider: item.provider,
+      nativeSessionId: item.nativeSessionId,
+      detectedAt: item.detectedAt,
+      lastError: item.lastError,
+    });
+  }
 
-  return {
+  const report: ConsistencyAuditReport = {
     generatedAt: now().toISOString(),
     counts: {
       orphanWorkspaceAgents: orphanWorkspaceAgents.length,
-      unsyncedNativeArchives: unsyncedNativeArchives.length,
       ephemeralOrphans: ephemeralOrphans.length,
-      pendingDeleteRetries: pendingDeleteRetries.length,
+      uncleanedNativeResiduals: uncleanedNativeResiduals.length,
     },
     orphanWorkspaceAgents,
-    unsyncedNativeArchives,
     ephemeralOrphans,
-    pendingDeleteRetries,
+    uncleanedNativeResiduals,
     warnings,
   };
+  return { report, agents, agentsAvailable };
+}
+
+/** Read-only consistency audit across the three invariant classes. */
+export async function runConsistencyAudit(
+  dependencies: AuditDependencies,
+): Promise<ConsistencyAuditReport> {
+  return (await collectConsistencySnapshot(dependencies)).report;
 }
 
 /**
  * Safe, idempotent repair per selected category. `dryRun: true` only reports
  * the planned actions and performs no Paseo/provider mutations.
  *
- * P4: irreversible categories (`ephemeralOrphans`, `pendingDeleteRetries`)
- * refuse to execute without a non-empty `confirmTargetIds`, only delete
- * explicitly confirmed targets, and append every execution to the persistent
- * audit log. P5: orphan archiving goes through the injected unified safety
- * guard, which skips running/initializing/error/unknown sessions and parents
- * with active descendants.
+ * Irreversible categories (`ephemeralOrphans`, `uncleanedNativeResiduals`)
+ * are refused at the function entry without a non-empty `confirmTargetIds`
+ * (even when zero items are pending), delete only explicitly confirmed
+ * targets, and append every execution to the persistent audit log. Orphan
+ * archiving goes through the injected fail-closed safety guard.
  */
 export async function runConsistencyRepair(
   input: { categories: AuditCategory[]; dryRun: boolean; confirmTargetIds?: string[] },
   dependencies: AuditDependencies,
 ): Promise<ConsistencyRepairReport> {
-  const report = await runConsistencyAudit(
-    input.dryRun ? { ...dependencies, calibrateLedger: false } : dependencies,
-  );
+  // Entry-level synchronous gate (outside every loop): an illegal irreversible
+  // call is refused even when the current snapshot has zero pending targets.
+  const irreversibleSelected =
+    input.categories.includes("ephemeralOrphans") ||
+    input.categories.includes("uncleanedNativeResiduals");
+  if (
+    input.dryRun === false &&
+    irreversibleSelected &&
+    (!input.confirmTargetIds || input.confirmTargetIds.length === 0)
+  ) {
+    throw new Error(HARD_DELETE_CONFIRM_ERROR);
+  }
+
+  // Same snapshot collection as the audit: no dryRun/execution divergence.
+  const snapshot = await collectConsistencySnapshot(dependencies);
+  const report = snapshot.report;
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
-  const readRecords = resolveAgentReader(dependencies);
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
   const now = dependencies.now ?? (() => new Date());
   const results: RepairResult[] = [];
 
   const confirmIds = new Set(input.confirmTargetIds ?? []);
-  const hardConfirmed = confirmIds.size > 0;
   const appendAudit =
     dependencies.appendAudit ??
     ((entry: DeletionAuditEntry) => appendDeletionAuditEntry(entry, { paseoHome }));
@@ -333,31 +317,6 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "failed", errorMessage(error, "Archive failed"));
         }
       }
-    } else if (category === "unsyncedNativeArchives") {
-      const records = input.dryRun ? [] : (await readRecords(paseoHome)).records;
-      for (const item of report.unsyncedNativeArchives) {
-        const action = "sync native soft archive";
-        if (input.dryRun) {
-          push(category, item.agentId, action, "planned");
-          continue;
-        }
-        const adapter = getAdapter(item.provider);
-        const record = records.find((candidate) => candidate.id === item.agentId);
-        if (!adapter?.archiveNative || !record) {
-          push(category, item.agentId, action, "skipped", "Adapter or record unavailable");
-          continue;
-        }
-        try {
-          await adapter.archiveNative(
-            { record, nativeSessionId: item.nativeSessionId },
-            { env: dependencies.env, home: dependencies.home },
-          );
-          await dependencies.ledger.patch(item.agentId, { nativeSyncState: "soft_archived" });
-          push(category, item.agentId, action, "repaired");
-        } catch (error) {
-          push(category, item.agentId, action, "failed", errorMessage(error, "Native archive failed"));
-        }
-      }
     } else if (category === "ephemeralOrphans") {
       for (const item of report.ephemeralOrphans) {
         const action = `delete ephemeral shell (${item.reason})`;
@@ -365,8 +324,8 @@ export async function runConsistencyRepair(
           push(category, item.nativeSessionId, action, "planned");
           continue;
         }
-        if (!hardConfirmed) {
-          push(category, item.nativeSessionId, action, "failed", HARD_DELETE_CONFIRM_ERROR);
+        if (!snapshot.agentsAvailable) {
+          push(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
         if (!confirmIds.has(item.nativeSessionId)) {
@@ -436,32 +395,53 @@ export async function runConsistencyRepair(
           });
         }
       }
-    } else if (category === "pendingDeleteRetries") {
-      for (const item of report.pendingDeleteRetries) {
-        const action = "retry native deletion";
+    } else if (category === "uncleanedNativeResiduals") {
+      for (const item of report.uncleanedNativeResiduals) {
+        const action = "clean native residual";
         if (input.dryRun) {
           push(category, item.agentId, action, "planned");
-          continue;
-        }
-        if (!hardConfirmed) {
-          push(category, item.agentId, action, "failed", HARD_DELETE_CONFIRM_ERROR);
           continue;
         }
         if (!confirmIds.has(item.agentId)) {
           push(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
-        const entry = dependencies.ledger.get(item.agentId);
-        const adapter = getAdapter(item.provider);
-        if (!entry || !adapter?.capabilities.hardDelete || !entry.nativeSessionId) {
-          push(category, item.agentId, action, "skipped", "Entry or adapter unavailable");
+        const entry = dependencies.pendingStore.get(item.agentId);
+        if (!entry) {
+          push(category, item.agentId, action, "skipped", "Residual already dequeued");
           continue;
         }
-        // Shared-native protection (layer 3, defense in depth): re-check right
-        // before the irreversible call in case a live sharer appeared after
-        // the audit snapshot. Never delete a shared native session.
+        const adapter = getAdapter(item.provider);
+        if (!adapter?.capabilities.hardDelete) {
+          push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
+          continue;
+        }
+        // Shared-native protection layer 3 (defense in depth): re-fetch the
+        // LIVE list right before the irreversible call in case a sharer
+        // appeared after the audit snapshot. Fail closed when unavailable.
+        let liveAgents: PaseoAgentRecord[];
+        try {
+          liveAgents = await dependencies.gateway.listAgents(dependencies.paseo);
+        } catch (error) {
+          const message = `${LIVE_LIST_UNAVAILABLE_ERROR}: ${errorMessage(error, "unknown error")}`;
+          push(category, item.agentId, action, "failed", message);
+          await audit({
+            category,
+            targetId: item.agentId,
+            provider: item.provider,
+            nativeSessionId: entry.nativeSessionId,
+            status: "failed",
+            error: message,
+          });
+          continue;
+        }
         if (
-          dependencies.ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, entry.agentId)
+          isNativeSessionSharedWithLiveAgents(
+            entry.provider,
+            entry.nativeSessionId,
+            entry.agentId,
+            liveAgents,
+          )
         ) {
           const reason = "Native session is shared with another active Paseo agent";
           push(category, item.agentId, action, "skipped", reason);
@@ -482,7 +462,7 @@ export async function runConsistencyRepair(
                 id: entry.agentId,
                 provider: entry.provider,
                 cwd: entry.cwd,
-                archivedAt: entry.archivedAt,
+                archivedAt: null,
                 persistence: { provider: entry.provider, sessionId: entry.nativeSessionId },
               },
               nativeSessionId: entry.nativeSessionId,
@@ -490,6 +470,7 @@ export async function runConsistencyRepair(
             { env: dependencies.env, home: dependencies.home },
           );
           if (result === "unsupported") {
+            await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");
             push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
             await audit({
               category,
@@ -500,10 +481,8 @@ export async function runConsistencyRepair(
               error: "Provider deletion unsupported",
             });
           } else {
-            await dependencies.ledger.patch(item.agentId, {
-              nativeSyncState: "hard_deleted",
-              lastError: null,
-            });
+            // deleted/missing: the residual is gone — dequeue immediately.
+            await dependencies.pendingStore.remove(item.agentId);
             push(category, item.agentId, action, "repaired");
             await audit({
               category,
@@ -516,10 +495,8 @@ export async function runConsistencyRepair(
           }
         } catch (error) {
           const message = errorMessage(error, "Deletion failed");
-          await dependencies.ledger.patch(item.agentId, {
-            retryCount: entry.retryCount + 1,
-            lastError: message,
-          });
+          // Failure keeps the item queued with the real error for the next pass.
+          await dependencies.pendingStore.setError(item.agentId, message);
           push(category, item.agentId, action, "failed", message);
           await audit({
             category,

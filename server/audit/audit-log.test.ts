@@ -39,7 +39,7 @@ describe("appendDeletionAuditEntry", () => {
       const filePath = defaultAuditLogPath(home);
       await appendDeletionAuditEntry(entry(), { paseoHome: home });
       await appendDeletionAuditEntry(
-        entry({ targetId: "agent-9", category: "pendingDeleteRetries", status: "failed", error: "locked" }),
+        entry({ targetId: "agent-9", category: "uncleanedNativeResiduals", status: "failed", error: "locked" }),
         { paseoHome: home },
       );
       const lines = (await readFile(filePath, "utf8")).trim().split("\n");

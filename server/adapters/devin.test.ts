@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -200,25 +200,68 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
     insert.run("owned-gen", longTitle, now - 300); // active/owned
     db.close();
 
-    const items = await devinAdapter.scanEphemeralOrphans!({
+    const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: appdata },
       activeNativeSessionIds: new Set(["owned-gen"]),
     });
-    expect(items).toHaveLength(1);
-    expect(items[0]!.provider).toBe("devin");
-    expect(items[0]!.nativeSessionId).toBe("idle-orphan");
-    expect(items[0]!.reason).toBe("title_generation_session");
-    expect(items[0]!.detail).toBe(longTitle.slice(0, 80));
-    expect(items[0]!.detail).toHaveLength(80);
+    expect(result.warnings).toEqual([]);
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]!.provider).toBe("devin");
+    expect(result.items[0]!.nativeSessionId).toBe("idle-orphan");
+    expect(result.items[0]!.reason).toBe("title_generation_session");
+    expect(result.items[0]!.detail).toBe(longTitle.slice(0, 80));
+    expect(result.items[0]!.detail).toHaveLength(80);
   });
 
-  test("returns empty when the database is missing", async () => {
-    const items = await devinAdapter.scanEphemeralOrphans!({
+  test("returns a clean empty result when the database is missing", async () => {
+    const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: path.join(root, "AppData", "Roaming") },
       activeNativeSessionIds: new Set(),
     });
-    expect(items).toEqual([]);
+    expect(result).toEqual({ items: [], warnings: [] });
+  });
+
+  test("non-Windows without an explicit APPDATA has nothing to scan", async () => {
+    const result = await devinAdapter.scanEphemeralOrphans!({
+      home: root,
+      env: {},
+      platform: "linux",
+      activeNativeSessionIds: new Set(),
+    });
+    expect(result).toEqual({ items: [], warnings: [] });
+  });
+
+  test("an existing but corrupt database surfaces a warning instead of silence", async () => {
+    const appdata = path.join(root, "AppData", "Roaming");
+    const dbDir = path.join(appdata, "devin", "cli");
+    await mkdir(dbDir, { recursive: true });
+    await writeFile(path.join(dbDir, "sessions.db"), "this is not a sqlite file");
+    const result = await devinAdapter.scanEphemeralOrphans!({
+      home: root,
+      env: { APPDATA: appdata },
+      activeNativeSessionIds: new Set(),
+    });
+    expect(result.items).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("devin session scan failed");
+  });
+
+  test("an existing database with a changed schema surfaces a warning", async () => {
+    const appdata = path.join(root, "AppData", "Roaming");
+    const dbDir = path.join(appdata, "devin", "cli");
+    await mkdir(dbDir, { recursive: true });
+    const db = await openFixtureDb(path.join(dbDir, "sessions.db"));
+    db.exec("CREATE TABLE unrelated_table (x TEXT)");
+    db.close();
+    const result = await devinAdapter.scanEphemeralOrphans!({
+      home: root,
+      env: { APPDATA: appdata },
+      activeNativeSessionIds: new Set(),
+    });
+    expect(result.items).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("devin session scan failed");
   });
 });

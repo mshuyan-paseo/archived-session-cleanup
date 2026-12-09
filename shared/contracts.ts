@@ -23,6 +23,9 @@ export const cleanupResultSchema = z.object({
   providerDeleted: z.boolean(),
   paseoDeleted: z.boolean(),
   error: z.string().nullable(),
+  /** Pre-extracted before deletion so the audit log never records nulls. */
+  provider: z.string().nullable(),
+  nativeSessionId: z.string().nullable(),
 });
 
 export const listArchivedSessions = defineRpc({
@@ -64,14 +67,13 @@ export type CleanupResult = z.output<typeof cleanupResultSchema>;
 export type UnarchiveResult = z.output<typeof unarchiveResultSchema>;
 
 // ---------------------------------------------------------------------------
-// Consistency audit & repair (module 4)
+// Consistency audit & repair (3 categories after the architecture convergence)
 // ---------------------------------------------------------------------------
 
 export const auditCategorySchema = z.enum([
   "orphanWorkspaceAgents",
-  "unsyncedNativeArchives",
   "ephemeralOrphans",
-  "pendingDeleteRetries",
+  "uncleanedNativeResiduals",
 ]);
 
 export const orphanWorkspaceAgentSchema = z.object({
@@ -82,12 +84,6 @@ export const orphanWorkspaceAgentSchema = z.object({
   reason: z.enum(["workspace_archived", "workspace_missing"]),
 });
 
-export const unsyncedNativeArchiveSchema = z.object({
-  agentId: z.string(),
-  provider: z.string(),
-  nativeSessionId: z.string(),
-});
-
 export const ephemeralOrphanItemSchema = z.object({
   provider: z.string(),
   nativeSessionId: z.string(),
@@ -95,19 +91,22 @@ export const ephemeralOrphanItemSchema = z.object({
   detail: z.string().nullable(),
 });
 
-export const pendingDeleteRetrySchema = z.object({
+/**
+ * A native residual whose Paseo record was deleted externally and whose
+ * native session has not been cleaned yet (bounded persistent queue).
+ */
+export const uncleanedNativeResidualSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
-  nativeSessionId: z.string().nullable(),
-  retryCount: z.number(),
+  nativeSessionId: z.string(),
+  detectedAt: z.string(),
   lastError: z.string().nullable(),
 });
 
 export const auditCountsSchema = z.object({
   orphanWorkspaceAgents: z.number(),
-  unsyncedNativeArchives: z.number(),
   ephemeralOrphans: z.number(),
-  pendingDeleteRetries: z.number(),
+  uncleanedNativeResiduals: z.number(),
 });
 
 export const consistencyAuditRpc = defineRpc({
@@ -117,9 +116,8 @@ export const consistencyAuditRpc = defineRpc({
     generatedAt: z.string(),
     counts: auditCountsSchema,
     orphanWorkspaceAgents: z.array(orphanWorkspaceAgentSchema),
-    unsyncedNativeArchives: z.array(unsyncedNativeArchiveSchema),
     ephemeralOrphans: z.array(ephemeralOrphanItemSchema),
-    pendingDeleteRetries: z.array(pendingDeleteRetrySchema),
+    uncleanedNativeResiduals: z.array(uncleanedNativeResidualSchema),
     /** Read/scan problems surfaced to the UI instead of being swallowed (G3). */
     warnings: z.array(z.string()).default([]),
   }),
@@ -135,16 +133,34 @@ export const repairResultSchema = z.object({
 
 export const consistencyRepairRpc = defineRpc({
   name: "archived-cleanup.repair",
-  input: z.object({
-    categories: z.array(auditCategorySchema).min(1),
-    dryRun: z.boolean().default(true),
-    /**
-     * P4 hard-delete gate: required (non-empty) when executing irreversible
-     * categories (`ephemeralOrphans`, `pendingDeleteRetries`) with
-     * `dryRun: false`. Only targetIds in this set may be deleted.
-     */
-    confirmTargetIds: z.array(z.string()).optional(),
-  }),
+  input: z
+    .object({
+      categories: z.array(auditCategorySchema).min(1),
+      dryRun: z.boolean().default(true),
+      /**
+       * P4 hard-delete gate: required (non-empty) when executing irreversible
+       * categories (`ephemeralOrphans`, `uncleanedNativeResiduals`) with
+       * `dryRun: false`. Only targetIds in this set may be deleted.
+       */
+      confirmTargetIds: z.array(z.string()).optional(),
+    })
+    .superRefine((value, ctx) => {
+      const irreversible =
+        value.categories.includes("ephemeralOrphans") ||
+        value.categories.includes("uncleanedNativeResiduals");
+      if (
+        value.dryRun === false &&
+        irreversible &&
+        (!value.confirmTargetIds || value.confirmTargetIds.length === 0)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation",
+          path: ["confirmTargetIds"],
+        });
+      }
+    }),
   output: z.object({
     dryRun: z.boolean(),
     results: z.array(repairResultSchema),
@@ -153,9 +169,8 @@ export const consistencyRepairRpc = defineRpc({
 
 export type AuditCategory = z.output<typeof auditCategorySchema>;
 export type OrphanWorkspaceAgent = z.output<typeof orphanWorkspaceAgentSchema>;
-export type UnsyncedNativeArchive = z.output<typeof unsyncedNativeArchiveSchema>;
 export type EphemeralOrphanItem = z.output<typeof ephemeralOrphanItemSchema>;
-export type PendingDeleteRetry = z.output<typeof pendingDeleteRetrySchema>;
+export type UncleanedNativeResidual = z.output<typeof uncleanedNativeResidualSchema>;
 export type AuditCounts = z.output<typeof auditCountsSchema>;
 export type ConsistencyAuditReport = z.output<typeof consistencyAuditRpc.output>;
 export type RepairResult = z.output<typeof repairResultSchema>;

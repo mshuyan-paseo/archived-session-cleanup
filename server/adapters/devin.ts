@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -5,12 +6,12 @@ import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import type {
   AdapterDependencies,
-  EphemeralOrphanItem,
   EphemeralScanContext,
+  EphemeralScanResult,
   NativeTarget,
   ProviderLifecycleAdapter,
 } from "./types";
-import { isMissingSessionError, runProviderCommand } from "./util";
+import { errorMessage, isMissingSessionError, runProviderCommand } from "./util";
 
 /** Devin's temporary title-generation sessions start their title with this. */
 export const DEVIN_TITLE_GENERATION_PREFIX = "Generate a title and a git branch name for";
@@ -44,8 +45,9 @@ export function isDevinEphemeralCandidate(
  * Minimal structural contract for the node:sqlite surface this adapter uses.
  * The repo's @types/node predates node:sqlite, so the module is loaded through
  * an indirect dynamic import and typed structurally; a literal
- * `import("node:sqlite")` would not typecheck here. Runtime availability is
- * probed inside the try/catch and degrades to an empty scan when absent.
+ * `import("node:sqlite")` would not typecheck here. When the database file
+ * exists but the module/open/query fails, the error is surfaced as a scan
+ * warning — never silently swallowed.
  */
 interface SqliteRow {
   [column: string]: unknown;
@@ -63,13 +65,12 @@ interface SqliteModule {
 
 /**
  * Devin stores sessions in %APPDATA%/devin/cli/sessions.db keyed by slug.
- * Strategy 1A: no native soft-archive; hard delete goes through
- * `devin rm <slug> --force`.
+ * No native soft-archive sync; hard delete goes through `devin rm <slug> --force`.
  */
 export const devinAdapter: ProviderLifecycleAdapter = {
   id: "devin",
   matches: (provider) => provider === "devin",
-  capabilities: { softArchive: false, hardDelete: true, detectEphemeral: true },
+  capabilities: { hardDelete: true, detectEphemeral: true },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return record.persistence?.nativeHandle ?? record.persistence?.sessionId ?? null;
   },
@@ -93,15 +94,36 @@ export const devinAdapter: ProviderLifecycleAdapter = {
       throw error;
     }
   },
-  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralOrphanItem[]> {
+  async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const home = context.home ?? homedir();
     const env = context.env ?? process.env;
+    const platform = context.platform ?? process.platform;
+    const appData = env.APPDATA?.trim();
+    // Devin's CLI store is Windows-only (%APPDATA%). On other platforms
+    // without an explicit APPDATA override there is nothing to scan.
+    if (platform !== "win32" && !appData) return { items: [], warnings: [] };
     const dbPath = path.join(
-      env.APPDATA ?? path.join(home, "AppData", "Roaming"),
+      appData || path.join(home, "AppData", "Roaming"),
       "devin",
       "cli",
       "sessions.db",
     );
+
+    // Existence probe first: a missing database means Devin is not installed
+    // (or has no data yet) on this machine — a clean empty scan.
+    try {
+      await stat(dbPath);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") return { items: [], warnings: [] };
+      return {
+        items: [],
+        warnings: [
+          `devin session scan failed: cannot access ${dbPath}: ${errorMessage(error, "unknown error")}`,
+        ],
+      };
+    }
+
     let db: SqliteDatabase | null = null;
     try {
       const specifier: string = "node:sqlite";
@@ -109,7 +131,7 @@ export const devinAdapter: ProviderLifecycleAdapter = {
       db = new DatabaseSync(dbPath, { readOnly: true });
       const rows = db.prepare("SELECT id, title, last_activity_at FROM sessions").all();
       const nowSeconds = Math.floor(Date.now() / 1000);
-      const items: EphemeralOrphanItem[] = [];
+      const items: EphemeralScanResult["items"] = [];
       for (const row of rows) {
         const id = row.id;
         if (typeof id !== "string" || !SAFE_ID_SHAPE.test(id)) continue;
@@ -127,10 +149,14 @@ export const devinAdapter: ProviderLifecycleAdapter = {
           detail: title ? title.slice(0, DETAIL_MAX_LENGTH) : null,
         });
       }
-      return items;
-    } catch {
-      // Module unavailable, database missing, or permission error -> no scan.
-      return [];
+      return { items, warnings: [] };
+    } catch (error) {
+      // The database exists but the scan failed (module unavailable, locked,
+      // permission denied, corrupt, schema change): surface the exact error.
+      return {
+        items: [],
+        warnings: [`devin session scan failed: ${errorMessage(error, "unknown error")}`],
+      };
     } finally {
       try {
         db?.close();

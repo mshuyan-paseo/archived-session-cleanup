@@ -4,119 +4,22 @@ import path from "node:path";
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  readAgentRecords,
-  readAgentRecordsWithDiagnostics,
   readWorkspaceRecords,
   readWorkspaceRecordsWithDiagnostics,
+  resolvePaseoHome,
 } from "./storage";
 
-describe("readAgentRecords", () => {
-  test("reads archived and active agent records from Paseo home", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-storage-"));
-    try {
-      const agentsDir = path.join(home, "agents", "workspace");
-      await mkdir(agentsDir, { recursive: true });
-      await writeFile(
-        path.join(agentsDir, "agent-1.json"),
-        JSON.stringify({
-          id: "agent-1",
-          provider: "codex",
-          cwd: "/workspace/project",
-          title: "Archived",
-          archivedAt: "2026-10-22T00:00:00.000Z",
-          persistence: { provider: "codex", sessionId: "thread-1" },
-        }),
-        "utf8",
-      );
-      await writeFile(
-        path.join(agentsDir, "agent-2.json"),
-        JSON.stringify({
-          id: "agent-2",
-          provider: "opencode",
-          cwd: "/workspace/project",
-          archivedAt: null,
-          persistence: { provider: "opencode", sessionId: "ses-1" },
-        }),
-        "utf8",
-      );
+/**
+ * Task G module 1: agent-record disk reads were removed from storage; only the
+ * read-only workspace projection remains (the official SDK does not return
+ * archived workspaces yet).
+ */
 
-      const records = await readAgentRecords(home);
-
-      expect(records).toHaveLength(2);
-      expect(records.find((record) => record.id === "agent-1")).toMatchObject({
-        provider: "codex",
-        archivedAt: "2026-10-22T00:00:00.000Z",
-        persistence: { provider: "codex", sessionId: "thread-1" },
-      });
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("readAgentRecordsWithDiagnostics", () => {
-  test("a clean read reports no missing directory and no skips", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-diag-clean-"));
-    try {
-      const agentsDir = path.join(home, "agents");
-      await mkdir(agentsDir, { recursive: true });
-      await writeFile(
-        path.join(agentsDir, "a.json"),
-        JSON.stringify({ id: "a", provider: "codex", cwd: "/w", archivedAt: null }),
-        "utf8",
-      );
-      const diagnostics = await readAgentRecordsWithDiagnostics(home);
-      expect(diagnostics.directoryMissing).toBe(false);
-      expect(diagnostics.skippedCount).toBe(0);
-      expect(diagnostics.unreadableFiles).toEqual([]);
-      expect(diagnostics.records.map((record) => record.id)).toEqual(["a"]);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
-  });
-
-  test("a missing agents directory is reported as directoryMissing (ENOENT)", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-diag-missing-"));
-    try {
-      const diagnostics = await readAgentRecordsWithDiagnostics(home);
-      expect(diagnostics.directoryMissing).toBe(true);
-      expect(diagnostics.records).toEqual([]);
-      expect(diagnostics.skippedCount).toBe(0);
-      // Compatibility wrapper keeps returning [] for a missing directory.
-      expect(await readAgentRecords(home)).toEqual([]);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
-  });
-
-  test("corrupt and invalid files are skipped and counted, valid ones survive", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-diag-corrupt-"));
-    try {
-      const agentsDir = path.join(home, "agents");
-      await mkdir(agentsDir, { recursive: true });
-      await writeFile(
-        path.join(agentsDir, "good.json"),
-        JSON.stringify({ id: "good", provider: "codex", cwd: "/w", archivedAt: null }),
-        "utf8",
-      );
-      await writeFile(path.join(agentsDir, "corrupt.json"), "{not json", "utf8");
-      await writeFile(
-        path.join(agentsDir, "invalid.json"),
-        JSON.stringify({ id: "no-provider-or-cwd" }),
-        "utf8",
-      );
-      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-      const diagnostics = await readAgentRecordsWithDiagnostics(home);
-      warn.mockRestore();
-      expect(diagnostics.directoryMissing).toBe(false);
-      expect(diagnostics.skippedCount).toBe(2);
-      expect(diagnostics.unreadableFiles).toHaveLength(2);
-      expect(diagnostics.records.map((record) => record.id)).toEqual(["good"]);
-      // Compatibility wrapper returns only the valid records.
-      expect((await readAgentRecords(home)).map((record) => record.id)).toEqual(["good"]);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-    }
+describe("resolvePaseoHome", () => {
+  test("honors PASEO_HOME and falls back to ~/.paseo", () => {
+    expect(resolvePaseoHome({ PASEO_HOME: "C:\\custom-paseo" })).toBe("C:\\custom-paseo");
+    expect(resolvePaseoHome({ PASEO_HOME: "   " })).toMatch(/\.paseo$/);
+    expect(resolvePaseoHome({})).toMatch(/\.paseo$/);
   });
 });
 
@@ -141,13 +44,53 @@ describe("readWorkspaceRecordsWithDiagnostics", () => {
 
       await writeFile(
         wsFile,
-        JSON.stringify([{ workspaceId: "ws-1", archivedAt: null, background: false }]),
+        JSON.stringify([
+          { workspaceId: "ws-1", archivedAt: null, background: false },
+          { workspaceId: "ws-archived", archivedAt: "2026-11-01T00:00:00.000Z", background: true },
+        ]),
         "utf8",
       );
       const clean = await readWorkspaceRecordsWithDiagnostics(home);
       expect(clean.fileMissing).toBe(false);
       expect(clean.readError).toBeNull();
-      expect(clean.records.map((record) => record.workspaceId)).toEqual(["ws-1"]);
+      expect(clean.records).toEqual([
+        { workspaceId: "ws-1", archivedAt: null, background: false, metadata: null },
+        {
+          workspaceId: "ws-archived",
+          archivedAt: "2026-11-01T00:00:00.000Z",
+          background: true,
+          metadata: null,
+        },
+      ]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("a non-array document is reported as a read error, never as missing", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-ws-shape-"));
+    try {
+      await mkdir(path.join(home, "projects"), { recursive: true });
+      await writeFile(path.join(home, "projects", "workspaces.json"), "{}", "utf8");
+      const diagnostics = await readWorkspaceRecordsWithDiagnostics(home);
+      expect(diagnostics.fileMissing).toBe(false);
+      expect(diagnostics.readError).toContain("not an array");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("entries without a workspaceId are skipped", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-plugin-ws-skip-"));
+    try {
+      await mkdir(path.join(home, "projects"), { recursive: true });
+      await writeFile(
+        path.join(home, "projects", "workspaces.json"),
+        JSON.stringify([{ archivedAt: null }, { workspaceId: "ws-ok" }, null]),
+        "utf8",
+      );
+      const diagnostics = await readWorkspaceRecordsWithDiagnostics(home);
+      expect(diagnostics.records.map((record) => record.workspaceId)).toEqual(["ws-ok"]);
     } finally {
       await rm(home, { recursive: true, force: true });
     }

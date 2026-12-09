@@ -1,110 +1,21 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
-import type { ArchivedAgentRecord } from "./cleanup";
+/**
+ * Paseo home resolution + the ONE remaining read-only disk projection.
+ *
+ * Architecture convergence (task G module 1): all direct reads of the
+ * `~/.paseo/agents/` JSON records were removed — agent state now comes
+ * exclusively from the official SDK through `server/paseo/gateway.ts`.
+ *
+ * `projects/workspaces.json` stays read-only here because the official
+ * `WorkspaceDescriptorPayload` does not return archived workspaces yet, and
+ * the audit must distinguish `workspace_archived` from `workspace_missing`.
+ */
 
 export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
-}
-
-/**
- * Diagnostics for an agent-record scan (P2): callers must be able to tell a
- * missing directory, skipped unreadable/invalid files and a clean read apart,
- * so a partial read is never mistaken for "these sessions no longer exist".
- */
-export interface AgentRecordsDiagnostics {
-  records: ArchivedAgentRecord[];
-  /** The `agents/` directory does not exist (ENOENT). */
-  directoryMissing: boolean;
-  /** Files that failed to read/parse or failed the record shape check. */
-  unreadableFiles: string[];
-  /** Number of skipped files (parse failures + invalid shapes). */
-  skippedCount: number;
-}
-
-export async function readAgentRecordsWithDiagnostics(
-  home = resolvePaseoHome(),
-): Promise<AgentRecordsDiagnostics> {
-  const agentsDir = path.join(home, "agents");
-  const diagnostics: AgentRecordsDiagnostics = {
-    records: [],
-    directoryMissing: false,
-    unreadableFiles: [],
-    skippedCount: 0,
-  };
-
-  let files: string[];
-  try {
-    files = await collectJsonFiles(agentsDir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      diagnostics.directoryMissing = true;
-      return diagnostics;
-    }
-    throw error;
-  }
-
-  for (const file of files) {
-    try {
-      const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<ArchivedAgentRecord>;
-      if (!isArchivedAgentRecord(parsed)) {
-        diagnostics.unreadableFiles.push(file);
-        diagnostics.skippedCount += 1;
-        console.warn(`[archived-session-cleanup] Skipping invalid agent record ${file}`);
-        continue;
-      }
-      diagnostics.records.push({
-        id: parsed.id,
-        provider: parsed.provider,
-        cwd: parsed.cwd,
-        workspaceId: typeof parsed.workspaceId === "string" ? parsed.workspaceId : null,
-        title: parsed.title ?? null,
-        archivedAt: parsed.archivedAt ?? null,
-        persistence: parsed.persistence ?? null,
-        runtimeInfo: parsed.runtimeInfo ?? null,
-        labels:
-          parsed.labels && typeof parsed.labels === "object"
-            ? (parsed.labels as Record<string, string>)
-            : null,
-        background: parsed.background === true,
-      });
-    } catch (error) {
-      diagnostics.unreadableFiles.push(file);
-      diagnostics.skippedCount += 1;
-      console.warn(`[archived-session-cleanup] Skipping unreadable agent record ${file}`, error);
-    }
-  }
-
-  return diagnostics;
-}
-
-/** Compatibility export: records only, for callers that do not need diagnostics. */
-export async function readAgentRecords(home = resolvePaseoHome()): Promise<ArchivedAgentRecord[]> {
-  return (await readAgentRecordsWithDiagnostics(home)).records;
-}
-
-async function collectJsonFiles(directory: string): Promise<string[]> {
-  // ENOENT propagates so the diagnostics reader can report a missing root.
-  const entries = await readdir(directory, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    const target = path.join(directory, entry.name);
-    if (entry.isDirectory()) {
-      files.push(...(await collectJsonFiles(target)));
-    } else if (entry.isFile() && entry.name.endsWith(".json")) {
-      files.push(target);
-    }
-  }
-  return files;
-}
-
-function isArchivedAgentRecord(value: Partial<ArchivedAgentRecord>): value is ArchivedAgentRecord {
-  return (
-    typeof value.id === "string" &&
-    typeof value.provider === "string" &&
-    typeof value.cwd === "string"
-  );
 }
 
 export interface PaseoWorkspaceRecord {

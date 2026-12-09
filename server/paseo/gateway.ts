@@ -1,0 +1,373 @@
+/**
+ * Single Paseo communication gateway (task G module 1).
+ *
+ * Converges the former four access channels (direct `.paseo/agents/*.json`
+ * reads, forked `paseo` CLI subprocesses, two ad-hoc WebSocket clients and the
+ * SDK) into one module:
+ *
+ *  - Read-only queries (`listAgents`, `reloadAgent`) go through the official
+ *    `context.paseo: PaseoApi` provided by the plugin server context, with a
+ *    complete pagination loop over `page: { limit, cursor }` /
+ *    `pageInfo: { hasMore, nextCursor }`.
+ *  - `deleteAgent` / `restoreWorkspace` fill a documented SDK gap: the
+ *    high-level `PaseoApi` does not yet expose them, and `PluginServerContext`
+ *    offers no long-lived `server.paseo` for background observation at startup.
+ *    They share ONE managed local `DaemonClient` connection (lazy connect with
+ *    concurrent-connect dedup, transport auto-reconnect, single client id
+ *    "archived-session-cleanup-gateway"), released by `dispose()`.
+ *  - `startObservation` reuses that same underlying client through
+ *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
+ *    `status.server_info`, dispatching snapshots, upserts and deletion events.
+ *
+ * `deleteAgent` resolves only after the daemon answered `agent_deleted`
+ * (verified in @getpaseo/client 0.20.2 daemon-client-core.js), so callers never
+ * need the former 3s/100ms disk-polling existence check.
+ */
+
+import {
+  createPaseoApi,
+  type PaseoAgent,
+  type PaseoAgentListResult,
+  type PaseoApi,
+} from "@getpaseo/client";
+import { createHostClient } from "@getpaseo/client/node";
+
+import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
+import { assertSafeId } from "../safe-id";
+import { resolvePaseoHome } from "../storage";
+import { readLocalCredentialToken, resolveLocalDaemonAddress } from "./local-daemon";
+
+/** Public SDK type derivation without importing internal entry points. */
+export type GatewayDaemonClient = ReturnType<typeof createHostClient>;
+type DaemonEventHandler = Parameters<GatewayDaemonClient["subscribe"]>[0];
+export type GatewayDaemonEvent = Parameters<DaemonEventHandler>[0];
+
+export type PaseoAgentStatus = PaseoAgent["status"];
+
+/**
+ * Unified agent record: every field `ArchivedAgentRecord` consumers need,
+ * normalized to explicit nulls, plus the live runtime `status`.
+ */
+export interface PaseoAgentRecord {
+  id: string;
+  provider: string;
+  cwd: string;
+  workspaceId: string | null;
+  title: string | null;
+  archivedAt: string | null;
+  persistence: ArchivedAgentPersistence | null;
+  runtimeInfo: ArchivedAgentRuntimeInfo | null;
+  labels: Record<string, string> | null;
+  background: boolean;
+  status: PaseoAgentStatus;
+}
+
+export function agentRecordFromSnapshot(agent: PaseoAgent): PaseoAgentRecord {
+  return {
+    id: agent.id,
+    provider: agent.provider,
+    cwd: agent.cwd,
+    workspaceId: agent.workspaceId ?? null,
+    title: agent.title ?? null,
+    archivedAt: agent.archivedAt ?? null,
+    persistence: agent.persistence ?? null,
+    runtimeInfo: agent.runtimeInfo ?? null,
+    labels: agent.labels ?? null,
+    background: agent.background === true,
+    status: agent.status,
+  };
+}
+
+/** The one filter every full-agent query in this plugin uses. */
+export const FULL_AGENT_FILTER = {
+  includeArchived: true,
+  includeBackground: true,
+  includeInternal: false,
+} as const;
+
+const PAGE_LIMIT = 200;
+/** Deterministic runaway guard: no legitimate daemon has 200k agents. */
+const MAX_PAGES = 1000;
+
+export interface GatewayObservationCallbacks {
+  /** Full snapshot: initial connect, reconnect restore, or server_info resync. */
+  onSnapshot(records: PaseoAgentRecord[]): void;
+  /** One `agent_update` upsert with the freshest snapshot. */
+  onUpdate(record: PaseoAgentRecord): void;
+  /** `agent_deleted` or `agent_update(kind: "remove")`. */
+  onDeleted(agentId: string): void;
+  /** Observation setup/runtime failures (never thrown into the event loop). */
+  onError?(error: unknown): void;
+}
+
+export interface GatewayClientConfig {
+  clientId: string;
+  clientType: "cli";
+  localCredential: () => string | undefined;
+  connectTimeoutMs: number;
+  reconnect: { enabled: boolean };
+  suppressSendErrors: boolean;
+}
+
+export type GatewayClientFactory = (
+  address: string,
+  config: GatewayClientConfig,
+) => GatewayDaemonClient;
+
+export type GatewayApiFactory = (client: GatewayDaemonClient, signal: AbortSignal) => PaseoApi;
+
+export interface PaseoGatewayOptions {
+  paseoHome?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Injectable for unit tests; defaults to the public createHostClient. */
+  createDaemonClient?: GatewayClientFactory;
+  /** Injectable for unit tests; defaults to createPaseoApi on the same client. */
+  createApi?: GatewayApiFactory;
+  logger?: { warn: (...args: unknown[]) => void };
+}
+
+export interface PaseoGateway {
+  /** Full paginated agent list through the official plugin-context API. */
+  listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]>;
+  /**
+   * Unarchive-capable reload through `ref.reload()`: the daemon's refresh path
+   * clears the archived state and the returned snapshot is re-fetched fresh.
+   */
+  reloadAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
+  /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
+  deleteAgent(agentId: string): Promise<void>;
+  /** Managed-connection workspace restore (explicit unarchive flow only). */
+  restoreWorkspace(workspaceId: string): Promise<void>;
+  /** Long-lived observation on the same managed connection; returns stop(). */
+  startObservation(callbacks: GatewayObservationCallbacks): () => void;
+  /** Release every subscription and close the managed connection. */
+  dispose(): Promise<void>;
+}
+
+export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGateway {
+  const log = options.logger ?? console;
+  const paseoHome = options.paseoHome ?? resolvePaseoHome(options.env);
+  const clientFactory: GatewayClientFactory =
+    options.createDaemonClient ?? ((address, config) => createHostClient(address, config));
+  const apiFactory: GatewayApiFactory =
+    options.createApi ?? ((client, signal) => createPaseoApi(client, { signal }));
+
+  let client: GatewayDaemonClient | null = null;
+  let connectPromise: Promise<GatewayDaemonClient> | null = null;
+  let disposed = false;
+  const observationStops = new Set<() => void>();
+
+  /** Lazy connect with concurrent-connect dedup; reconnects after drops. */
+  async function ensureClient(): Promise<GatewayDaemonClient> {
+    if (disposed) throw new Error("Paseo gateway is disposed");
+    if (client && client.isConnected) return client;
+    if (!connectPromise) {
+      if (!client) {
+        const address = resolveLocalDaemonAddress(paseoHome);
+        client = clientFactory(address, {
+          clientId: "archived-session-cleanup-gateway",
+          clientType: "cli",
+          localCredential: () => readLocalCredentialToken(paseoHome) ?? undefined,
+          connectTimeoutMs: 5_000,
+          reconnect: { enabled: true },
+          suppressSendErrors: true,
+        });
+      }
+      const instance = client;
+      connectPromise = instance
+        .connect()
+        .then(() => instance)
+        .finally(() => {
+          connectPromise = null;
+        });
+    }
+    return connectPromise;
+  }
+
+  async function listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]> {
+    const records: PaseoAgentRecord[] = [];
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+      const result: PaseoAgentListResult = await paseo.agents.list({
+        filter: { ...FULL_AGENT_FILTER },
+        page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+      });
+      for (const entry of result.entries) records.push(agentRecordFromSnapshot(entry.agent));
+      if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return records;
+      if (result.pageInfo.nextCursor === cursor) {
+        throw new Error("Paseo agent list pagination stalled: repeated nextCursor");
+      }
+      cursor = result.pageInfo.nextCursor;
+    }
+    throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
+  }
+
+  async function reloadAgent(
+    paseo: PaseoApi,
+    agentId: string,
+  ): Promise<PaseoAgentRecord | null> {
+    const ref = paseo.agents.ref(assertSafeId(agentId, "Paseo agent"));
+    const result = await ref.reload();
+    return result?.agent ? agentRecordFromSnapshot(result.agent) : null;
+  }
+
+  async function deleteAgent(agentId: string): Promise<void> {
+    const id = assertSafeId(agentId, "Paseo agent");
+    const daemon = await ensureClient();
+    // The SDK resolves only after the daemon finished close+persist+delete and
+    // answered `agent_deleted` — no disk polling needed.
+    await daemon.deleteAgent(id);
+  }
+
+  async function restoreWorkspace(workspaceId: string): Promise<void> {
+    const id = assertSafeId(workspaceId, "Paseo workspace");
+    const daemon = await ensureClient();
+    await daemon.restoreWorkspace(id);
+  }
+
+  /** Merge the remaining pages after a (possibly partial) first page. */
+  async function collectRemainingPages(
+    api: PaseoApi,
+    first: PaseoAgentListResult,
+    into: PaseoAgentRecord[],
+  ): Promise<void> {
+    let pageInfo = first.pageInfo;
+    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+      if (!pageInfo.hasMore || !pageInfo.nextCursor) return;
+      const next = await api.agents.list({
+        filter: { ...FULL_AGENT_FILTER },
+        page: { limit: PAGE_LIMIT, cursor: pageInfo.nextCursor },
+      });
+      for (const entry of next.entries) into.push(agentRecordFromSnapshot(entry.agent));
+      if (next.pageInfo.nextCursor === pageInfo.nextCursor) return;
+      pageInfo = next.pageInfo;
+    }
+  }
+
+  function startObservation(callbacks: GatewayObservationCallbacks): () => void {
+    let stopped = false;
+    const abort = new AbortController();
+    const releasers: Array<() => void> = [];
+    let observationApi: PaseoApi | null = null;
+    let resyncInFlight = false;
+
+    const emitSnapshot = async (api: PaseoApi, first: PaseoAgentListResult): Promise<void> => {
+      const records = first.entries.map((entry) => agentRecordFromSnapshot(entry.agent));
+      await collectRemainingPages(api, first, records);
+      if (!stopped) callbacks.onSnapshot(records);
+    };
+
+    const resync = (api: PaseoApi): void => {
+      if (stopped || resyncInFlight) return;
+      resyncInFlight = true;
+      void (async () => {
+        try {
+          const first = await api.agents.list({ filter: { ...FULL_AGENT_FILTER } });
+          await emitSnapshot(api, first);
+        } catch (error) {
+          if (!stopped) callbacks.onError?.(error);
+        } finally {
+          resyncInFlight = false;
+        }
+      })();
+    };
+
+    void (async () => {
+      try {
+        const daemon = await ensureClient();
+        if (stopped) return;
+        const api = apiFactory(daemon, abort.signal);
+        observationApi = api;
+
+        const listed = await api.agents.list({
+          filter: { ...FULL_AGENT_FILTER },
+          subscribe: {},
+        });
+        if (stopped) {
+          await listed.subscription.release().catch(() => {});
+          return;
+        }
+        releasers.push(() => void listed.subscription.release().catch(() => {}));
+        await emitSnapshot(api, listed);
+
+        listed.subscription.subscribe({
+          snapshot: (snapshot) => {
+            // Reconnect restore: a fresh (possibly partial) full snapshot.
+            void emitSnapshot(api, snapshot).catch((error) => {
+              if (!stopped) callbacks.onError?.(error);
+            });
+          },
+          update: (message) => {
+            if (stopped || message.type !== "agent_update") return;
+            if (message.payload.kind === "remove") {
+              callbacks.onDeleted(message.payload.agentId);
+            } else {
+              callbacks.onUpdate(agentRecordFromSnapshot(message.payload.agent));
+            }
+          },
+        });
+
+        // `agent_deleted` is delivered on the driver's normalized event stream.
+        releasers.push(
+          daemon.subscribe((event) => {
+            if (!stopped && event.type === "agent_deleted") callbacks.onDeleted(event.agentId);
+          }),
+        );
+
+        // server_info observation: after a daemon (re)start, resync the full
+        // snapshot so the in-memory index converges even if events were missed.
+        const events = api.observeEvents(["status.server_info"], { signal: abort.signal });
+        releasers.push(() => void events.release().catch(() => {}));
+        events.subscribe({
+          snapshot: () => {},
+          update: (message) => {
+            if (
+              message.type === "status" &&
+              (message.payload as { status?: string }).status === "server_info"
+            ) {
+              resync(api);
+            }
+          },
+        });
+      } catch (error) {
+        if (!stopped) {
+          log.warn("[archived-session-cleanup] gateway observation unavailable", error);
+          callbacks.onError?.(error);
+        }
+      }
+    })();
+
+    const stop = (): void => {
+      if (stopped) return;
+      stopped = true;
+      abort.abort();
+      for (const release of releasers) {
+        try {
+          release();
+        } catch {
+          // already released
+        }
+      }
+      releasers.length = 0;
+      if (observationApi) {
+        void observationApi.dispose().catch(() => {});
+        observationApi = null;
+      }
+      observationStops.delete(stop);
+    };
+    observationStops.add(stop);
+    return stop;
+  }
+
+  async function dispose(): Promise<void> {
+    if (disposed) return;
+    disposed = true;
+    for (const stop of [...observationStops]) stop();
+    const instance = client;
+    client = null;
+    connectPromise = null;
+    if (instance) await instance.close().catch(() => {});
+  }
+
+  return { listAgents, reloadAgent, deleteAgent, restoreWorkspace, startObservation, dispose };
+}

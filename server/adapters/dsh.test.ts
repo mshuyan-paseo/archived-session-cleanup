@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeDshSessionId, dshAdapter } from "./dsh";
@@ -14,6 +14,9 @@ import type { AdapterDependencies, NativeTarget } from "./types";
 /**
  * Every fixture lives in a fresh mkdtemp home passed through deps.home /
  * context.home; the real ~/.dsh is never read or written by these tests.
+ *
+ * Task G option A: the plugin no longer reads/writes/locks workspace.json.
+ * Several tests below assert the file stays byte-for-byte untouched.
  */
 
 const SLUG = "--C-Users-Administrator--";
@@ -69,13 +72,6 @@ const sessionsPath = (home: string) => path.join(dshDir(home), "sessions");
 const projcachePath = (home: string) =>
   path.join(storagesPath(home), "session_projcache", "sessions");
 
-interface TestWorkspaceDoc {
-  unit?: unknown;
-  tables?: unknown;
-  global: { archivedSessionIds: string[]; [key: string]: unknown };
-  [key: string]: unknown;
-}
-
 async function writeWorkspace(home: string, doc: unknown): Promise<void> {
   await mkdir(storagesPath(home), { recursive: true });
   await writeFile(workspacePath(home), JSON.stringify(doc, null, 2), "utf8");
@@ -83,10 +79,6 @@ async function writeWorkspace(home: string, doc: unknown): Promise<void> {
 
 async function readWorkspaceRaw(home: string): Promise<string> {
   return readFile(workspacePath(home), "utf8");
-}
-
-async function readWorkspace(home: string): Promise<TestWorkspaceDoc> {
-  return JSON.parse(await readWorkspaceRaw(home)) as TestWorkspaceDoc;
 }
 
 async function writeTranscript(
@@ -148,17 +140,22 @@ function hex32(): string {
 }
 
 describe("dshAdapter contract", () => {
-  it("matches dsh and dsh-managed with full capabilities", () => {
+  it("matches dsh and dsh-managed with converged capabilities", () => {
     expect(dshAdapter.id).toBe("dsh");
     expect(dshAdapter.matches("dsh")).toBe(true);
     expect(dshAdapter.matches("dsh-managed")).toBe(true);
     expect(dshAdapter.matches("codex")).toBe(false);
     expect(dshAdapter.matches("")).toBe(false);
     expect(dshAdapter.capabilities).toEqual({
-      softArchive: true,
       hardDelete: true,
       detectEphemeral: true,
     });
+  });
+
+  it("no longer exposes any native soft-archive surface", () => {
+    expect("archiveNative" in dshAdapter).toBe(false);
+    expect("unarchiveNative" in dshAdapter).toBe(false);
+    expect("listNativeArchivedIds" in dshAdapter).toBe(false);
   });
 
   it("extracts native ids through plugin envelopes", () => {
@@ -175,154 +172,8 @@ describe("dshAdapter contract", () => {
   });
 });
 
-describe("archiveNative / unarchiveNative / listNativeArchivedIds", () => {
-  it("preserves every other workspace field and is idempotent", async () => {
-    const home = await makeHome();
-    const id = `session-${randomUUID()}`;
-    const doc: TestWorkspaceDoc = {
-      unit: { version: 4, nested: { keep: true } },
-      global: {
-        initialized: true,
-        defaultWorkspaceId: "ws-1",
-        workspaceIds: ["ws-1", "ws-2"],
-        pinnedSessionIds: ["session-pinned"],
-        archivedSessionIds: ["session-existing"],
-      },
-      tables: { sessions: { row: 1 } },
-      extraTopLevel: [1, 2, 3],
-    };
-    await writeWorkspace(home, doc);
-
-    await dshAdapter.archiveNative!(target(id), deps(home));
-    const after = await readWorkspace(home);
-    expect(after).toEqual({
-      ...doc,
-      global: { ...doc.global, archivedSessionIds: ["session-existing", id] },
-    });
-
-    // Second archive is a no-op: identical bytes, no duplicate entry.
-    const rawBefore = await readWorkspaceRaw(home);
-    await dshAdapter.archiveNative!(target(id), deps(home));
-    expect(await readWorkspaceRaw(home)).toBe(rawBefore);
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([
-      "session-existing",
-      id,
-    ]);
-  });
-
-  it("creates workspace.json with defaults when the file is missing", async () => {
-    const home = await makeHome();
-    const id = `session-${randomUUID()}`;
-    await dshAdapter.archiveNative!(target(id), deps(home));
-    expect(await readWorkspace(home)).toEqual({ global: { archivedSessionIds: [id] } });
-  });
-
-  it("rejects a null native session id", async () => {
-    const home = await makeHome();
-    await expect(dshAdapter.archiveNative!(target(null), deps(home))).rejects.toThrow();
-    await expect(dshAdapter.unarchiveNative!(target(null), deps(home))).rejects.toThrow();
-    expect(await exists(workspacePath(home))).toBe(false);
-  });
-
-  it("unarchive removes the id and its session- variant, keeping other fields", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    const doc: TestWorkspaceDoc = {
-      unit: { keep: 1 },
-      global: {
-        pinnedSessionIds: ["session-pinned"],
-        archivedSessionIds: [uuid, `session-${uuid}`, "session-other"],
-      },
-      tables: { keep: true },
-    };
-    await writeWorkspace(home, doc);
-
-    await dshAdapter.unarchiveNative!(target(uuid), deps(home));
-    expect(await readWorkspace(home)).toEqual({
-      ...doc,
-      global: { ...doc.global, archivedSessionIds: ["session-other"] },
-    });
-
-    // Passing the prefixed spelling also removes the bare UUID entry.
-    await writeWorkspace(home, {
-      global: { archivedSessionIds: [uuid, "session-other"] },
-    });
-    await dshAdapter.unarchiveNative!(target(`session-${uuid}`), deps(home));
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual(["session-other"]);
-  });
-
-  it("unarchive of an unknown id leaves the file untouched", async () => {
-    const home = await makeHome();
-    await writeWorkspace(home, { global: { archivedSessionIds: ["session-other"] } });
-    const rawBefore = await readWorkspaceRaw(home);
-    await dshAdapter.unarchiveNative!(target(`session-${randomUUID()}`), deps(home));
-    expect(await readWorkspaceRaw(home)).toBe(rawBefore);
-  });
-
-  it("lists raw entries plus stripped UUID variants", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    const orchestrator = `orchestrator-${hex32()}`;
-    await writeWorkspace(home, {
-      global: { archivedSessionIds: [`session-${uuid}`, orchestrator, "legacy-entry"] },
-    });
-    const ids = await dshAdapter.listNativeArchivedIds!(deps(home));
-    expect([...ids].sort()).toEqual(
-      [`session-${uuid}`, uuid, orchestrator, "legacy-entry"].sort(),
-    );
-  });
-
-  it("lists an empty set when workspace.json is missing", async () => {
-    const home = await makeHome();
-    const ids = await dshAdapter.listNativeArchivedIds!(deps(home));
-    expect(ids.size).toBe(0);
-  });
-});
-
-describe("workspace.json locking", () => {
-  it("serializes concurrent archives without lost updates", async () => {
-    const home = await makeHome();
-    await writeWorkspace(home, { global: { archivedSessionIds: [] } });
-    const ids = [randomUUID(), randomUUID(), randomUUID(), randomUUID()].map(
-      (uuid) => `session-${uuid}`,
-    );
-    await Promise.all(ids.map((id) => dshAdapter.archiveNative!(target(id), deps(home))));
-    const archived = (await readWorkspace(home)).global.archivedSessionIds;
-    expect(archived).toHaveLength(ids.length);
-    expect([...archived].sort()).toEqual([...ids].sort());
-    expect(await exists(path.join(storagesPath(home), "workspace.json.lock"))).toBe(false);
-  });
-
-  it("retries while a stale lock file exists and succeeds after it is removed", async () => {
-    const home = await makeHome();
-    await mkdir(storagesPath(home), { recursive: true });
-    const lockPath = path.join(storagesPath(home), "workspace.json.lock");
-    await writeFile(lockPath, "", "utf8");
-    const timer = setTimeout(() => {
-      void rm(lockPath, { force: true }).catch(() => {});
-    }, 80);
-    try {
-      const id = `session-${randomUUID()}`;
-      await dshAdapter.archiveNative!(target(id), deps(home));
-      expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([id]);
-      expect(await exists(lockPath)).toBe(false);
-    } finally {
-      clearTimeout(timer);
-    }
-  });
-
-  it("throws when the lock never becomes available", async () => {
-    const home = await makeHome();
-    await mkdir(storagesPath(home), { recursive: true });
-    await writeFile(path.join(storagesPath(home), "workspace.json.lock"), "", "utf8");
-    await expect(
-      dshAdapter.archiveNative!(target(`session-${randomUUID()}`), deps(home)),
-    ).rejects.toThrow(/lock/i);
-  });
-});
-
 describe("deleteNative", () => {
-  it("removes transcript dir, projcache pair and archive flag; keeps siblings", async () => {
+  it("removes transcript dir and projcache pair, keeps siblings and workspace.json bytes", async () => {
     const home = await makeHome();
     const uuid = randomUUID();
     const sibling = randomUUID();
@@ -335,7 +186,7 @@ describe("deleteNative", () => {
     await writeProjcache(home, `${sibling}.json`);
     await writeProjcache(home, `.${sibling}.tmp`);
     await writeProjcache(home, "unrelated.json");
-    const doc: TestWorkspaceDoc = {
+    const doc = {
       unit: { keep: 1 },
       global: {
         pinnedSessionIds: ["session-pinned"],
@@ -344,6 +195,7 @@ describe("deleteNative", () => {
       tables: { keep: true },
     };
     await writeWorkspace(home, doc);
+    const workspaceBefore = await readWorkspaceRaw(home);
 
     const result = await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home));
     expect(result).toBe("deleted");
@@ -356,10 +208,9 @@ describe("deleteNative", () => {
     expect(await exists(path.join(projcachePath(home), `${sibling}.json`))).toBe(true);
     expect(await exists(path.join(projcachePath(home), `.${sibling}.tmp`))).toBe(true);
     expect(await exists(path.join(projcachePath(home), "unrelated.json"))).toBe(true);
-    expect(await readWorkspace(home)).toEqual({
-      ...doc,
-      global: { ...doc.global, archivedSessionIds: ["session-other"] },
-    });
+    // Option A: workspace.json is DSH-private and must remain untouched.
+    expect(await readWorkspaceRaw(home)).toBe(workspaceBefore);
+    expect(await exists(path.join(storagesPath(home), "workspace.json.lock"))).toBe(false);
   });
 
   it("accepts the bare UUID spelling and deduplicates candidates", async () => {
@@ -368,12 +219,10 @@ describe("deleteNative", () => {
     await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
     await writeProjcache(home, `${uuid}.json`);
     await writeProjcache(home, `.${uuid}.tmp`);
-    await writeWorkspace(home, { global: { archivedSessionIds: [uuid, `session-${uuid}`] } });
 
     expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
     expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(false);
     expect(await readdir(projcachePath(home))).toEqual([]);
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([]);
   });
 
   it("deletes orchestrator sessions", async () => {
@@ -382,12 +231,10 @@ describe("deleteNative", () => {
     await writeTranscript(home, SLUG, id, compress('{"type":"session"}'));
     await writeProjcache(home, `${id}.json`);
     await writeProjcache(home, `.${id}.tmp`);
-    await writeWorkspace(home, { global: { archivedSessionIds: [id] } });
 
     expect(await dshAdapter.deleteNative!(target(id), deps(home))).toBe("deleted");
     expect(await exists(path.join(sessionsPath(home), SLUG, id))).toBe(false);
     expect(await readdir(projcachePath(home))).toEqual([]);
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([]);
   });
 
   it("returns missing when nothing matches and leaves unrelated data alone", async () => {
@@ -409,12 +256,13 @@ describe("deleteNative", () => {
     expect(await dshAdapter.deleteNative!(target(randomUUID()), deps(home))).toBe("missing");
   });
 
-  it("counts an archive-flag-only match as deleted", async () => {
+  it("an archive-flag-only match is missing now (workspace.json is never rewritten)", async () => {
     const home = await makeHome();
     const uuid = randomUUID();
     await writeWorkspace(home, { global: { archivedSessionIds: [`session-${uuid}`] } });
-    expect(await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home))).toBe("deleted");
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([]);
+    const before = await readWorkspaceRaw(home);
+    expect(await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home))).toBe("missing");
+    expect(await readWorkspaceRaw(home)).toBe(before);
   });
 
   it("does not create workspace.json when only transcripts exist", async () => {
@@ -463,18 +311,21 @@ describe("scanEphemeralOrphans", () => {
     const { size } = await stat(file);
     expect(size).toBeLessThan(500);
 
-    const items = await dshAdapter.scanEphemeralOrphans!({
+    const result = await dshAdapter.scanEphemeralOrphans!({
       activeNativeSessionIds: new Set(),
       home,
     });
-    expect(items).toEqual([
-      {
-        provider: "dsh",
-        nativeSessionId: uuid,
-        reason: "header_only_session",
-        detail: `${size} bytes compressed`,
-      },
-    ]);
+    expect(result).toEqual({
+      items: [
+        {
+          provider: "dsh",
+          nativeSessionId: uuid,
+          reason: "header_only_session",
+          detail: `${size} bytes compressed`,
+        },
+      ],
+      warnings: [],
+    });
   });
 
   it("excludes active ids, including the session- variant spelling", async () => {
@@ -483,16 +334,20 @@ describe("scanEphemeralOrphans", () => {
     await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
 
     expect(
-      await dshAdapter.scanEphemeralOrphans!({
-        activeNativeSessionIds: new Set([uuid]),
-        home,
-      }),
+      (
+        await dshAdapter.scanEphemeralOrphans!({
+          activeNativeSessionIds: new Set([uuid]),
+          home,
+        })
+      ).items,
     ).toEqual([]);
     expect(
-      await dshAdapter.scanEphemeralOrphans!({
-        activeNativeSessionIds: new Set([`session-${uuid}`]),
-        home,
-      }),
+      (
+        await dshAdapter.scanEphemeralOrphans!({
+          activeNativeSessionIds: new Set([`session-${uuid}`]),
+          home,
+        })
+      ).items,
     ).toEqual([]);
   });
 
@@ -508,7 +363,7 @@ describe("scanEphemeralOrphans", () => {
     await writeTranscript(home, SLUG, randomUUID(), Buffer.from("definitely not zstd data"));
 
     expect(
-      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
+      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home })).items,
     ).toEqual([]);
   });
 
@@ -526,7 +381,7 @@ describe("scanEphemeralOrphans", () => {
     expect(size).toBeGreaterThanOrEqual(500);
 
     expect(
-      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
+      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home })).items,
     ).toEqual([]);
   });
 
@@ -534,22 +389,22 @@ describe("scanEphemeralOrphans", () => {
     const home = await makeHome();
     const uuid = randomUUID();
     await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}\n\n'));
-    const items = await dshAdapter.scanEphemeralOrphans!({
+    const result = await dshAdapter.scanEphemeralOrphans!({
       activeNativeSessionIds: new Set(),
       home,
     });
-    expect(items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
   });
 
-  it("returns [] when the sessions root is missing", async () => {
+  it("returns an empty result when the sessions root is missing", async () => {
     const home = await makeHome();
     expect(
       await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
-    ).toEqual([]);
+    ).toEqual({ items: [], warnings: [] });
     await mkdir(dshDir(home), { recursive: true });
     expect(
       await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
-    ).toEqual([]);
+    ).toEqual({ items: [], warnings: [] });
   });
 
   it("is read-only and picks only the qualifying shell in a mixed tree", async () => {
@@ -573,49 +428,57 @@ describe("scanEphemeralOrphans", () => {
 
     const before = await snapshotDsh(home);
     const hitBytes = await readFile(hitFile);
-    const items = await dshAdapter.scanEphemeralOrphans!({
+    const result = await dshAdapter.scanEphemeralOrphans!({
       activeNativeSessionIds: new Set([`session-${active}`]),
       home,
     });
-    expect(items.map((item) => item.nativeSessionId)).toEqual([hit]);
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([hit]);
     expect(await readFile(hitFile)).toEqual(hitBytes);
     expect(await snapshotDsh(home)).toEqual(before);
   });
-});
 
-describe("atomic workspace writes", () => {
-  it("leaves no .tmp or lock residue after archive, unarchive and delete", async () => {
+  it("skips directories that are not well-formed session ids", async () => {
     const home = await makeHome();
+    const header = compress('{"type":"session"}\n');
+    await writeTranscript(home, SLUG, "not-a-session-dir", header);
+    await writeTranscript(home, SLUG, "random-folder", header);
     const uuid = randomUUID();
-    const id = `session-${uuid}`;
-    await writeWorkspace(home, {
-      unit: { keep: 1 },
-      global: { archivedSessionIds: [] },
-      tables: { keep: true },
+    await writeTranscript(home, SLUG, uuid, header);
+    const workerId = `worker-${randomBytes(16).toString("hex")}`;
+    await writeTranscript(home, SLUG, workerId, header);
+
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      home,
+      activeNativeSessionIds: new Set(),
     });
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    expect(result.items.map((item) => item.nativeSessionId).sort()).toEqual([uuid, workerId].sort());
+  });
 
-    const expectClean = async () => {
-      const names = await readdir(storagesPath(home));
-      expect(names.filter((name) => name.endsWith(".tmp"))).toEqual([]);
-      expect(names).not.toContain("workspace.json.lock");
-      expect(names).toContain("workspace.json");
-      // The document must always be parseable after each operation.
-      await readWorkspace(home);
-    };
-
-    await dshAdapter.archiveNative!(target(id), deps(home));
-    await expectClean();
-    await dshAdapter.unarchiveNative!(target(id), deps(home));
-    await expectClean();
-    await dshAdapter.archiveNative!(target(id), deps(home));
-    expect(await dshAdapter.deleteNative!(target(id), deps(home))).toBe("deleted");
-    await expectClean();
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([]);
+  it("warns instead of silently returning empty when zstd is unavailable but sessions exist", async () => {
+    vi.resetModules();
+    vi.doMock("node:zlib", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:zlib")>();
+      return { ...actual, zstdDecompressSync: undefined };
+    });
+    try {
+      const { dshAdapter: freshAdapter } = await import("./dsh");
+      const home = await makeHome();
+      await writeTranscript(home, SLUG, randomUUID(), Buffer.from("placeholder"));
+      const result = await freshAdapter.scanEphemeralOrphans!({
+        activeNativeSessionIds: new Set(),
+        home,
+      });
+      expect(result.items).toEqual([]);
+      expect(result.warnings).toHaveLength(1);
+      expect(result.warnings[0]).toContain("zstd");
+    } finally {
+      vi.doUnmock("node:zlib");
+      vi.resetModules();
+    }
   });
 });
 
-describe("full real-world id shapes and archive dedup", () => {
+describe("full real-world id shapes", () => {
   it("accepts every observed DSH session id shape", () => {
     const uuid = randomUUID();
     const hex32 = randomBytes(16).toString("hex");
@@ -647,51 +510,9 @@ describe("full real-world id shapes and archive dedup", () => {
       "",
     ]) {
       expect(() => assertSafeDshSessionId(id)).toThrow();
+      await expect(dshAdapter.deleteNative!(target(id), deps(home))).rejects.toThrow();
     }
-    await expect(dshAdapter.archiveNative!(target("../evil"), deps(home))).rejects.toThrow();
-    await expect(dshAdapter.unarchiveNative!(target("../evil"), deps(home))).rejects.toThrow();
     // Nothing was created or written.
-    await expect(stat(storagesPath(home))).rejects.toThrow();
-  });
-
-  it("archiveNative does not store a second prefix variant of an already archived id", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeWorkspace(home, { global: { archivedSessionIds: [`session-${uuid}`] } });
-    await dshAdapter.archiveNative!(target(uuid), deps(home));
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([`session-${uuid}`]);
-    // The prefixed spelling is equally deduplicated against the raw one.
-    await writeWorkspace(home, { global: { archivedSessionIds: [uuid] } });
-    await dshAdapter.archiveNative!(target(`session-${uuid}`), deps(home));
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([uuid]);
-  });
-
-  it("archiveNative and unarchiveNative validate the id shape", async () => {
-    const home = await makeHome();
-    await writeWorkspace(home, { global: { archivedSessionIds: [] } });
-    await expect(
-      dshAdapter.archiveNative!(target("capability-probe-backend-nope"), deps(home)),
-    ).rejects.toThrow(/DSH session/);
-    await expect(
-      dshAdapter.unarchiveNative!(target("orchestrator-ZZZ"), deps(home)),
-    ).rejects.toThrow(/DSH session/);
-    expect((await readWorkspace(home)).global.archivedSessionIds).toEqual([]);
-  });
-
-  it("scanEphemeralOrphans skips directories that are not well-formed session ids", async () => {
-    const home = await makeHome();
-    const header = compress('{"type":"session"}\n');
-    await writeTranscript(home, SLUG, "not-a-session-dir", header);
-    await writeTranscript(home, SLUG, "random-folder", header);
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, header);
-    const workerId = `worker-${randomBytes(16).toString("hex")}`;
-    await writeTranscript(home, SLUG, workerId, header);
-
-    const items = await dshAdapter.scanEphemeralOrphans!({
-      home,
-      activeNativeSessionIds: new Set(),
-    });
-    expect(items.map((item) => item.nativeSessionId).sort()).toEqual([uuid, workerId].sort());
+    await expect(stat(dshDir(home))).rejects.toThrow();
   });
 });

@@ -31,29 +31,26 @@ import { PLUGIN_VERSION } from "../shared/version";
 
 const AUDIT_CATEGORIES: readonly AuditCategory[] = [
   "orphanWorkspaceAgents",
-  "unsyncedNativeArchives",
   "ephemeralOrphans",
-  "pendingDeleteRetries",
+  "uncleanedNativeResiduals",
 ];
 
 const AUDIT_CATEGORY_LABELS: Record<AuditCategory, string> = {
-  orphanWorkspaceAgents: "孤岛工作区会话",
-  unsyncedNativeArchives: "未同步原生归档",
-  ephemeralOrphans: "无主临时空壳",
-  pendingDeleteRetries: "待重试删除",
+  orphanWorkspaceAgents: "工作区孤儿会话",
+  ephemeralOrphans: "临时空壳孤儿",
+  uncleanedNativeResiduals: "待清理原生残余",
 };
 
 const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
   orphanWorkspaceAgents: "属于已归档或不存在工作区的未归档会话",
-  unsyncedNativeArchives: "Paseo 已归档但底层 Provider 尚未归档",
   ephemeralOrphans: "各家 Provider 明确可识别的无归属空壳垃圾",
-  pendingDeleteRetries: "删除后底层仍待重试或失败的会话",
+  uncleanedNativeResiduals: "Paseo 记录已被外部删除、底层原生会话尚未清理的残余",
 };
 
 /** Irreversible categories: repair requires preview + explicit confirmation. */
 const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
   "ephemeralOrphans",
-  "pendingDeleteRetries",
+  "uncleanedNativeResiduals",
 ]);
 
 export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
@@ -625,7 +622,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
 
       <SettingsSection
         title="一致性体检"
-        info="检查 Paseo 账本与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
+        info="实时检查 Paseo 会话与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
         trailing={
           <View style={styles.headerActions}>
             <Pressable
@@ -653,7 +650,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             <SettingsRow
               testID="audit-empty"
               label={auditBusy ? "体检中..." : "尚未体检"}
-              hint="点击右上角体检按钮扫描四类一致性问题"
+              hint="点击右上角体检按钮扫描三类一致性问题"
             >
               {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
             </SettingsRow>

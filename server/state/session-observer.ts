@@ -1,0 +1,196 @@
+/**
+ * Pure in-memory session observer (task G module 3).
+ *
+ * Maintains a `SessionIndex` of every live Paseo agent's native-session
+ * metadata, fed by:
+ *   1. the gateway observation (initial/reconnect snapshots + agent_update);
+ *   2. two ultra-light read-only hooks (`agent.create.after`,
+ *      `agent.open.before`) so a just-created/opened agent is known before the
+ *      subscription event arrives.
+ *
+ * IRON RULE: snapshots, updates and hooks NEVER trigger disk I/O. The single
+ * bounded exception is resurrection dequeuing: when a reappearing agentId is
+ * actually present in the pending queue (checked through the queue's
+ * in-memory map, no read), it is removed — a rare, strictly bounded write,
+ * not the former per-event write storm.
+ *
+ * On `agent_deleted` / `agent_update(kind: "remove")`:
+ *   - a registered suppression (this plugin's own cleanup RPC) is consumed and
+ *     nothing is enqueued;
+ *   - otherwise the metadata is taken from the index, the entry is removed,
+ *     and the residual is enqueued ONLY when the native session is not shared
+ *     with another live session (shared-native protection layer 1) AND the
+ *     provider adapter supports hardDelete.
+ */
+
+import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+
+import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProviderFamily } from "../adapters/registry";
+import type { ProviderLifecycleAdapter } from "../adapters/types";
+import type { PaseoAgentRecord } from "../paseo/gateway";
+import type { PendingNativeCleanupStore } from "./pending-native-cleanup-store";
+
+export interface ObservedAgentEntry {
+  agentId: string;
+  provider: string;
+  nativeSessionId: string | null;
+  cwd: string;
+  archivedAt: string | null;
+}
+
+export interface SessionObserverDependencies {
+  pendingStore: PendingNativeCleanupStore;
+  getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
+  now?: () => Date;
+  logger?: { warn: (...args: unknown[]) => void };
+}
+
+export interface SessionObserver {
+  /** Full live snapshot (initial connect / reconnect / resync). Memory only. */
+  applySnapshot(records: readonly PaseoAgentRecord[]): void;
+  /** One agent_update upsert. Memory only. */
+  applyUpdate(record: PaseoAgentRecord): void;
+  /** Read-only agent.create.after hook. Memory only. */
+  noteCreated(agent: PluginHookAgent): void;
+  /** Read-only agent.open.before hook. Memory only. */
+  noteOpened(request: PluginSessionOpenRequest): void;
+  /** Register this plugin's own deletion so its echo is not enqueued. */
+  suppressAgentDeletion(agentId: string): void;
+  /** Handle agent_deleted / agent_update remove; may enqueue one residual. */
+  handleDeletion(agentId: string): Promise<void>;
+  /** Layer-1 shared-native check against the live in-memory index. */
+  isNativeSessionShared(provider: string, nativeSessionId: string, excludeAgentId: string): boolean;
+  get(agentId: string): ObservedAgentEntry | undefined;
+  entries(): readonly ObservedAgentEntry[];
+}
+
+export function createSessionObserver(dependencies: SessionObserverDependencies): SessionObserver {
+  const pendingStore = dependencies.pendingStore;
+  const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
+  const now = dependencies.now ?? (() => new Date());
+  const log = dependencies.logger ?? console;
+
+  const index = new Map<string, ObservedAgentEntry>();
+  const suppressed = new Set<string>();
+
+  /**
+   * Resurrection dequeue: the queue premise is "Paseo record externally
+   * deleted". A record that exists again invalidates that premise. The check
+   * is a synchronous in-memory lookup; disk is touched only for an id that is
+   * actually queued.
+   */
+  function maybeDequeueResurrected(agentId: string): void {
+    if (pendingStore.get(agentId)) {
+      void pendingStore.remove(agentId).catch((error) =>
+        log.warn("[session-observer] resurrection dequeue failed", agentId, error),
+      );
+    }
+  }
+
+  function upsert(record: PaseoAgentRecord): void {
+    const existing = index.get(record.id);
+    const extracted = extractNativeSessionId(record);
+    index.set(record.id, {
+      agentId: record.id,
+      provider: record.provider,
+      nativeSessionId: extracted ?? existing?.nativeSessionId ?? null,
+      cwd: record.cwd,
+      archivedAt: record.archivedAt,
+    });
+    maybeDequeueResurrected(record.id);
+  }
+
+  function applySnapshot(records: readonly PaseoAgentRecord[]): void {
+    for (const record of records) upsert(record);
+  }
+
+  function applyUpdate(record: PaseoAgentRecord): void {
+    upsert(record);
+  }
+
+  function noteCreated(agent: PluginHookAgent): void {
+    const existing = index.get(agent.id);
+    index.set(agent.id, {
+      agentId: agent.id,
+      provider: agent.provider,
+      nativeSessionId: existing?.nativeSessionId ?? null,
+      cwd: agent.cwd,
+      archivedAt: null,
+    });
+    maybeDequeueResurrected(agent.id);
+  }
+
+  function noteOpened(request: PluginSessionOpenRequest): void {
+    const existing = index.get(request.agentId);
+    index.set(request.agentId, {
+      agentId: request.agentId,
+      provider: request.provider,
+      nativeSessionId: existing?.nativeSessionId ?? null,
+      cwd: request.cwd,
+      // Opening alone does not prove unarchive; the subscription upsert carries
+      // the authoritative archivedAt. Never erase known state here.
+      archivedAt: existing?.archivedAt ?? null,
+    });
+    maybeDequeueResurrected(request.agentId);
+  }
+
+  function suppressAgentDeletion(agentId: string): void {
+    suppressed.add(agentId);
+  }
+
+  function isNativeSessionShared(
+    provider: string,
+    nativeSessionId: string,
+    excludeAgentId: string,
+  ): boolean {
+    if (!nativeSessionId) return false;
+    const family = resolveProviderFamily(provider);
+    for (const entry of index.values()) {
+      if (entry.agentId === excludeAgentId) continue;
+      if (resolveProviderFamily(entry.provider) !== family) continue;
+      if (entry.nativeSessionId !== null && entry.nativeSessionId === nativeSessionId) return true;
+    }
+    return false;
+  }
+
+  async function handleDeletion(agentId: string): Promise<void> {
+    if (suppressed.has(agentId)) {
+      // This plugin's own cleanup RPC deleted the record after cleaning the
+      // native session; consume the marker and never enqueue a residual.
+      suppressed.delete(agentId);
+      index.delete(agentId);
+      return;
+    }
+    const entry = index.get(agentId);
+    index.delete(agentId);
+    if (!entry || !entry.nativeSessionId) return;
+    const adapter = getAdapter(entry.provider);
+    if (!adapter?.capabilities.hardDelete) return;
+    // Shared-native protection layer 1: another live session still owns this
+    // native session — never enqueue it for deletion.
+    if (isNativeSessionShared(entry.provider, entry.nativeSessionId, agentId)) return;
+    await pendingStore.add({
+      agentId: entry.agentId,
+      provider: entry.provider,
+      nativeSessionId: entry.nativeSessionId,
+      cwd: entry.cwd,
+      detectedAt: now().toISOString(),
+      lastError: null,
+    });
+  }
+
+  return {
+    applySnapshot,
+    applyUpdate,
+    noteCreated,
+    noteOpened,
+    suppressAgentDeletion,
+    handleDeletion,
+    isNativeSessionShared,
+    get: (agentId) => {
+      const entry = index.get(agentId);
+      return entry ? { ...entry } : undefined;
+    },
+    entries: () => [...index.values()].map((entry) => ({ ...entry })),
+  };
+}

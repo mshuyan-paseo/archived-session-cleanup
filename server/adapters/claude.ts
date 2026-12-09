@@ -18,7 +18,7 @@ const PROJECT_DIR_LENGTH_CAP = 200;
 export const claudeAdapter: ProviderLifecycleAdapter = {
   id: "claude",
   matches: (provider) => provider === "claude",
-  capabilities: { softArchive: false, hardDelete: true, detectEphemeral: false },
+  capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return record.persistence?.sessionId ?? null;
   },

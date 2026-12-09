@@ -33,21 +33,22 @@ describe("adapter registry", () => {
     expect(getAdapter("")).toBeNull();
   });
 
-  test("capability flags follow the 1A strategy for antigravity/devin", () => {
+  test("capabilities converge to hardDelete + detectEphemeral (no soft-archive sync)", () => {
     expect(getAdapter("antigravity")?.capabilities).toEqual({
-      softArchive: false,
       hardDelete: true,
       detectEphemeral: true,
     });
     expect(getAdapter("devin")?.capabilities).toEqual({
-      softArchive: false,
       hardDelete: true,
       detectEphemeral: true,
     });
     expect(getAdapter("dsh")?.capabilities).toEqual({
-      softArchive: true,
       hardDelete: true,
       detectEphemeral: true,
+    });
+    expect(getAdapter("codex")?.capabilities).toEqual({
+      hardDelete: true,
+      detectEphemeral: false,
     });
   });
 
