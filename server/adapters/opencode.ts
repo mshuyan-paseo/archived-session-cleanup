@@ -29,7 +29,7 @@ export const opencodeAdapter: ProviderLifecycleAdapter = {
     try {
       const args = ["session", "delete", assertSafeId(persistence.sessionId, "OpenCode session")];
       if (await openCodeSupportsStandalone(dependencies, record.cwd)) args.push("--standalone");
-      await runProviderCommand(dependencies, "opencode", args, record.cwd);
+      await runProviderCommand(dependencies, ["opencode"], "opencode", args, record.cwd);
       return "deleted";
     } catch (error) {
       if (isMissingSessionError(error)) return "missing";
@@ -70,7 +70,7 @@ async function openCodeSupportsStandalone(
   cwd: string,
 ): Promise<boolean> {
   try {
-    const result = await runProviderCommand(dependencies, "opencode", ["--version"], cwd);
+    const result = await runProviderCommand(dependencies, ["opencode"], "opencode", ["--version"], cwd);
     const version = result.stdout.match(/(\d+)\.(\d+)\.(\d+)/);
     return version ? Number(version[1]) >= 2 : false;
   } catch {

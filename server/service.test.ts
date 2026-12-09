@@ -15,6 +15,14 @@ import type {
 } from "./state/pending-native-cleanup-store";
 import { createSessionObserver } from "./state/session-observer";
 
+// Task K: the default provider-delete path must forward the launch resolver to
+// the registry facade. The mock only affects the DEFAULT path; every other
+// test injects its own deleteProviderSession and never touches the facade.
+vi.mock("./provider-delete", () => ({
+  deleteProviderSession: vi.fn(async () => "deleted"),
+}));
+import { deleteProviderSession as facadeMock } from "./provider-delete";
+
 /** Task G module 5: services run exclusively on the gateway + official API. */
 
 function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
@@ -124,6 +132,20 @@ describe("cleanupArchivedSessions", () => {
     expect(order).toEqual(["provider-delete", "suppress:agent-1", "paseo-delete:agent-1"]);
     expect(gateway.deleteAgent).toHaveBeenCalledTimes(1);
     expect(gateway.deleteAgent).toHaveBeenCalledWith("agent-1");
+  });
+
+  test("the default provider-delete path forwards the launch resolver (task K)", async () => {
+    const launchResolver = { resolve: vi.fn() };
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      launchResolver,
+    });
+    expect(results[0]!.status).toBe("deleted");
+    const facade = facadeMock as unknown as Mock;
+    expect(facade).toHaveBeenCalledTimes(1);
+    expect(facade.mock.calls[0]![0]).toMatchObject({ id: "agent-1" });
+    expect(facade.mock.calls[0]![1]).toEqual({ launchResolver });
   });
 
   test("results carry pre-extracted provider/native ids even after the record is gone", async () => {

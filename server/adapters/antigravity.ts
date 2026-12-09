@@ -25,6 +25,9 @@ import {
 // any CLI call so a corrupted record can never reach `agy conversations clean`.
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Provider ids this adapter owns; both share one native session namespace. */
+export const ANTIGRAVITY_PROVIDER_IDS = ["antigravity", "antigravity-forms"] as const;
+
 // Short backoff while the CLI's database lock is held by another process.
 // Three retries after the initial attempt -> at most four CLI invocations.
 const LOCK_RETRY_DELAYS_MS = [100, 300, 900];
@@ -58,7 +61,7 @@ interface SqliteModule {
  */
 export const antigravityAdapter: ProviderLifecycleAdapter = {
   id: "antigravity",
-  matches: (provider) => provider === "antigravity" || provider === "antigravity-forms",
+  matches: (provider) => (ANTIGRAVITY_PROVIDER_IDS as readonly string[]).includes(provider),
   capabilities: { hardDelete: true, detectEphemeral: true },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
@@ -81,6 +84,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       try {
         const result = await runProviderCommand(
           dependencies,
+          ANTIGRAVITY_PROVIDER_IDS,
           "agy",
           ["conversations", "clean", "--yes", id],
           record.cwd,

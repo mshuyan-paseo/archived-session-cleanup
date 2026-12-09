@@ -7,22 +7,41 @@ import type { AdapterDependencies } from "./types";
 
 /**
  * Run a provider CLI command with the same safety rules the original
- * provider-delete implementation used: resolve the executable through PATH,
- * never spawn inside a moved/removed project directory, fall back to the user
- * home without recreating anything.
+ * provider-delete implementation used: never spawn inside a moved/removed
+ * project directory, fall back to the user home without recreating anything.
+ *
+ * Task K: executable resolution has ONE authority — the Paseo daemon config.
+ * When a `launchResolver` is injected (production always injects one), the
+ * program resolves through `provider-launch.ts` (config replace/append/default,
+ * provider env overlay, fail-closed on config failures). Without a resolver
+ * (legacy unit fixtures) the former bare-name PATH search is kept.
  */
 export async function runProviderCommand(
   dependencies: AdapterDependencies,
-  command: string,
+  providerIds: readonly string[],
+  program: string,
   args: string[],
   cwd: string,
 ): Promise<CommandResult> {
+  const safeCwd = await providerCommandCwd(cwd);
+  if (dependencies.launchResolver) {
+    const launch = await dependencies.launchResolver.resolve(providerIds, program);
+    return runCommandWithDefault(
+      dependencies.runCommand,
+      launch.argv[0]!,
+      [...launch.argv.slice(1), ...args],
+      {
+        cwd: safeCwd,
+        env: launch.env,
+      },
+    );
+  }
   return runCommandWithDefault(
     dependencies.runCommand,
-    resolveCommand(command, dependencies.env),
+    resolveCommand(program, dependencies.env),
     args,
     {
-      cwd: await providerCommandCwd(cwd),
+      cwd: safeCwd,
       env: dependencies.env,
     },
   );

@@ -14,7 +14,9 @@ import {
   type DeletionAuditStatus,
 } from "./server/audit/audit-log";
 import { createPaseoGateway } from "./server/paseo/gateway";
+import { createProviderLaunchResolver } from "./server/provider-launch";
 import { createArchiveGuard } from "./server/safety/archive-guard";
+import { createCrossHostReclaimer } from "./server/state/cross-host-reclaim";
 import { createPendingNativeCleanupStore } from "./server/state/pending-native-cleanup-store";
 import { createSessionObserver } from "./server/state/session-observer";
 import {
@@ -43,8 +45,24 @@ export default function contribute(server: PluginServerContext) {
   // queries use the official context.paseo passed into each RPC handler.
   const gateway = createPaseoGateway();
   const pendingStore = createPendingNativeCleanupStore();
-  const observer = createSessionObserver({ pendingStore });
   const guard = createArchiveGuard();
+
+  // Task K: when a LOCAL parent transitions to archived, reclaim its children
+  // on every registered online remote host through the same fail-closed guard.
+  // The only trigger is the archive transition — never a child's finished turn.
+  const reclaimer = createCrossHostReclaimer({
+    getLocalApi: () => gateway.getBackgroundApi(),
+    gateway,
+    guard,
+  });
+  const observer = createSessionObserver({
+    pendingStore,
+    onArchived: (agentId) => {
+      void reclaimer.reclaimChildrenOfArchivedParent(agentId).catch((error) =>
+        console.warn("[archived-session-cleanup] cross-host reclaim failed", agentId, error),
+      );
+    },
+  });
 
   // Startup reconciliation: whichever of the queue load and the initial
   // gateway snapshot finishes first, reconcile once BOTH are ready so a
@@ -96,6 +114,9 @@ export default function contribute(server: PluginServerContext) {
       // delete fails so a later genuine external deletion is not swallowed.
       suppressAgentDeletion: (agentId) => observer.suppressAgentDeletion(agentId),
       unsuppressAgentDeletion: (agentId) => observer.unsuppressAgentDeletion(agentId),
+      // Task K: provider executables resolve from the Paseo daemon config
+      // (one config read per RPC), fail-closed on config failures.
+      launchResolver: createProviderLaunchResolver({ paseo: context.paseo }),
     });
     // Every cleanup result lands in the persistent audit log. Provider and
     // native id were pre-extracted BEFORE deletion and travel with the result,
@@ -141,6 +162,8 @@ export default function contribute(server: PluginServerContext) {
       // never a bare context.paseo.agents.ref(agentId).archive().
       archiveAgent: (agentId) =>
         guard.archiveAgentSafely({ paseo: context.paseo, gateway, agentId }),
+      // Task K: config-backed provider executable resolution (fail-closed).
+      launchResolver: createProviderLaunchResolver({ paseo: context.paseo }),
     }),
   );
 

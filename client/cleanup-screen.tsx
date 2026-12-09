@@ -31,18 +31,22 @@ import { PLUGIN_VERSION } from "../shared/version";
 
 const AUDIT_CATEGORIES: readonly AuditCategory[] = [
   "orphanWorkspaceAgents",
+  "crossHostOrphanChildren",
   "ephemeralOrphans",
   "uncleanedNativeResiduals",
 ];
 
 const AUDIT_CATEGORY_LABELS: Record<AuditCategory, string> = {
   orphanWorkspaceAgents: "工作区孤儿会话",
+  crossHostOrphanChildren: "跨主机孤儿子会话",
   ephemeralOrphans: "临时空壳孤儿",
   uncleanedNativeResiduals: "待清理原生残余",
 };
 
 const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
   orphanWorkspaceAgents: "属于已归档或不存在工作区的未归档会话",
+  crossHostOrphanChildren:
+    "父会话在其他主机已归档或不存在、本机仍未归档的子会话；父主机未登记/离线/查询失败时标为未核实，不可修复",
   ephemeralOrphans: "各家 Provider 明确可识别的无归属空壳垃圾",
   uncleanedNativeResiduals: "Paseo 记录已被外部删除、底层原生会话尚未清理的残余",
 };
@@ -650,7 +654,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             <SettingsRow
               testID="audit-empty"
               label={auditBusy ? "体检中..." : "尚未体检"}
-              hint="点击右上角体检按钮扫描三类一致性问题"
+              hint="点击右上角体检按钮扫描四类一致性问题"
             >
               {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
             </SettingsRow>

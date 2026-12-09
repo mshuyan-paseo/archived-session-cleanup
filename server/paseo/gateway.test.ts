@@ -591,3 +591,62 @@ describe("startObservation", () => {
     await gateway.dispose();
   });
 });
+
+describe("getBackgroundApi (task K)", () => {
+  test("lazily connects once and reuses ONE api across callers", async () => {
+    const daemon = makeFakeDaemon();
+    const apiDispose = vi.fn(async () => {});
+    const api = { dispose: apiDispose } as unknown as PaseoApi;
+    const createApi = vi.fn((_client: GatewayDaemonClient, _signal: AbortSignal) => api);
+    const factory = vi.fn(() => daemon as unknown as GatewayDaemonClient);
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: factory,
+      createApi,
+    });
+    const first = await gateway.getBackgroundApi();
+    const second = await gateway.getBackgroundApi();
+    expect(first).toBe(second);
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(createApi).toHaveBeenCalledTimes(1);
+    expect(createApi.mock.calls[0]![0]).toBe(daemon);
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+    expect(apiDispose).toHaveBeenCalledTimes(1);
+  });
+
+  test("dispose aborts the background signal; later calls reject", async () => {
+    const daemon = makeFakeDaemon();
+    let capturedSignal: AbortSignal | null = null;
+    const api = { dispose: vi.fn(async () => {}) } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: (_client, signal) => {
+        capturedSignal = signal;
+        return api;
+      },
+    });
+    await gateway.getBackgroundApi();
+    expect(capturedSignal!.aborted).toBe(false);
+    await gateway.dispose();
+    expect(capturedSignal!.aborted).toBe(true);
+    await expect(gateway.getBackgroundApi()).rejects.toThrow(/disposed/);
+  });
+
+  test("a failed connect leaves no stale background api; the next call reconnects", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const api = { dispose: vi.fn(async () => {}) } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => api,
+      logger: { warn: () => {} },
+    });
+    await expect(gateway.getBackgroundApi()).rejects.toThrow("daemon offline");
+    const recovered = await gateway.getBackgroundApi();
+    expect(recovered).toBe(api);
+    await gateway.dispose();
+  });
+});

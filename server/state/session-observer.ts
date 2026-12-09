@@ -45,6 +45,14 @@ export interface SessionObserverDependencies {
   getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
   now?: () => Date;
   logger?: { warn: (...args: unknown[]) => void };
+  /**
+   * Task K: fires when an INDEXED local agent transitions from unarchived to
+   * archived (agent_update upsert or reconnect snapshot). Memory-only dispatch:
+   * the observer itself still performs zero disk I/O; the wired cross-host
+   * reclaimer owns every side effect. Initial snapshots never fire (no prior
+   * state), and neither do unarchive transitions or already-archived updates.
+   */
+  onArchived?: (agentId: string) => void;
 }
 
 export interface SessionObserver {
@@ -82,6 +90,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const now = dependencies.now ?? (() => new Date());
   const log = dependencies.logger ?? console;
+  const onArchived = dependencies.onArchived;
 
   const index = new Map<string, ObservedAgentEntry>();
   const suppressed = new Set<string>();
@@ -111,6 +120,12 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       archivedAt: record.archivedAt,
     });
     maybeDequeueResurrected(record.id);
+    // Task K: local archive transition of a previously-indexed unarchived
+    // agent. Pure dispatch — the reclaimer (wired in index.server.ts) does the
+    // cross-host work asynchronously; the observer stays memory-only.
+    if (existing && existing.archivedAt === null && record.archivedAt !== null) {
+      onArchived?.(record.id);
+    }
   }
 
   function applySnapshot(records: readonly PaseoAgentRecord[]): void {

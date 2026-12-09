@@ -192,6 +192,50 @@ manifest. The plugin description now reflects the converged architecture
 (single gateway, in-memory observation, bounded residual queue, three audit
 classes, no background auto-archive).
 
+2026-12-09 (task K, v0.3.1 development; version files stay 0.3.0 until release):
+cross-host child reclaim and Paseo-config provider executable resolution.
+
+- `server/provider-launch.ts` — provider executables now resolve with ONE
+  authority: the Paseo daemon config read through the public `config.get()`
+  RPC (the RPC surface exposes the config-file `agents.providers` overrides
+  under the top-level `providers` record; verified on daemon 0.20.2). Replace
+  argv whose head is the target program uses that executable; wrapper launches
+  (node + `agy-bridge.mjs` + account dir + real program) extract the real
+  program element — the bridge was verified read-only to be ACP-only with a
+  fixed helper whitelist, so it cannot carry cleanup subcommands, and it never
+  changes the child's env/cwd/data directory. Append/default/no-config keep the
+  legacy PATH search but with the provider env overlay applied. Config read
+  failures, malformed overrides, a replace argv without the target program and
+  missing configured absolute paths are fail-closed errors; env VALUES never
+  appear in logs, details or error messages. All four CLI adapters
+  (antigravity, devin, codex, opencode) resolve through this module; provider
+  session launch args (`acp` etc.) are never prepended to cleanup subcommands.
+- `server/state/cross-host-reclaim.ts` — when the in-memory observer sees a
+  LOCAL agent transition from unarchived to archived, every registered online
+  remote host is queried through the public `hosts.list()` / `hosts.client()`
+  contracts for unarchived children labeled
+  `paseo.parent-server-id === self && paseo.parent-agent-id === parent`
+  (self comes from `hosts.list().self.serverId`). Hits are archived through the
+  SAME fail-closed guard against the remote API (live refresh, idle/closed
+  only, real-time descendant protection). Every outcome is appended to the
+  local audit log with the distinct `cross_host_reclaim` source. Offline or
+  unreachable hosts are recorded and skipped (no retry storms). Grandchildren
+  are handled layer-by-layer by the plugin on each child's own host (assumes
+  every host runs this version); the only trigger is the parent's archive
+  transition, never a child's finished turn.
+- `server/audit/cross-host-children.ts` + fourth audit category
+  `crossHostOrphanChildren` — fallback for plugin-offline windows and deleted
+  parents: local unarchived agents with a cross-host parent label are verified
+  through the parent host's FULL read-only agent list (never `refresh()` /
+  `reload()` on the parent, which could unarchive). Verified archived/missing
+  parents yield repairable orphans; unregistered/offline parent hosts or failed
+  queries yield `unverified` items that are never repairable. Repair archives
+  through the same fail-closed guard, supports dry-run previews and writes the
+  audit log. The consistency screen shows the fourth category.
+- `server/paseo/gateway.ts` gained `getBackgroundApi()`: one lazily-created
+  PaseoApi on the same managed connection for background (non-RPC) work,
+  released by `dispose()`.
+
 `shared/version.ts` is the single authoritative version for client surfaces
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24
 runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;

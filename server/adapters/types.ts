@@ -1,4 +1,5 @@
 import type { ArchivedAgentRecord } from "../cleanup";
+import type { ProviderLaunchResolver } from "../provider-launch";
 import type { RunCommand } from "../run-command";
 
 /**
@@ -64,6 +65,12 @@ export interface AdapterDependencies {
   env?: NodeJS.ProcessEnv;
   /** Provider storage root override for tests (e.g. a temp `~/.dsh`). */
   home?: string;
+  /**
+   * Task K: Paseo-config-backed executable resolution. When present, provider
+   * CLI commands resolve through the daemon config (fail-closed); when absent
+   * (legacy unit fixtures), the former bare-name PATH search is kept.
+   */
+  launchResolver?: ProviderLaunchResolver;
 }
 
 export interface ProviderLifecycleAdapter {

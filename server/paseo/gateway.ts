@@ -140,6 +140,12 @@ export interface PaseoGateway {
   restoreWorkspace(workspaceId: string): Promise<void>;
   /** Long-lived observation on the same managed connection; returns stop(). */
   startObservation(callbacks: GatewayObservationCallbacks): () => void;
+  /**
+   * Task K: a lazily-created PaseoApi on the SAME managed connection for
+   * background (non-RPC) work such as the cross-host reclaim's hosts.list /
+   * hosts.client calls. Reused across callers; released by dispose().
+   */
+  getBackgroundApi(): Promise<PaseoApi>;
   /** Release every subscription and close the managed connection. */
   dispose(): Promise<void>;
 }
@@ -156,6 +162,8 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   let connectPromise: Promise<GatewayDaemonClient> | null = null;
   let disposed = false;
   const observationStops = new Set<() => void>();
+  let backgroundApi: PaseoApi | null = null;
+  let backgroundAbort: AbortController | null = null;
 
   /** Lazy connect with concurrent-connect dedup; reconnects after drops. */
   async function ensureClient(): Promise<GatewayDaemonClient> {
@@ -368,15 +376,32 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     return stop;
   }
 
+  async function getBackgroundApi(): Promise<PaseoApi> {
+    if (disposed) throw new Error("Paseo gateway is disposed");
+    const daemon = await ensureClient();
+    if (!backgroundApi) {
+      backgroundAbort = new AbortController();
+      backgroundApi = apiFactory(daemon, backgroundAbort.signal);
+    }
+    return backgroundApi;
+  }
+
   async function dispose(): Promise<void> {
     if (disposed) return;
     disposed = true;
     for (const stop of [...observationStops]) stop();
+    if (backgroundApi) {
+      backgroundAbort?.abort();
+      const api = backgroundApi;
+      backgroundApi = null;
+      backgroundAbort = null;
+      await api.dispose().catch(() => {});
+    }
     const instance = client;
     client = null;
     connectPromise = null;
     if (instance) await instance.close().catch(() => {});
   }
 
-  return { listAgents, reloadAgent, deleteAgent, restoreWorkspace, startObservation, dispose };
+  return { listAgents, reloadAgent, deleteAgent, restoreWorkspace, startObservation, getBackgroundApi, dispose };
 }

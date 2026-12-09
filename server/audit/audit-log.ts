@@ -12,7 +12,11 @@ import path from "node:path";
 
 import { resolvePaseoHome } from "../storage";
 
-export type DeletionAuditSource = "cleanup_rpc" | "consistency_repair";
+export type DeletionAuditSource =
+  | "cleanup_rpc"
+  | "consistency_repair"
+  /** Task K: automatic cross-host child reclaim on parent archive. */
+  | "cross_host_reclaim";
 
 export type DeletionAuditStatus = "deleted" | "repaired" | "skipped" | "failed" | "missing";
 

@@ -27,7 +27,7 @@ export const codexAdapter: ProviderLifecycleAdapter = {
         persistence.nativeHandle ?? persistence.sessionId,
         "Codex thread",
       );
-      await runProviderCommand(dependencies, "codex", ["delete", threadId, "--force"], record.cwd);
+      await runProviderCommand(dependencies, ["codex"], "codex", ["delete", threadId, "--force"], record.cwd);
       return "deleted";
     } catch (error) {
       if (isMissingSessionError(error)) return "missing";

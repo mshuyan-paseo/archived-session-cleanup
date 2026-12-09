@@ -16,6 +16,7 @@ import { extractNativeSessionId } from "./adapters/registry";
 import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
 import type { PaseoGateway } from "./paseo/gateway";
 import { deleteProviderSession } from "./provider-delete";
+import type { ProviderLaunchResolver } from "./provider-launch";
 
 export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGateway) {
   const records = await gateway.listAgents(paseo);
@@ -48,6 +49,8 @@ export interface CleanupSessionsDependencies {
    * a later genuine external deletion must not be swallowed by a leaked marker.
    */
   unsuppressAgentDeletion?: (agentId: string) => void;
+  /** Task K: Paseo-config executable resolution for provider CLI deletes. */
+  launchResolver?: ProviderLaunchResolver;
 }
 
 export async function cleanupArchivedSessions(
@@ -55,7 +58,10 @@ export async function cleanupArchivedSessions(
   dependencies: CleanupSessionsDependencies,
 ): Promise<CleanupResult[]> {
   const { paseo, gateway } = dependencies;
-  const deleteProvider = dependencies.deleteProviderSession ?? deleteProviderSession;
+  const deleteProvider =
+    dependencies.deleteProviderSession ??
+    ((record: ArchivedAgentRecord) =>
+      deleteProviderSession(record, { launchResolver: dependencies.launchResolver }));
   const records = await gateway.listAgents(paseo);
   const results: CleanupResult[] = [];
 

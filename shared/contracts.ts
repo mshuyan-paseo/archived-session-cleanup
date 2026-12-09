@@ -67,11 +67,12 @@ export type CleanupResult = z.output<typeof cleanupResultSchema>;
 export type UnarchiveResult = z.output<typeof unarchiveResultSchema>;
 
 // ---------------------------------------------------------------------------
-// Consistency audit & repair (3 categories after the architecture convergence)
+// Consistency audit & repair (4 categories after task K)
 // ---------------------------------------------------------------------------
 
 export const auditCategorySchema = z.enum([
   "orphanWorkspaceAgents",
+  "crossHostOrphanChildren",
   "ephemeralOrphans",
   "uncleanedNativeResiduals",
 ]);
@@ -82,6 +83,30 @@ export const orphanWorkspaceAgentSchema = z.object({
   title: z.string().nullable(),
   workspaceId: z.string().nullable(),
   reason: z.enum(["workspace_archived", "workspace_missing"]),
+});
+
+/**
+ * Task K: an unarchived local agent whose parent lives on ANOTHER host
+ * (`paseo.parent-server-id` label != self). `orphan` = the parent was verified
+ * archived or missing on its host; `unverified` = the parent host is
+ * unregistered/offline or the query failed — never repairable until verified.
+ */
+export const crossHostOrphanChildSchema = z.object({
+  agentId: z.string(),
+  provider: z.string(),
+  title: z.string().nullable(),
+  parentAgentId: z.string(),
+  parentServerId: z.string(),
+  parentHostLabel: z.string().nullable(),
+  classification: z.enum(["orphan", "unverified"]),
+  reason: z.enum([
+    "parent_archived",
+    "parent_missing",
+    "parent_host_unregistered",
+    "parent_host_offline",
+    "parent_query_failed",
+    "parent_agent_id_missing",
+  ]),
 });
 
 export const ephemeralOrphanItemSchema = z.object({
@@ -105,6 +130,7 @@ export const uncleanedNativeResidualSchema = z.object({
 
 export const auditCountsSchema = z.object({
   orphanWorkspaceAgents: z.number(),
+  crossHostOrphanChildren: z.number(),
   ephemeralOrphans: z.number(),
   uncleanedNativeResiduals: z.number(),
 });
@@ -116,6 +142,7 @@ export const consistencyAuditRpc = defineRpc({
     generatedAt: z.string(),
     counts: auditCountsSchema,
     orphanWorkspaceAgents: z.array(orphanWorkspaceAgentSchema),
+    crossHostOrphanChildren: z.array(crossHostOrphanChildSchema),
     ephemeralOrphans: z.array(ephemeralOrphanItemSchema),
     uncleanedNativeResiduals: z.array(uncleanedNativeResidualSchema),
     /** Read/scan problems surfaced to the UI instead of being swallowed (G3). */
@@ -169,6 +196,7 @@ export const consistencyRepairRpc = defineRpc({
 
 export type AuditCategory = z.output<typeof auditCategorySchema>;
 export type OrphanWorkspaceAgent = z.output<typeof orphanWorkspaceAgentSchema>;
+export type CrossHostOrphanChild = z.output<typeof crossHostOrphanChildSchema>;
 export type EphemeralOrphanItem = z.output<typeof ephemeralOrphanItemSchema>;
 export type UncleanedNativeResidual = z.output<typeof uncleanedNativeResidualSchema>;
 export type AuditCounts = z.output<typeof auditCountsSchema>;

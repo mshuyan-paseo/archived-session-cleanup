@@ -83,6 +83,7 @@ export const devinAdapter: ProviderLifecycleAdapter = {
     try {
       const result = await runProviderCommand(
         dependencies,
+        ["devin"],
         "devin",
         ["rm", id, "--force"],
         record.cwd,

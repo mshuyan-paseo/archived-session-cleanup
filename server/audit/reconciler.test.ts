@@ -16,7 +16,7 @@ import type {
 import type { PaseoWorkspaceRecord } from "../storage";
 import { runConsistencyAudit, runConsistencyRepair, type AuditDependencies } from "./reconciler";
 
-/** Task G module 5: three-category audit/repair on one shared real-time snapshot. */
+/** Task G module 5 + task K: four-category audit/repair on one shared real-time snapshot. */
 
 type DeleteNativeMock = Mock<
   (target: NativeTarget, dependencies?: AdapterDependencies) => Promise<"deleted" | "missing" | "unsupported">
@@ -134,6 +134,7 @@ beforeEach(async () => {
     deleteAgent: vi.fn(),
     restoreWorkspace: vi.fn(),
     startObservation: vi.fn(() => () => {}),
+    getBackgroundApi: vi.fn(async () => deps.paseo),
     dispose: vi.fn(async () => {}),
   } as unknown as PaseoGateway;
   pendingItems = new Map();
@@ -153,7 +154,19 @@ beforeEach(async () => {
   };
   const adapters = [makeDshAdapter(), makeDevinAdapter()];
   deps = {
-    paseo: {} as PaseoApi,
+    // Task K: the cross-host classifier needs hosts.list(); the default
+    // fixture is a single-host directory (no cross-host candidates).
+    paseo: {
+      hosts: {
+        list: vi.fn(async () => ({
+          self: { serverId: "srv_local", label: "local" },
+          hosts: [],
+        })),
+        client: vi.fn(async () => {
+          throw new Error("no remote hosts in the default fixture");
+        }),
+      },
+    } as unknown as PaseoApi,
     gateway,
     pendingStore,
     readWorkspaceRecordsWithDiagnostics: async () => ({
@@ -173,7 +186,7 @@ afterEach(async () => {
 });
 
 describe("runConsistencyAudit", () => {
-  test("reports all three categories with exact counts and details", async () => {
+  test("reports all four categories with exact counts and details", async () => {
     agents.push(
       record("orphan-archived-ws", { workspaceId: "ws-archived" }),
       record("orphan-missing-ws", { workspaceId: "ws-gone" }),
@@ -192,6 +205,7 @@ describe("runConsistencyAudit", () => {
 
     expect(report.counts).toEqual({
       orphanWorkspaceAgents: 2,
+      crossHostOrphanChildren: 0,
       ephemeralOrphans: 2,
       uncleanedNativeResiduals: 1,
     });
@@ -221,6 +235,7 @@ describe("runConsistencyAudit", () => {
     const report = await runConsistencyAudit(deps);
     expect(report.counts).toEqual({
       orphanWorkspaceAgents: 0,
+      crossHostOrphanChildren: 0,
       ephemeralOrphans: 0,
       uncleanedNativeResiduals: 0,
     });
@@ -619,5 +634,150 @@ describe("integration: repair through the real archive guard", () => {
     expect(byTarget.get("orphan-parent")?.status).toBe("skipped");
     expect(byTarget.get("orphan-parent")?.error).toContain("busy-child");
     expect(archive.mock.calls.map((call) => call[0])).toEqual(["orphan-idle"]);
+  });
+});
+
+describe("crossHostOrphanChildren (task K)", () => {
+  const orphanItem = {
+    agentId: "cross-child-1",
+    provider: "antigravity-forms",
+    title: null,
+    parentAgentId: "parent-1",
+    parentServerId: "srv_remote",
+    parentHostLabel: "家-pc",
+    classification: "orphan" as const,
+    reason: "parent_archived" as const,
+  };
+  const unverifiedItem = {
+    ...orphanItem,
+    agentId: "cross-child-2",
+    classification: "unverified" as const,
+    reason: "parent_host_offline" as const,
+  };
+
+  function withCrossHost(items: Array<typeof orphanItem | typeof unverifiedItem>, warnings: string[] = []) {
+    return {
+      ...deps,
+      collectCrossHostChildren: vi.fn(async () => ({ items, warnings })),
+    };
+  }
+
+  test("audit surfaces the collector items, counts and warnings on the shared snapshot", async () => {
+    agents.push(record("cross-child-1"));
+    const collectCrossHostChildren = vi.fn(
+      async (_input: { agents: readonly PaseoAgentRecord[] }) => ({
+        items: [orphanItem, unverifiedItem],
+        warnings: ["parent host srv_other query failed: timeout"],
+      }),
+    );
+    const report = await runConsistencyAudit({ ...deps, collectCrossHostChildren });
+    expect(report.counts.crossHostOrphanChildren).toBe(2);
+    expect(report.crossHostOrphanChildren).toEqual([orphanItem, unverifiedItem]);
+    expect(report.warnings).toContain("parent host srv_other query failed: timeout");
+    // The collector receives the SAME live snapshot agents, not a fresh list.
+    expect(collectCrossHostChildren.mock.calls[0]![0].agents).toBe(agents);
+  });
+
+  test("dryRun plans verified orphans and skips unverified items without mutation", async () => {
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: true },
+      withCrossHost([orphanItem, unverifiedItem]),
+    );
+    expect(report.results).toEqual([
+      expect.objectContaining({ targetId: "cross-child-1", status: "planned" }),
+      expect.objectContaining({
+        targetId: "cross-child-2",
+        status: "skipped",
+        error: expect.stringContaining("unverified"),
+      }),
+    ]);
+    expect(archiveAgent).not.toHaveBeenCalled();
+    expect(await readAuditEntries()).toEqual([]);
+  });
+
+  test("execution archives verified orphans through the guard and audits each outcome", async () => {
+    agents.push(record("cross-child-1", { provider: "antigravity-forms", persistence: { provider: "antigravity-forms", sessionId: "native-cross-child-1" } }));
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      withCrossHost([orphanItem, unverifiedItem]),
+    );
+    expect(report.results).toEqual([
+      expect.objectContaining({ targetId: "cross-child-1", status: "repaired" }),
+      expect.objectContaining({ targetId: "cross-child-2", status: "skipped" }),
+    ]);
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+    expect(archiveAgent).toHaveBeenCalledWith("cross-child-1");
+    const entries = await readAuditEntries();
+    expect(entries).toEqual([
+      expect.objectContaining({
+        source: "consistency_repair",
+        category: "crossHostOrphanChildren",
+        targetId: "cross-child-1",
+        provider: "antigravity-forms",
+        nativeSessionId: "native-cross-child-1",
+        status: "repaired",
+        error: null,
+      }),
+    ]);
+  });
+
+  test("a guard skip is surfaced and audited; the unverified child is never archived", async () => {
+    archiveAgent.mockResolvedValue({
+      status: "skipped",
+      reason: 'agent status "running" is protected from auto-archive',
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      withCrossHost([orphanItem, unverifiedItem]),
+    );
+    expect(report.results[0]).toMatchObject({ status: "skipped", error: expect.stringContaining("running") });
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "cross-child-1" });
+  });
+
+  test("execution without an archive API fails safely", async () => {
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      { ...withCrossHost([orphanItem]), archiveAgent: undefined },
+    );
+    expect(report.results[0]).toMatchObject({ status: "failed", error: "Paseo archive API unavailable" });
+  });
+
+  test("a throwing guard is audited as failed", async () => {
+    archiveAgent.mockRejectedValue(new Error("route closed"));
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      withCrossHost([orphanItem]),
+    );
+    expect(report.results[0]).toMatchObject({ status: "failed", error: "route closed" });
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "failed", error: "route closed" });
+  });
+
+  test("the category needs no confirmTargetIds (archiving is reversible)", async () => {
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      withCrossHost([orphanItem]),
+    );
+    expect(report.results[0]!.status).toBe("repaired");
+  });
+});
+
+describe("launchResolver passthrough (task K)", () => {
+  test("ephemeral and residual deletions receive the injected resolver", async () => {
+    const launchResolver = { resolve: vi.fn() };
+    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    pendingItems.set("retry-agent", residual("retry-agent"));
+    await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
+      { ...deps, launchResolver },
+    );
+    expect(devinDeleteNative.mock.calls[0]![1]?.launchResolver).toBe(launchResolver);
+    await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
+      { ...deps, launchResolver },
+    );
+    expect(dshDeleteNative.mock.calls[0]![1]?.launchResolver).toBe(launchResolver);
   });
 });

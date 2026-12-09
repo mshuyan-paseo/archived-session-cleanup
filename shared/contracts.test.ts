@@ -4,20 +4,53 @@ import {
   auditCategorySchema,
   cleanupResultSchema,
   consistencyRepairRpc,
+  crossHostOrphanChildSchema,
   uncleanedNativeResidualSchema,
 } from "./contracts";
 
-/** Task G module 5: the 3-category contract and the RPC-input hard-delete gate. */
+/** Task G module 5 + task K: the 4-category contract and the RPC-input hard-delete gate. */
 
 describe("auditCategorySchema", () => {
-  test("converges to exactly three categories", () => {
+  test("converges to exactly four categories", () => {
     expect(auditCategorySchema.options).toEqual([
       "orphanWorkspaceAgents",
+      "crossHostOrphanChildren",
       "ephemeralOrphans",
       "uncleanedNativeResiduals",
     ]);
     expect(auditCategorySchema.safeParse("unsyncedNativeArchives").success).toBe(false);
     expect(auditCategorySchema.safeParse("pendingDeleteRetries").success).toBe(false);
+  });
+});
+
+describe("crossHostOrphanChildSchema", () => {
+  const item = {
+    agentId: "child-1",
+    provider: "antigravity-forms",
+    title: null,
+    parentAgentId: "parent-1",
+    parentServerId: "srv_remote",
+    parentHostLabel: "家-pc",
+    classification: "orphan",
+    reason: "parent_archived",
+  };
+
+  test("accepts a full orphan item and an unverified item", () => {
+    expect(crossHostOrphanChildSchema.parse(item)).toEqual(item);
+    const unverified = {
+      ...item,
+      classification: "unverified",
+      reason: "parent_host_offline",
+      parentHostLabel: null,
+    };
+    expect(crossHostOrphanChildSchema.parse(unverified)).toEqual(unverified);
+  });
+
+  test("rejects unknown classifications, reasons and missing fields", () => {
+    expect(crossHostOrphanChildSchema.safeParse({ ...item, classification: "maybe" }).success).toBe(false);
+    expect(crossHostOrphanChildSchema.safeParse({ ...item, reason: "parent_deleted" }).success).toBe(false);
+    const { parentServerId: _server, ...missing } = item;
+    expect(crossHostOrphanChildSchema.safeParse(missing).success).toBe(false);
   });
 });
 
@@ -94,6 +127,11 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
 
   test("accepts the reversible category without confirmation", () => {
     const parsed = input.safeParse({ categories: ["orphanWorkspaceAgents"], dryRun: false });
+    expect(parsed.success).toBe(true);
+  });
+
+  test("accepts cross-host orphan archiving (reversible) without confirmation", () => {
+    const parsed = input.safeParse({ categories: ["crossHostOrphanChildren"], dryRun: false });
     expect(parsed.success).toBe(true);
   });
 

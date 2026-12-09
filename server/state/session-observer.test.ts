@@ -441,3 +441,59 @@ describe("startup reconciliation (reconcileResurrected)", () => {
     expect(store.add).not.toHaveBeenCalled();
   });
 });
+
+describe("archive transition dispatch (task K)", () => {
+  const ARCHIVED_AT = "2026-12-09T10:59:57.000Z";
+
+  test("an indexed unarchived agent becoming archived fires onArchived once", () => {
+    const { store } = makeStoreStub();
+    const onArchived = vi.fn();
+    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    observer.applySnapshot([record("parent")]);
+    expect(onArchived).not.toHaveBeenCalled();
+    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
+    expect(onArchived).toHaveBeenCalledTimes(1);
+    expect(onArchived).toHaveBeenCalledWith("parent");
+    // A repeated archived update is not a new transition.
+    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
+    expect(onArchived).toHaveBeenCalledTimes(1);
+  });
+
+  test("a reconnect snapshot showing the archive transition also fires", () => {
+    const { store } = makeStoreStub();
+    const onArchived = vi.fn();
+    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    observer.applyUpdate(record("parent"));
+    observer.applySnapshot([record("parent", { archivedAt: ARCHIVED_AT })]);
+    expect(onArchived).toHaveBeenCalledWith("parent");
+  });
+
+  test("initial snapshots never fire (no prior state to transition from)", () => {
+    const { store } = makeStoreStub();
+    const onArchived = vi.fn();
+    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    observer.applySnapshot([record("already-archived", { archivedAt: ARCHIVED_AT })]);
+    expect(onArchived).not.toHaveBeenCalled();
+  });
+
+  test("unarchive transitions and hook registrations never fire", () => {
+    const { store } = makeStoreStub();
+    const onArchived = vi.fn();
+    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
+    observer.applyUpdate(record("parent")); // unarchive: not an archive event
+    observer.noteCreated(hookAgent("fresh"));
+    observer.noteOpened(openRequest("fresh"));
+    expect(onArchived).not.toHaveBeenCalled();
+  });
+
+  test("the dispatch stays memory-only: no queue writes are triggered", () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store, onArchived: () => {} });
+    observer.applySnapshot([record("parent")]);
+    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
+    expect(store.add).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+    expect(store.setError).not.toHaveBeenCalled();
+  });
+});

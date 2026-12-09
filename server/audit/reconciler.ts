@@ -1,16 +1,19 @@
 /**
- * Consistency audit & repair (task G module 5).
+ * Consistency audit & repair (task G module 5, task K extension).
  *
- * Three issue classes:
+ * Four issue classes:
  * 1. orphanWorkspaceAgents — unarchived agents in archived/missing workspaces;
- * 2. ephemeralOrphans — strictly-identified ownerless provider shells;
- * 3. uncleanedNativeResiduals — bounded queue of native sessions whose Paseo
+ * 2. crossHostOrphanChildren — unarchived local agents whose cross-host parent
+ *    is verified archived/missing (unverified parents are never repairable);
+ * 3. ephemeralOrphans — strictly-identified ownerless provider shells;
+ * 4. uncleanedNativeResiduals — bounded queue of native sessions whose Paseo
  *    record was deleted externally.
  *
  * Audit and repair share ONE real-time snapshot collection
  * (`gateway.listAgents(paseo)` + read-only `projects/workspaces.json` +
- * `pendingStore.list()`), so dry-run previews and executions never diverge.
- * Adapter scan warnings and outer catch warnings are merged into the report.
+ * `pendingStore.list()` + cross-host parent verification), so dry-run previews
+ * and executions never diverge. Adapter scan warnings and outer catch warnings
+ * are merged into the report.
  *
  * Shared-native protection keeps its full 3-layer defense:
  *   layer 1 — session-observer refuses to enqueue shared sessions;
@@ -37,6 +40,7 @@ import {
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
+import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
 import {
@@ -45,6 +49,11 @@ import {
   type WorkspaceRecordsDiagnostics,
 } from "../storage";
 import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
+import {
+  collectCrossHostOrphanChildren,
+  type CrossHostChildrenDependencies,
+  type CrossHostChildrenResult,
+} from "./cross-host-children";
 
 export interface AuditDependencies {
   paseo: PaseoApi;
@@ -65,6 +74,12 @@ export interface AuditDependencies {
    * injected.
    */
   archiveAgent?: (agentId: string) => Promise<SafeArchiveOutcome>;
+  /** Task K: Paseo-config executable resolution for provider CLI deletes. */
+  launchResolver?: ProviderLaunchResolver;
+  /** Task K: cross-host orphan classification override for tests. */
+  collectCrossHostChildren?: (
+    dependencies: CrossHostChildrenDependencies,
+  ) => Promise<CrossHostChildrenResult>;
   now?: () => Date;
   /** Audit sink override for tests; defaults to the persistent audit log. */
   appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
@@ -157,6 +172,19 @@ async function collectConsistencySnapshot(
     }
   }
 
+  // Task K: cross-host orphan children. Classification is read-only and
+  // fail-safe: an unavailable hosts directory or parent host yields warnings
+  // and `unverified` items, never a repairable orphan.
+  const collectCrossHost =
+    dependencies.collectCrossHostChildren ?? collectCrossHostOrphanChildren;
+  const crossHostResult = await collectCrossHost({
+    paseo: dependencies.paseo,
+    gateway: dependencies.gateway,
+    agents,
+  });
+  const crossHostOrphanChildren = crossHostResult.items;
+  warnings.push(...crossHostResult.warnings);
+
   const activeNativeSessionIds = new Set<string>();
   for (const agent of agents) {
     const nativeSessionId = extractNativeSessionId(agent);
@@ -217,10 +245,12 @@ async function collectConsistencySnapshot(
     generatedAt: now().toISOString(),
     counts: {
       orphanWorkspaceAgents: orphanWorkspaceAgents.length,
+      crossHostOrphanChildren: crossHostOrphanChildren.length,
       ephemeralOrphans: ephemeralOrphans.length,
       uncleanedNativeResiduals: uncleanedNativeResiduals.length,
     },
     orphanWorkspaceAgents,
+    crossHostOrphanChildren,
     ephemeralOrphans,
     uncleanedNativeResiduals,
     warnings,
@@ -317,6 +347,63 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "failed", errorMessage(error, "Archive failed"));
         }
       }
+    } else if (category === "crossHostOrphanChildren") {
+      for (const item of report.crossHostOrphanChildren) {
+        const action = "archive cross-host orphan child";
+        // Pre-extract the native identity from the shared snapshot so the
+        // audit keeps the real id even after the record is archived.
+        const childRecord = snapshot.agents.find((agent) => agent.id === item.agentId);
+        const nativeSessionId = childRecord ? extractNativeSessionId(childRecord) : null;
+        // Unverified parents are never repairable — preview and execution both
+        // surface them as skipped with the concrete verification blocker.
+        if (item.classification !== "orphan") {
+          push(category, item.agentId, action, "skipped", `parent unverified (${item.reason}); not repairable`);
+          continue;
+        }
+        if (input.dryRun) {
+          push(category, item.agentId, action, "planned");
+          continue;
+        }
+        if (!dependencies.archiveAgent) {
+          push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
+          continue;
+        }
+        try {
+          const outcome = await dependencies.archiveAgent(item.agentId);
+          if (outcome.status === "archived") {
+            push(category, item.agentId, action, "repaired");
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId,
+              status: "repaired",
+              error: null,
+            });
+          } else {
+            push(category, item.agentId, action, "skipped", outcome.reason);
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId,
+              status: "skipped",
+              error: outcome.reason,
+            });
+          }
+        } catch (error) {
+          const message = errorMessage(error, "Archive failed");
+          push(category, item.agentId, action, "failed", message);
+          await audit({
+            category,
+            targetId: item.agentId,
+            provider: item.provider,
+            nativeSessionId,
+            status: "failed",
+            error: message,
+          });
+        }
+      }
     } else if (category === "ephemeralOrphans") {
       for (const item of report.ephemeralOrphans) {
         const action = `delete ephemeral shell (${item.reason})`;
@@ -349,7 +436,7 @@ export async function runConsistencyRepair(
               },
               nativeSessionId: item.nativeSessionId,
             },
-            { env: dependencies.env, home: dependencies.home },
+            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver },
           );
           if (result === "missing") {
             push(category, item.nativeSessionId, action, "skipped", "Already gone");
@@ -467,7 +554,7 @@ export async function runConsistencyRepair(
               },
               nativeSessionId: entry.nativeSessionId,
             },
-            { env: dependencies.env, home: dependencies.home },
+            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver },
           );
           if (result === "unsupported") {
             await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");

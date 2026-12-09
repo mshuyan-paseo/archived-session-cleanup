@@ -38,6 +38,7 @@ const harness = vi.hoisted(() => {
     generatedAt: "2026-11-07T00:00:00.000Z",
     counts: {
       orphanWorkspaceAgents: 2,
+      crossHostOrphanChildren: 1,
       ephemeralOrphans: 3,
       uncleanedNativeResiduals: 1,
     },
@@ -50,6 +51,7 @@ const harness = vi.hoisted(() => {
         reason: "workspace_archived" as const,
       },
     ],
+    crossHostOrphanChildren: [],
     ephemeralOrphans: [],
     uncleanedNativeResiduals: [],
     warnings: state.auditWarnings,
@@ -306,7 +308,7 @@ async function renderScreen() {
   return renderer!;
 }
 
-test("shows the consistency audit section and loads three category counts", async () => {
+test("shows the consistency audit section and loads four category counts", async () => {
   const renderer = await renderScreen();
 
   // Before the first audit the section invites the user to run it.
@@ -322,6 +324,9 @@ test("shows the consistency audit section and loads three category counts", asyn
     renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label,
   ).toContain("(2)");
   expect(
+    renderer.root.findByProps({ testID: "audit-count-crossHostOrphanChildren" }).props.label,
+  ).toContain("(1)");
+  expect(
     renderer.root.findByProps({ testID: "audit-count-ephemeralOrphans" }).props.label,
   ).toContain("(3)");
   expect(
@@ -334,6 +339,23 @@ test("shows the consistency audit section and loads three category counts", asyn
   expect(
     renderer.root.findAllByProps({ testID: "audit-count-pendingDeleteRetries" }),
   ).toHaveLength(0);
+
+  await act(async () => renderer.unmount());
+});
+
+test("cross-host orphan repair is reversible: the wrench executes without hard confirmation", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-crossHostOrphanChildren" }).props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["crossHostOrphanChildren"],
+    dryRun: false,
+  });
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
 
   await act(async () => renderer.unmount());
 });
