@@ -240,3 +240,19 @@ cross-host child reclaim and Paseo-config provider executable resolution.
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24
 runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;
 no production `~/.paseo`, `~/.dsh`, `~/.gemini` or Devin data is touched.
+
+2026-12-09 (v0.3.3 maintenance): moved the last deprecated
+`@getpaseo/plugin/client/react-native` import to `@getpaseo/plugin/client/ui`
+(the old entry only re-exported the UI module and is scheduled for removal), so
+every client surface imports from the supported entry. The SDK moved to
+`@getpaseo/plugin@0.20.3` / `@getpaseo/client@0.20.3` and
+`requirements.paseo` to `>=0.20.3`; compatibility tests now accept
+0.20.3/0.21.0/1.0.0 and reject 0.20.2 and older. The archived-cleanup screen
+copy is unified in Chinese (labels, hints, confirmations, toasts, result
+statuses, repair action descriptions and accessibility labels); diagnostic text
+from the server (audit warnings and error messages) is shown verbatim in its
+original language. Orphan-workspace session repairs now append every executed
+outcome (repaired/skipped/failed) to `audit-log.jsonl` with the source
+`consistency_repair`, the session id, the native session id, the workspace id,
+the timestamp and the result, without changing the repair decision logic; dry
+runs and calls without an archive API still write nothing.
