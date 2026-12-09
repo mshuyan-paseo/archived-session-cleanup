@@ -104,8 +104,8 @@ channels (direct `.paseo/agents` disk reads, forked CLI subprocesses, two
 ad-hoc WebSocket clients, SDK) into a single gateway, removed all background
 auto-archive behavior, and split the high-frequency ledger into a pure
 in-memory observer plus a bounded residual queue. Version stays 0.2.0; the
-manifest requirement stays `>=0.15.0` (raising it to the SDK floor actually
-used is a next-release decision, not part of this rework). Current boundaries:
+manifest requirement tightening to the verified SDK floor was deferred to the
+v0.3.0 release (see the requirement-tightening entry below). Current boundaries:
 
 - `server/paseo/gateway.ts` — the single Paseo communication gateway.
   `listAgents(paseo)` / `reloadAgent(paseo, id)` use the official
@@ -179,6 +179,18 @@ used is a next-release decision, not part of this rework). Current boundaries:
   fresh live re-check immediately before every irreversible deletion.
   Cleanup results carry pre-extracted `provider`/`nativeSessionId` so the
   audit log never records nulls after a successful delete.
+
+2026-12-09 (v0.3.0 requirement tightening): `requirements.paseo` raised from
+`>=0.15.0` to `>=0.20.0`, matching the verified `@getpaseo/client@0.20.2` /
+`@getpaseo/protocol@0.20.2` contracts the gateway actually uses (full agent
+pagination, `persistence` on archived snapshots, `ref.reload()`,
+`deleteAgent`/`restoreWorkspace` on the managed connection). Each viewing app
+still checks the requirement before plugin evaluation, so clients below
+0.20.0 no longer load the plugin. Compatibility tests cover supported
+0.20.0/0.20.2/0.21.0/1.0.0 and rejected 0.19.9/0.15.0 against the real
+manifest. The plugin description now reflects the converged architecture
+(single gateway, in-memory observation, bounded residual queue, three audit
+classes, no background auto-archive).
 
 `shared/version.ts` is the single authoritative version for client surfaces
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24
