@@ -321,3 +321,123 @@ describe("resurrection dequeue", () => {
     expect(store.remove).not.toHaveBeenCalled();
   });
 });
+
+describe("snapshot pruning (memory only, P2)", () => {
+  test("a reconnect snapshot removes stale entries from the index", () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("a1"), record("a2")]);
+    observer.applySnapshot([record("a2")]);
+    expect(observer.get("a1")).toBeUndefined();
+    expect(observer.entries().map((entry) => entry.agentId)).toEqual(["a2"]);
+  });
+
+  test("pruning NEVER writes the pending queue or treats absence as deletion", () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("gone"), record("stay")]);
+    observer.applySnapshot([record("stay")]);
+    expect(store.add).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+    expect(store.setError).not.toHaveBeenCalled();
+  });
+
+  test("a pruned zombie no longer false-positives the layer-1 sharing check", async () => {
+    const { store, items } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    // Both sessions share one native id; "ghost" disappears externally while
+    // the plugin was disconnected (no deletion event ever arrives).
+    observer.applySnapshot([
+      record("ghost", { persistence: { provider: "dsh", sessionId: "shared-native" } }),
+      record("live", { persistence: { provider: "dsh", sessionId: "shared-native" } }),
+    ]);
+    observer.applySnapshot([
+      record("live", { persistence: { provider: "dsh", sessionId: "shared-native" } }),
+    ]);
+    // The genuine external deletion of "live" must now enqueue: the zombie
+    // sharer is gone from the index.
+    await observer.handleDeletion("live");
+    expect(items.has("live")).toBe(true);
+  });
+
+  test("an empty snapshot clears the whole index without any queue write", () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("a1"), record("a2")]);
+    observer.applySnapshot([]);
+    expect(observer.entries()).toEqual([]);
+    expect(store.add).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+  });
+});
+
+describe("suppression rollback", () => {
+  test("unsuppressAgentDeletion lets a later genuine external deletion enqueue", async () => {
+    const { store, items } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("agent-1")]);
+    observer.suppressAgentDeletion("agent-1");
+    // The plugin's own deleteAgent FAILED; the service rolls the marker back.
+    observer.unsuppressAgentDeletion("agent-1");
+    await observer.handleDeletion("agent-1");
+    expect(items.has("agent-1")).toBe(true);
+  });
+
+  test("unsuppress of an unknown id is a harmless no-op", async () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.unsuppressAgentDeletion("never-registered");
+    observer.applySnapshot([record("a1")]);
+    await observer.handleDeletion("a1");
+    expect(store.add).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("startup reconciliation (reconcileResurrected)", () => {
+  test("dequeues a session observed BEFORE the queue load finished", async () => {
+    // Simulate the startup race: the queue's in-memory map is empty until
+    // load() completes, so the snapshot's resurrection check sees nothing.
+    const items = new Map<string, PendingNativeCleanupItem>();
+    items.set("revived", {
+      agentId: "revived",
+      provider: "dsh",
+      nativeSessionId: "native-revived",
+      cwd: "C:\\project",
+      detectedAt: "2026-11-06T00:00:00.000Z",
+      lastError: null,
+    });
+    let loaded = false;
+    const store: PendingNativeCleanupStore = {
+      filePath: "synthetic-queue.json",
+      load: vi.fn(async () => {
+        loaded = true;
+      }),
+      list: () => (loaded ? [...items.values()] : []),
+      get: (agentId) => (loaded ? items.get(agentId) : undefined),
+      add: vi.fn(async (item: PendingNativeCleanupItem) => {
+        items.set(item.agentId, item);
+      }),
+      remove: vi.fn(async (agentId: string) => items.delete(agentId)),
+      setError: vi.fn(async () => {}),
+    };
+    const observer = createSessionObserver({ pendingStore: store });
+    // Snapshot arrives first: get() still reports nothing, no dequeue yet.
+    observer.applySnapshot([record("revived"), record("other")]);
+    expect(store.remove).not.toHaveBeenCalled();
+    // Then the queue load finishes and the startup reconciliation runs.
+    await store.load();
+    await observer.reconcileResurrected();
+    expect(store.remove).toHaveBeenCalledWith("revived");
+    expect(items.has("revived")).toBe(false);
+    expect(items.has("other")).toBe(false);
+  });
+
+  test("zero disk I/O when nothing indexed is queued", async () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("a1"), record("a2")]);
+    await observer.reconcileResurrected();
+    expect(store.remove).not.toHaveBeenCalled();
+    expect(store.add).not.toHaveBeenCalled();
+  });
+});

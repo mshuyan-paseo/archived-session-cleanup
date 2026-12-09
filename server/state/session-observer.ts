@@ -12,7 +12,9 @@
  * bounded exception is resurrection dequeuing: when a reappearing agentId is
  * actually present in the pending queue (checked through the queue's
  * in-memory map, no read), it is removed — a rare, strictly bounded write,
- * not the former per-event write storm.
+ * not the former per-event write storm. A full snapshot also PRUNES index
+ * entries absent from it (memory only): snapshot absence is never treated as
+ * a deletion event and never enqueues anything (P2).
  *
  * On `agent_deleted` / `agent_update(kind: "remove")`:
  *   - a registered suppression (this plugin's own cleanup RPC) is consumed and
@@ -46,7 +48,11 @@ export interface SessionObserverDependencies {
 }
 
 export interface SessionObserver {
-  /** Full live snapshot (initial connect / reconnect / resync). Memory only. */
+  /**
+   * Full live snapshot (initial connect / reconnect / resync). Upserts every
+   * record, then prunes index entries absent from the snapshot — memory only,
+   * never deletion evidence (P2).
+   */
   applySnapshot(records: readonly PaseoAgentRecord[]): void;
   /** One agent_update upsert. Memory only. */
   applyUpdate(record: PaseoAgentRecord): void;
@@ -56,6 +62,13 @@ export interface SessionObserver {
   noteOpened(request: PluginSessionOpenRequest): void;
   /** Register this plugin's own deletion so its echo is not enqueued. */
   suppressAgentDeletion(agentId: string): void;
+  /** Roll back a suppression when the plugin's own deleteAgent call failed. */
+  unsuppressAgentDeletion(agentId: string): void;
+  /**
+   * One-time startup reconciliation after pendingStore.load(): dequeue every
+   * indexed agent that is still queued (resurrected while the queue loaded).
+   */
+  reconcileResurrected(): Promise<void>;
   /** Handle agent_deleted / agent_update remove; may enqueue one residual. */
   handleDeletion(agentId: string): Promise<void>;
   /** Layer-1 shared-native check against the live in-memory index. */
@@ -101,7 +114,19 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   }
 
   function applySnapshot(records: readonly PaseoAgentRecord[]): void {
-    for (const record of records) upsert(record);
+    const seenIds = new Set<string>();
+    for (const record of records) {
+      upsert(record);
+      seenIds.add(record.id);
+    }
+    // Prune stale entries so a reconnect snapshot cannot leave zombie rows
+    // that would false-positive the layer-1 sharing check.
+    // P2 IRON RULE: this prune ONLY clears the pure in-memory index. Snapshot
+    // absence is NEVER deletion evidence: no handleDeletion, no pendingStore
+    // write happens here.
+    for (const agentId of [...index.keys()]) {
+      if (!seenIds.has(agentId)) index.delete(agentId);
+    }
   }
 
   function applyUpdate(record: PaseoAgentRecord): void {
@@ -136,6 +161,30 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
 
   function suppressAgentDeletion(agentId: string): void {
     suppressed.add(agentId);
+  }
+
+  /**
+   * Roll back a suppression when the plugin's own deleteAgent call FAILED:
+   * the record still exists, so a later genuine external deletion of the same
+   * agent must not be swallowed by a leaked marker.
+   */
+  function unsuppressAgentDeletion(agentId: string): void {
+    suppressed.delete(agentId);
+  }
+
+  /**
+   * Startup reconciliation: whichever of pendingStore.load() and the initial
+   * gateway snapshot finishes first, run this once after BOTH are ready so a
+   * resurrected session observed before the queue load still gets dequeued.
+   * Zero disk I/O when nothing in the index is queued (get is an in-memory
+   * lookup; remove runs only for actual hits).
+   */
+  async function reconcileResurrected(): Promise<void> {
+    for (const agentId of [...index.keys()]) {
+      if (pendingStore.get(agentId)) {
+        await pendingStore.remove(agentId);
+      }
+    }
   }
 
   function isNativeSessionShared(
@@ -185,6 +234,8 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     noteCreated,
     noteOpened,
     suppressAgentDeletion,
+    unsuppressAgentDeletion,
+    reconcileResurrected,
     handleDeletion,
     isNativeSessionShared,
     get: (agentId) => {

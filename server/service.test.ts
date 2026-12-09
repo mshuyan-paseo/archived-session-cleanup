@@ -9,6 +9,11 @@ import {
   listArchivedSessions,
   unarchiveArchivedSessions,
 } from "./service";
+import type {
+  PendingNativeCleanupItem,
+  PendingNativeCleanupStore,
+} from "./state/pending-native-cleanup-store";
+import { createSessionObserver } from "./state/session-observer";
 
 /** Task G module 5: services run exclusively on the gateway + official API. */
 
@@ -264,5 +269,68 @@ describe("unarchiveArchivedSessions", () => {
     const results = await unarchiveArchivedSessions(["missing"], { paseo, gateway });
     expect(results).toEqual([{ agentId: "missing", status: "not_found", error: null }]);
     expect(order).toEqual([]);
+  });
+});
+
+describe("suppression rollback on failed delete", () => {
+  test("gateway.deleteAgent failure rolls back the suppression marker", async () => {
+    (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      suppressAgentDeletion: (id) => order.push(`suppress:${id}`),
+      unsuppressAgentDeletion: (id) => order.push(`unsuppress:${id}`),
+    });
+    expect(results[0]).toMatchObject({ status: "paseo_failed", error: "daemon denied" });
+    expect(order).toEqual(["provider-delete", "suppress:agent-1", "unsuppress:agent-1"]);
+  });
+
+  test("a successful delete never rolls back the suppression", async () => {
+    const unsuppressAgentDeletion = vi.fn();
+    await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      suppressAgentDeletion: () => {},
+      unsuppressAgentDeletion,
+    });
+    expect(unsuppressAgentDeletion).not.toHaveBeenCalled();
+  });
+
+  test("after a failed delete, a genuine external deletion still enqueues (real observer)", async () => {
+    const items = new Map<string, PendingNativeCleanupItem>();
+    const pendingStore: PendingNativeCleanupStore = {
+      filePath: "synthetic-queue.json",
+      load: vi.fn(async () => {}),
+      list: () => [...items.values()],
+      get: (agentId) => items.get(agentId),
+      add: vi.fn(async (item: PendingNativeCleanupItem) => {
+        items.set(item.agentId, item);
+      }),
+      remove: vi.fn(async (agentId: string) => items.delete(agentId)),
+      setError: vi.fn(async () => {}),
+    };
+    const observer = createSessionObserver({ pendingStore });
+    observer.applySnapshot([record("agent-1")]);
+    (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
+
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      suppressAgentDeletion: (id) => observer.suppressAgentDeletion(id),
+      unsuppressAgentDeletion: (id) => observer.unsuppressAgentDeletion(id),
+    });
+    expect(results[0]!.status).toBe("paseo_failed");
+
+    // The record still exists; later the user deletes it externally. The
+    // rolled-back marker must not swallow that genuine deletion event.
+    await observer.handleDeletion("agent-1");
+    expect(items.has("agent-1")).toBe(true);
+    expect(items.get("agent-1")).toMatchObject({
+      provider: "codex",
+      nativeSessionId: "thread-agent-1",
+    });
   });
 });

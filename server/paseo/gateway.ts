@@ -177,6 +177,15 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       connectPromise = instance
         .connect()
         .then(() => instance)
+        .catch((error) => {
+          // Connect failed: release the stale instance so the NEXT attempt
+          // re-runs resolveLocalDaemonAddress / clientFactory and picks up an
+          // updated paseo.pid / local-credential (daemon restart may change
+          // the port or credential). Never stay stuck on a failed instance.
+          if (client === instance) client = null;
+          void instance.close().catch(() => {});
+          throw error;
+        })
         .finally(() => {
           connectPromise = null;
         });

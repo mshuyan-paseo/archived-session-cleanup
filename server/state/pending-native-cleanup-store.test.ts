@@ -72,19 +72,19 @@ afterEach(async () => {
 });
 
 describe("paths", () => {
-  test("the queue lives under plugins/archived-session-cleanup", () => {
+  test("the queue lives under plugin-data/archived-session-cleanup (never plugins/)", () => {
     expect(defaultPendingNativeCleanupPath(home)).toBe(
-      path.join(home, "plugins", "archived-session-cleanup", "pending-native-cleanups.json"),
+      path.join(home, "plugin-data", "archived-session-cleanup", "pending-native-cleanups.json"),
     );
     expect(createPendingNativeCleanupStore({ paseoHome: home }).filePath).toBe(
       defaultPendingNativeCleanupPath(home),
     );
   });
 
-  test("legacy migration checks both historical ledger locations", () => {
+  test("legacy migration checks plugin-data first, plugins/ as fallback", () => {
     expect(legacyLedgerPaths(home)).toEqual([
-      path.join(home, "plugins", "archived-session-cleanup", "ledger.json"),
       path.join(home, "plugin-data", "archived-session-cleanup", "ledger.json"),
+      path.join(home, "plugins", "archived-session-cleanup", "ledger.json"),
     ]);
   });
 });
@@ -183,6 +183,92 @@ describe("idempotent load", () => {
   });
 });
 
+describe("startup race: mutations before load()", () => {
+  test("add() without a prior load() preserves the existing on-disk queue", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    await writeFile(
+      path.join(queueDir, "pending-native-cleanups.json"),
+      JSON.stringify({ version: 1, items: [item("already-on-disk")] }),
+      "utf8",
+    );
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    // NO load() call first — the mutation must auto-load inside the queue.
+    await store.add(item("newcomer"));
+    expect(store.list().map((entry) => entry.agentId).sort()).toEqual([
+      "already-on-disk",
+      "newcomer",
+    ]);
+    const persisted = JSON.parse(await readFile(store.filePath, "utf8"));
+    expect(persisted.items.map((entry: { agentId: string }) => entry.agentId).sort()).toEqual([
+      "already-on-disk",
+      "newcomer",
+    ]);
+  });
+
+  test("add() without a prior load() still runs the one-time legacy migration", async () => {
+    await writeLegacyLedger("plugin-data", [
+      {
+        agentId: "legacy-pending",
+        provider: "dsh",
+        nativeSessionId: "native-legacy",
+        cwd: "C:\\project",
+        nativeSyncState: "pending_retry",
+        deletedAt: "2026-11-06T00:00:00.000Z",
+      },
+    ]);
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    await store.add(item("newcomer"));
+    expect(store.list().map((entry) => entry.agentId).sort()).toEqual([
+      "legacy-pending",
+      "newcomer",
+    ]);
+  });
+
+  test("remove()/setError() without a prior load() operate on the loaded disk state", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    await writeFile(
+      path.join(queueDir, "pending-native-cleanups.json"),
+      JSON.stringify({ version: 1, items: [item("a1"), item("a2")] }),
+      "utf8",
+    );
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    expect(await store.remove("a1")).toBe(true);
+    await store.setError("a2", "locked");
+    expect(store.list()).toEqual([{ ...item("a2"), lastError: "locked" }]);
+    const persisted = JSON.parse(await readFile(store.filePath, "utf8"));
+    expect(persisted.items).toEqual([{ ...item("a2"), lastError: "locked" }]);
+  });
+
+  test("a mutation-triggered auto-load is shared with a later load() (no re-read, no clobber)", async () => {
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    await store.add(item("a1"));
+    const readsAfterAdd = harness.reads.filter((file) => file === store.filePath).length;
+    expect(readsAfterAdd).toBe(1);
+    await store.load();
+    await store.load();
+    expect(harness.reads.filter((file) => file === store.filePath)).toHaveLength(1);
+    expect(store.list().map((entry) => entry.agentId)).toEqual(["a1"]);
+  });
+
+  test("load() enqueued before a mutation still loads exactly once", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    await writeFile(
+      path.join(queueDir, "pending-native-cleanups.json"),
+      JSON.stringify({ version: 1, items: [item("on-disk")] }),
+      "utf8",
+    );
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    const loading = store.load();
+    const adding = store.add(item("newcomer"));
+    await Promise.all([loading, adding]);
+    expect(harness.reads.filter((file) => file === store.filePath)).toHaveLength(1);
+    expect(store.list().map((entry) => entry.agentId).sort()).toEqual(["newcomer", "on-disk"]);
+  });
+});
+
 describe("one-time legacy migration", () => {
   test("migrates pending_retry entries and preserves the legacy file", async () => {
     const legacyFile = await writeLegacyLedger("plugin-data", [
@@ -257,7 +343,7 @@ describe("one-time legacy migration", () => {
     await writeLegacyLedger("plugin-data", [
       { agentId: "legacy", nativeSyncState: "pending_retry", nativeSessionId: "native-x" },
     ]);
-    const queueDir = path.join(home, "plugins", "archived-session-cleanup");
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
     await mkdir(queueDir, { recursive: true });
     await writeFile(
       path.join(queueDir, "pending-native-cleanups.json"),
@@ -311,7 +397,7 @@ describe("one-time legacy migration", () => {
 
 describe("corrupt queue file", () => {
   test("a corrupt queue starts empty with a warning", async () => {
-    const queueDir = path.join(home, "plugins", "archived-session-cleanup");
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
     await mkdir(queueDir, { recursive: true });
     await writeFile(path.join(queueDir, "pending-native-cleanups.json"), "{corrupt", "utf8");
     const warn = vi.fn();
@@ -322,7 +408,7 @@ describe("corrupt queue file", () => {
   });
 
   test("invalid items are skipped while valid ones survive", async () => {
-    const queueDir = path.join(home, "plugins", "archived-session-cleanup");
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
     await mkdir(queueDir, { recursive: true });
     await writeFile(
       path.join(queueDir, "pending-native-cleanups.json"),

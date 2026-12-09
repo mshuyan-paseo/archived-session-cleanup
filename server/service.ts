@@ -43,6 +43,11 @@ export interface CleanupSessionsDependencies {
    * enqueues a residual for this plugin's own confirmed cleanup.
    */
   suppressAgentDeletion?: (agentId: string) => void;
+  /**
+   * Rolled back when `gateway.deleteAgent` fails: the record still exists, so
+   * a later genuine external deletion must not be swallowed by a leaked marker.
+   */
+  unsuppressAgentDeletion?: (agentId: string) => void;
 }
 
 export async function cleanupArchivedSessions(
@@ -88,8 +93,15 @@ export async function cleanupArchivedSessions(
         deleteProviderSession: deleteProvider,
         deletePaseoAgent: async (id) => {
           dependencies.suppressAgentDeletion?.(id);
-          // Resolves after the daemon's agent_deleted ack; no disk polling.
-          await gateway.deleteAgent(id);
+          try {
+            // Resolves after the daemon's agent_deleted ack; no disk polling.
+            await gateway.deleteAgent(id);
+          } catch (error) {
+            // The delete failed and the record still exists: roll back the
+            // suppression so a future real external deletion is not swallowed.
+            dependencies.unsuppressAgentDeletion?.(id);
+            throw error;
+          }
         },
       },
     });

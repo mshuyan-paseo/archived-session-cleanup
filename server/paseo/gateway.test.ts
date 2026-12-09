@@ -317,6 +317,61 @@ describe("managed local connection", () => {
     await gateway.dispose();
   });
 
+  test("a failed first connect releases the instance; the next attempt re-reads paseo.pid", async () => {
+    const failedDaemon = makeFakeDaemon();
+    failedDaemon.connect.mockRejectedValue(new Error("connect refused"));
+    const freshDaemon = makeFakeDaemon();
+    const factory = vi.fn((_address: string, _config: GatewayClientConfig) => freshDaemon as unknown as GatewayDaemonClient);
+    factory.mockReturnValueOnce(failedDaemon as unknown as GatewayDaemonClient);
+    const gateway = createPaseoGateway({ paseoHome: home, createDaemonClient: factory });
+
+    await expect(gateway.deleteAgent("agent-1")).rejects.toThrow("connect refused");
+    expect(failedDaemon.close).toHaveBeenCalledTimes(1);
+
+    // The daemon restarted on a new port: the pid file now advertises it.
+    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:8888" }), "utf8");
+    await gateway.deleteAgent("agent-1");
+
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(factory.mock.calls[1]![0]).toBe("127.0.0.1:8888");
+    expect(freshDaemon.deleteAgent).toHaveBeenCalledWith("agent-1");
+    expect(failedDaemon.deleteAgent).not.toHaveBeenCalled();
+
+    // The fresh instance stays managed: restore reuses it without reconnecting.
+    await gateway.restoreWorkspace("workspace-1");
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(freshDaemon.connect).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+  });
+
+  test("concurrent callers sharing a failed connect all see the error and recover together", async () => {
+    const failedDaemon = makeFakeDaemon();
+    let releaseConnect!: (error?: Error) => void;
+    failedDaemon.connect.mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          releaseConnect = (error) => reject(error ?? new Error("connect refused"));
+        }),
+    );
+    const freshDaemon = makeFakeDaemon();
+    const factory = vi.fn((_address: string, _config: GatewayClientConfig) => freshDaemon as unknown as GatewayDaemonClient);
+    factory.mockReturnValueOnce(failedDaemon as unknown as GatewayDaemonClient);
+    const gateway = createPaseoGateway({ paseoHome: home, createDaemonClient: factory });
+
+    const first = gateway.deleteAgent("agent-1");
+    const second = gateway.restoreWorkspace("workspace-1");
+    await flush(2);
+    expect(factory).toHaveBeenCalledTimes(1);
+    releaseConnect();
+    await expect(first).rejects.toThrow("connect refused");
+    await expect(second).rejects.toThrow("connect refused");
+
+    await gateway.deleteAgent("agent-2");
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(freshDaemon.deleteAgent).toHaveBeenCalledWith("agent-2");
+    await gateway.dispose();
+  });
+
   test.each(["../evil", "--force", "a/b"])("refuses unsafe id %s before connecting", async (badId) => {
     const daemon = makeFakeDaemon();
     const factory = vi.fn(() => daemon as unknown as GatewayDaemonClient);

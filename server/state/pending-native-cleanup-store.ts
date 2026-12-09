@@ -9,6 +9,10 @@
  *
  * Persistence model:
  *  - `load()` is idempotent (repeated callers share one disk read).
+ *  - Startup-race guard: every mutation first ensures the initial load (incl.
+ *    the one-time migration) completed INSIDE the serial queue, so an early
+ *    add/remove/setError can never overwrite an existing on-disk queue with
+ *    empty memory or skip the migration.
  *  - Mutations run through a serial queue; a dirty check compares the
  *    serialized collection against the last persisted bytes, so a no-op
  *    add/remove/setError NEVER writes the disk.
@@ -61,9 +65,11 @@ export interface PendingNativeCleanupStoreOptions {
 }
 
 export function defaultPendingNativeCleanupPath(paseoHome?: string): string {
+  // Same plugin-data directory as audit-log.jsonl. NEVER write into the
+  // Paseo-core-managed `plugins/` installation directory.
   return path.join(
     paseoHome ?? resolvePaseoHome(),
-    "plugins",
+    "plugin-data",
     "archived-session-cleanup",
     "pending-native-cleanups.json",
   );
@@ -72,10 +78,10 @@ export function defaultPendingNativeCleanupPath(paseoHome?: string): string {
 /** Legacy ledger locations checked once during migration (order = priority). */
 export function legacyLedgerPaths(paseoHome: string): string[] {
   return [
-    // Path named by the rework spec.
-    path.join(paseoHome, "plugins", "archived-session-cleanup", "ledger.json"),
     // Path actually written by the v0.2.0 ledger store (plugin-data).
     path.join(paseoHome, "plugin-data", "archived-session-cleanup", "ledger.json"),
+    // Fallback: the alternate location named by the rework spec.
+    path.join(paseoHome, "plugins", "archived-session-cleanup", "ledger.json"),
   ];
 }
 
@@ -147,6 +153,8 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   private itemsMap = new Map<string, PendingNativeCleanupItem>();
   private queue: Promise<unknown> = Promise.resolve();
   private loadPromise: Promise<void> | null = null;
+  /** True once the first loadFromDisk (incl. migration) completed. */
+  private loaded = false;
   private lastPersistedSignature: string | null = null;
   private tmpSeq = 0;
 
@@ -275,9 +283,29 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     }
   }
 
+  /**
+   * Startup-race guard: runs INSIDE the serial queue before any mutation. If
+   * the first load has not completed yet, load from disk (incl. the one-time
+   * migration) right here, so a mutation can never overwrite an existing
+   * on-disk queue with empty memory or skip the migration. The resolved
+   * loadPromise is shared with later external load() callers (no re-read).
+   */
+  private async ensureLoadedLocked(): Promise<void> {
+    if (this.loaded) return;
+    await this.loadFromDisk();
+    this.loaded = true;
+    this.loadPromise = Promise.resolve();
+  }
+
   load(): Promise<void> {
+    if (this.loaded) return this.loadPromise ?? Promise.resolve();
     if (!this.loadPromise) {
-      this.loadPromise = this.enqueue(() => this.loadFromDisk()).catch((error) => {
+      this.loadPromise = this.enqueue(async () => {
+        // A queued mutation may have auto-loaded already; never read twice.
+        if (this.loaded) return;
+        await this.loadFromDisk();
+        this.loaded = true;
+      }).catch((error) => {
         // A failed load may be retried by a later caller.
         this.loadPromise = null;
         throw error;
@@ -297,6 +325,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   async add(item: PendingNativeCleanupItem): Promise<void> {
     return this.enqueue(async () => {
+      await this.ensureLoadedLocked();
       const existing = this.itemsMap.get(item.agentId);
       if (existing && JSON.stringify(existing) === JSON.stringify(item)) return;
       this.itemsMap.set(item.agentId, { ...item });
@@ -306,6 +335,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   async remove(agentId: string): Promise<boolean> {
     return this.enqueue(async () => {
+      await this.ensureLoadedLocked();
       if (!this.itemsMap.has(agentId)) return false;
       this.itemsMap.delete(agentId);
       await this.persistIfDirty();
@@ -315,6 +345,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   async setError(agentId: string, lastError: string | null): Promise<void> {
     return this.enqueue(async () => {
+      await this.ensureLoadedLocked();
       const existing = this.itemsMap.get(agentId);
       if (!existing || existing.lastError === lastError) return;
       this.itemsMap.set(agentId, { ...existing, lastError });

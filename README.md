@@ -115,8 +115,9 @@ used is a next-release decision, not part of this rework). Current boundaries:
   `deleteAgent` / `restoreWorkspace` fill the documented SDK gap (the
   high-level `PaseoApi` does not expose them yet) over ONE managed local
   `DaemonClient` ("archived-session-cleanup-gateway"): lazy connect with
-  concurrent-connect dedup, transport auto-reconnect, `dispose()` releases
-  everything. `deleteAgent` resolves only after the daemon's `agent_deleted`
+  concurrent-connect dedup, transport auto-reconnect, a failed first connect
+  releases the stale instance so the next attempt re-reads `paseo.pid` /
+  `local-credential`, and `dispose()` releases everything. `deleteAgent` resolves only after the daemon's `agent_deleted`
   ack — the former 3s/100ms disk-polling existence check is gone.
   `startObservation` reuses the same client via `createPaseoApi` for the full
   agent list subscription plus `status.server_info` resync.
@@ -137,17 +138,27 @@ used is a next-release decision, not part of this rework). Current boundaries:
   was deleted: Paseo core natively owns archive cascades and detach protection.
 - `server/state/session-observer.ts` — pure in-memory `SessionIndex` fed by the
   gateway observation and two read-only hooks (`agent.create.after`,
-  `agent.open.before`). Snapshots/updates/hooks never write disk. External
-  deletions enqueue a residual only when the native session is unshared
-  (protection layer 1, alias-aware) and the adapter supports hard deletion;
-  the plugin's own cleanup registers a suppression marker to avoid the
-  `agent_deleted` echo. Resurrected agents are dequeued automatically.
+  `agent.open.before`). Snapshots/updates/hooks never write disk. A full
+  snapshot upserts every record then prunes index entries absent from it
+  (memory only — snapshot absence is never deletion evidence, P2), so zombie
+  rows cannot false-positive the sharing check. External deletions enqueue a
+  residual only when the native session is unshared (protection layer 1,
+  alias-aware) and the adapter supports hard deletion; the plugin's own
+  cleanup registers a suppression marker to avoid the `agent_deleted` echo
+  and rolls it back if the delete fails. Resurrected agents are dequeued
+  automatically, and a one-time startup reconciliation after the queue load
+  covers snapshots that arrived before the load finished.
 - `server/state/pending-native-cleanup-store.ts` — bounded persistent queue at
-  `PASEO_HOME/plugins/archived-session-cleanup/pending-native-cleanups.json`.
+  `PASEO_HOME/plugin-data/archived-session-cleanup/pending-native-cleanups.json`
+  (the same plugin-data directory as the audit log; the Paseo-core-managed
+  `plugins/` installation directory is never written).
   Idempotent load, serial writes, dirty check (no change → no write), atomic
-  tmp+rename. Successful cleanup dequeues; failures keep `lastError`. One-time
-  lossless migration from the legacy ledger (both `plugins/` and the actually
-  written `plugin-data/` locations); the legacy file is preserved for rollback.
+  tmp+rename. Every mutation first ensures the initial load completed inside
+  the serial queue, so an early write can never overwrite an existing on-disk
+  queue or skip the migration. Successful cleanup dequeues; failures keep
+  `lastError`. One-time lossless migration from the legacy ledger (the actually
+  written `plugin-data/` location first, the alternate `plugins/` location as
+  fallback); the legacy file is preserved for rollback.
   `server/ledger/store.ts` was deleted.
 - `server/adapters/` — capabilities converge to `{ hardDelete, detectEphemeral }`;
   `archiveNative` / `unarchiveNative` / `listNativeArchivedIds` are gone.

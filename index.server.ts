@@ -46,9 +46,16 @@ export default function contribute(server: PluginServerContext) {
   const observer = createSessionObserver({ pendingStore });
   const guard = createArchiveGuard();
 
-  void pendingStore.load().catch((error) => {
-    console.warn("[archived-session-cleanup] pending cleanup queue load failed", error);
-  });
+  // Startup reconciliation: whichever of the queue load and the initial
+  // gateway snapshot finishes first, reconcile once BOTH are ready so a
+  // session resurrected before the load still gets dequeued. Zero disk I/O
+  // when nothing indexed is queued.
+  void pendingStore
+    .load()
+    .then(() => observer.reconcileResurrected())
+    .catch((error) => {
+      console.warn("[archived-session-cleanup] pending cleanup queue load failed", error);
+    });
 
   // Read-only hooks: they ONLY update the in-memory session index so a
   // just-created/opened agent is known before subscription events arrive.
@@ -85,8 +92,10 @@ export default function contribute(server: PluginServerContext) {
       paseo: context.paseo,
       gateway,
       // Registered before gateway.deleteAgent so the observer never enqueues
-      // a residual for this plugin's own confirmed cleanup.
+      // a residual for this plugin's own confirmed cleanup; rolled back if the
+      // delete fails so a later genuine external deletion is not swallowed.
       suppressAgentDeletion: (agentId) => observer.suppressAgentDeletion(agentId),
+      unsuppressAgentDeletion: (agentId) => observer.unsuppressAgentDeletion(agentId),
     });
     // Every cleanup result lands in the persistent audit log. Provider and
     // native id were pre-extracted BEFORE deletion and travel with the result,
