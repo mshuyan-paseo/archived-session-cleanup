@@ -114,7 +114,7 @@ const harness = vi.hoisted(() => {
           {
             category,
             targetId: "orphan-1",
-            action: "archive agent in archived/missing workspace",
+            action: "归档所属工作区已归档或缺失的会话",
             status: input.dryRun ? ("planned" as const) : ("repaired" as const),
             error: null,
           },
@@ -321,7 +321,7 @@ test("shows the consistency audit section and loads four category counts", async
   // Before the first audit the section invites the user to run it.
   expect(renderer.root.findByProps({ testID: "audit-empty" })).toBeTruthy();
 
-  const refresh = renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" });
+  const refresh = renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" });
   await act(async () => {
     refresh.props.onPress();
   });
@@ -353,7 +353,7 @@ test("shows the consistency audit section and loads four category counts", async
 test("cross-host orphan repair is reversible: the wrench executes without hard confirmation", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
   await act(async () => {
     renderer.root.findByProps({ testID: "audit-repair-crossHostOrphanChildren" }).props.onPress();
@@ -370,7 +370,7 @@ test("cross-host orphan repair is reversible: the wrench executes without hard c
 test("dry-run previews planned actions without repair; repair re-audits", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
 
   const dryRun = renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" });
@@ -382,7 +382,7 @@ test("dry-run previews planned actions without repair; repair re-audits", async 
     dryRun: true,
   });
   expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain(
-    "planned",
+    "计划",
   );
 
   const repair = renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" });
@@ -406,7 +406,7 @@ test("shows audit warnings prominently when reads or scans failed (G3)", async (
   ];
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
 
   expect(renderer.root.findByProps({ testID: "audit-warnings" }).props.label).toContain("2");
@@ -423,7 +423,7 @@ test("shows audit warnings prominently when reads or scans failed (G3)", async (
 test("hard-delete repair previews first, then deletes only after explicit confirmation (P4)", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
 
   // The wrench must NOT execute dryRun: false directly.
@@ -462,7 +462,7 @@ test("hard-delete repair previews first, then deletes only after explicit confir
 test("cancelling the hard-delete confirmation never submits dryRun: false", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
   await act(async () => {
     renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
@@ -488,7 +488,7 @@ test("renders the consistency audit section above the sessions section", async (
   const nodes = scroll.findAll(() => true);
   const hostIndex = nodes.findIndex((node) => node.props.testID === "archived-session-host");
   const auditIndex = nodes.findIndex((node) => node.props.title === "一致性体检");
-  const sessionsIndex = nodes.findIndex((node) => node.props.title === "Sessions");
+  const sessionsIndex = nodes.findIndex((node) => node.props.title === "已归档会话");
   expect(hostIndex).toBeGreaterThanOrEqual(0);
   expect(auditIndex).toBeGreaterThan(hostIndex);
   expect(sessionsIndex).toBeGreaterThan(auditIndex);
@@ -499,7 +499,7 @@ test("renders the consistency audit section above the sessions section", async (
 test("summarizes repair results and collapses non-failed details behind a toggle", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
 
   // 2 failed + 8 planned results, with the failed items NOT first in the input
@@ -508,14 +508,14 @@ test("summarizes repair results and collapses non-failed details behind a toggle
     ...Array.from({ length: 8 }, (_, index) => ({
       category: "orphanWorkspaceAgents" as const,
       targetId: `planned-${index}`,
-      action: "archive agent in archived/missing workspace",
+      action: "归档所属工作区已归档或缺失的会话",
       status: "planned" as const,
       error: null,
     })),
     ...Array.from({ length: 2 }, (_, index) => ({
       category: "orphanWorkspaceAgents" as const,
       targetId: `failed-${index}`,
-      action: "archive agent in archived/missing workspace",
+      action: "归档所属工作区已归档或缺失的会话",
       status: "failed" as const,
       error: `boom-${index}`,
     })),
@@ -597,7 +597,7 @@ test("summarizes repair results and collapses non-failed details behind a toggle
 test("auto re-audit after a real repair keeps the summary; a manual audit clears it", async () => {
   const renderer = await renderScreen();
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
 
   // Real (dryRun: false) repair of a reversible category.
@@ -613,11 +613,11 @@ test("auto re-audit after a real repair keeps the summary; a manual audit clears
   expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
     "共 1 项",
   );
-  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("repaired");
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("已修复");
 
   // A manual audit clears the results and the expansion state.
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
   expect(renderer.root.findAllByProps({ testID: "repair-results-summary" })).toHaveLength(0);
   expect(
@@ -629,7 +629,7 @@ test("auto re-audit after a real repair keeps the summary; a manual audit clears
 
   // Hard-delete confirmation also preserves its results through the auto re-audit.
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
   await act(async () => {
     renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
@@ -640,7 +640,7 @@ test("auto re-audit after a real repair keeps the summary; a manual audit clears
   expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
     "共 2 项",
   );
-  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("repaired");
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("已修复");
 
   await act(async () => renderer.unmount());
 });

@@ -527,7 +527,7 @@ describe("runConsistencyRepair execution", () => {
       {
         category: "uncleanedNativeResiduals",
         targetId: "retry-shared",
-        action: "clean native residual",
+        action: "清理原生会话残余",
         status: "skipped",
         error: "Native session is shared with another active Paseo agent",
       },

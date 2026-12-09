@@ -327,7 +327,7 @@ export async function runConsistencyRepair(
   for (const category of input.categories) {
     if (category === "orphanWorkspaceAgents") {
       for (const item of report.orphanWorkspaceAgents) {
-        const action = "archive agent in archived/missing workspace";
+        const action = "归档所属工作区已归档或缺失的会话";
         if (input.dryRun) {
           push(category, item.agentId, action, "planned");
           continue;
@@ -349,7 +349,7 @@ export async function runConsistencyRepair(
       }
     } else if (category === "crossHostOrphanChildren") {
       for (const item of report.crossHostOrphanChildren) {
-        const action = "archive cross-host orphan child";
+        const action = "归档跨主机孤儿子会话";
         // Pre-extract the native identity from the shared snapshot so the
         // audit keeps the real id even after the record is archived.
         const childRecord = snapshot.agents.find((agent) => agent.id === item.agentId);
@@ -406,7 +406,7 @@ export async function runConsistencyRepair(
       }
     } else if (category === "ephemeralOrphans") {
       for (const item of report.ephemeralOrphans) {
-        const action = `delete ephemeral shell (${item.reason})`;
+        const action = `删除临时空壳孤儿（${item.reason}）`;
         if (input.dryRun) {
           push(category, item.nativeSessionId, action, "planned");
           continue;
@@ -484,7 +484,7 @@ export async function runConsistencyRepair(
       }
     } else if (category === "uncleanedNativeResiduals") {
       for (const item of report.uncleanedNativeResiduals) {
-        const action = "clean native residual";
+        const action = "清理原生会话残余";
         if (input.dryRun) {
           push(category, item.agentId, action, "planned");
           continue;

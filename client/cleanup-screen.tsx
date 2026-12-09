@@ -58,6 +58,25 @@ const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
   "uncleanedNativeResiduals",
 ]);
 
+/** Chinese labels for the stable server-side cleanup statuses. */
+const CLEANUP_STATUS_LABELS: Record<CleanupResult["status"], string> = {
+  deleted: "已删除",
+  not_found: "未找到",
+  not_archived: "未归档",
+  provider_unsupported: "Provider 不支持",
+  provider_shared: "Provider 会话被其他会话共享",
+  provider_failed: "Provider 删除失败",
+  paseo_failed: "Paseo 记录删除失败",
+};
+
+/** Chinese labels for the stable server-side repair statuses. */
+const REPAIR_STATUS_LABELS: Record<RepairResult["status"], string> = {
+  planned: "计划",
+  repaired: "已修复",
+  skipped: "跳过",
+  failed: "失败",
+};
+
 /** Non-failed repair results shown before the user expands the full list. */
 const REPAIR_RESULT_PREVIEW_LIMIT = 5;
 
@@ -238,9 +257,9 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         setResults(response.results);
         const failures = response.results.filter((result) => result.status !== "deleted");
         if (failures.length > 0) {
-          toast.error(failures[0]?.error ?? "Some sessions could not be deleted");
+          toast.error(failures[0]?.error ?? "部分会话删除失败");
         } else {
-          toast.show("Archived sessions deleted", { variant: "success" });
+          toast.show("已删除已归档会话", { variant: "success" });
         }
         setSelected(new Set());
         setConfirming(null);
@@ -273,9 +292,9 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         setUnarchiveResults(response.results);
         const failure = response.results.find((result) => result.status !== "unarchived");
         if (failure) {
-          toast.error(failure.error ?? "Failed to restore archived session");
+          toast.error(failure.error ?? "恢复归档会话失败");
         } else {
-          toast.show("Session restored", { variant: "success" });
+          toast.show("会话已恢复", { variant: "success" });
         }
         await load();
       } catch (error) {
@@ -416,7 +435,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
   if (loading) {
     sessionContent = (
       <SettingsCard>
-        <SettingsRow label="Loading archived sessions...">
+        <SettingsRow label="正在加载已归档会话…">
           <ActivityIndicator color={theme.colors.accent} />
         </SettingsRow>
       </SettingsCard>
@@ -425,8 +444,8 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
     sessionContent = (
       <SettingsCard>
         <SettingsRow
-          label="No archived sessions"
-          hint="Archive an agent, then refresh this settings screen."
+          label="没有已归档会话"
+          hint="先归档一个会话，再刷新此设置页。"
         />
       </SettingsCard>
     );
@@ -439,7 +458,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             accessibilityState={{
               checked: allSelected ? true : someSelected ? "mixed" : false,
             }}
-            accessibilityLabel={allSelected ? "Unselect all archived sessions" : "Select all archived sessions"}
+            accessibilityLabel={allSelected ? "取消全选已归档会话" : "全选已归档会话"}
             disabled={busy}
             hitSlop={8}
             onPress={toggleAll}
@@ -460,8 +479,8 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
           </Pressable>
           <View style={styles.settingsContent}>
             <SettingsRow
-              label={allSelected ? "Unselect all" : "Select all"}
-              hint={`${selected.size} of ${items.length} selected`}
+              label={allSelected ? "取消全选" : "全选"}
+              hint={`已选择 ${selected.size} / ${items.length} 项`}
             />
           </View>
         </View>
@@ -474,9 +493,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
               <Pressable
                 accessibilityRole="checkbox"
                 accessibilityState={{ checked: selected.has(item.agentId) }}
-                accessibilityLabel={`Select ${
-                  item.title?.trim() || item.agentId
-                } for cleanup`}
+                accessibilityLabel={`选择 ${item.title?.trim() || item.agentId} 以清理`}
                 disabled={busy}
                 hitSlop={8}
                 onPress={() => toggle(item.agentId)}
@@ -498,12 +515,12 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
               <View style={styles.settingsContent}>
                 <SettingsRow
                   label={item.title?.trim() || item.agentId}
-                  hint={[item.provider, item.cwd, `Archived ${item.archivedAt}`].join("\n")}
+                  hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
                   error={
                     result && result.status !== "deleted"
-                      ? result.error ?? result.status
+                      ? result.error ?? CLEANUP_STATUS_LABELS[result.status]
                       : unarchiveResult?.status === "failed"
-                        ? unarchiveResult.error ?? "failed"
+                        ? unarchiveResult.error ?? "恢复失败"
                         : null
                   }
                   testID={`archived-session-${item.agentId}`}
@@ -511,7 +528,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                   <View style={styles.controls}>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Unarchive ${item.title?.trim() || item.agentId}`}
+                      accessibilityLabel={`恢复 ${item.title?.trim() || item.agentId}`}
                       disabled={busy}
                       hitSlop={8}
                       onPress={() => void runUnarchive([item.agentId])}
@@ -528,7 +545,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Delete ${item.title?.trim() || item.agentId}`}
+                      accessibilityLabel={`永久删除 ${item.title?.trim() || item.agentId}`}
                       disabled={busy}
                       hitSlop={8}
                       onPress={() => setConfirming(item.agentId)}
@@ -552,16 +569,16 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             rows.push(
               <SettingsAction
                 key={`confirm-${item.agentId}`}
-                label="Confirm deletion"
-                hint="Delete this provider session and its Paseo record. Working directories are kept."
-                actionLabel="Delete"
+                label="确认永久删除"
+                hint="将永久删除此 Provider 会话及其 Paseo 记录，工作目录会保留。"
+                actionLabel="永久删除"
                 onPress={() => void runCleanup([item.agentId])}
                 disabled={busy}
               />,
               <SettingsAction
                 key={`cancel-${item.agentId}`}
-                label="Keep this session"
-                actionLabel="Cancel"
+                label="保留此会话"
+                actionLabel="取消"
                 onPress={() => setConfirming(null)}
                 disabled={busy}
               />,
@@ -596,7 +613,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
           <View style={styles.headerActions}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Run consistency audit"
+              accessibilityLabel="运行一致性体检"
               disabled={auditBusy || busy}
               hitSlop={8}
               onPress={() => void runAudit()}
@@ -618,7 +635,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
           {audit === null ? (
             <SettingsRow
               testID="audit-empty"
-              label={auditBusy ? "体检中..." : "尚未体检"}
+              label={auditBusy ? "体检中…" : "尚未体检"}
               hint="点击右上角体检按钮扫描四类一致性问题"
             >
               {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
@@ -639,7 +656,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                   <View style={styles.controls}>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Dry-run preview ${category}`}
+                      accessibilityLabel={`干跑预览${AUDIT_CATEGORY_LABELS[category]}`}
                       testID={`audit-dryrun-${category}`}
                       disabled={categoryBusy || auditBusy}
                       hitSlop={8}
@@ -657,7 +674,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`Repair ${category}`}
+                      accessibilityLabel={`修复${AUDIT_CATEGORY_LABELS[category]}`}
                       testID={`audit-repair-${category}`}
                       disabled={count === 0 || categoryBusy || auditBusy}
                       hitSlop={8}
@@ -738,7 +755,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
               <SettingsRow
                 key={`${result.category}-${result.targetId}-${index}`}
                 testID={`repair-result-${index}`}
-                label={`${result.targetId} · ${result.status}`}
+                label={`${result.targetId} · ${REPAIR_STATUS_LABELS[result.status]}`}
                 hint={result.action}
                 error={result.error}
               />
@@ -774,13 +791,13 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
       </SettingsSection>
 
       <SettingsSection
-        title="Sessions"
-        info="Provider session data is deleted first. Paseo records are kept when provider deletion fails. Working directories are never removed."
+        title="已归档会话"
+        info="先删除 Provider 的原始会话数据；Provider 删除失败时保留 Paseo 记录。工作目录永远不会被删除。"
         trailing={
           <View style={styles.headerActions}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Refresh archived sessions"
+              accessibilityLabel="刷新已归档会话"
               disabled={loading || busy}
               hitSlop={8}
               onPress={() => void load()}
@@ -797,7 +814,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Delete selected archived sessions"
+              accessibilityLabel="永久删除已选会话"
               disabled={selected.size === 0 || busy}
               hitSlop={8}
               onPress={() => setConfirming("batch")}
@@ -822,17 +839,15 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         {confirming === "batch" ? (
           <SettingsCard>
             <SettingsAction
-              label="Confirm batch deletion"
-              hint={`Permanently delete ${selected.size} selected session${
-                selected.size === 1 ? "" : "s"
-              }.`}
-              actionLabel="Delete"
+              label="确认批量删除"
+              hint={`将永久删除已选择的 ${selected.size} 个会话。`}
+              actionLabel="永久删除"
               onPress={() => void runCleanup([...selected])}
               disabled={busy}
             />
             <SettingsAction
-              label="Keep selected sessions"
-              actionLabel="Cancel"
+              label="保留已选择的会话"
+              actionLabel="取消"
               onPress={() => setConfirming(null)}
               disabled={busy}
             />
