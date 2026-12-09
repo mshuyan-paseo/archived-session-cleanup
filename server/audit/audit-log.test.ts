@@ -74,6 +74,36 @@ describe("appendDeletionAuditEntry", () => {
     }
   });
 
+  test("preserves an optional workspaceId and omits it from other entries", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-audit-workspace-"));
+    try {
+      const filePath = defaultAuditLogPath(home);
+      await appendDeletionAuditEntry(
+        entry({
+          category: "orphanWorkspaceAgents",
+          targetId: "orphan-1",
+          status: "repaired",
+          workspaceId: "ws-archived",
+        }),
+        { paseoHome: home },
+      );
+      await appendDeletionAuditEntry(entry({ targetId: "shell-1" }), { paseoHome: home });
+      const [withWorkspace, withoutWorkspace] = (await readFile(filePath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(withWorkspace).toMatchObject({
+        category: "orphanWorkspaceAgents",
+        targetId: "orphan-1",
+        status: "repaired",
+        workspaceId: "ws-archived",
+      });
+      expect(withoutWorkspace).not.toHaveProperty("workspaceId");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("a failed append rejects but does not poison later appends on the same path", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "paseo-audit-fail-"));
     try {

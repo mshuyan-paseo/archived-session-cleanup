@@ -272,8 +272,11 @@ export async function runConsistencyAudit(
  * Irreversible categories (`ephemeralOrphans`, `uncleanedNativeResiduals`)
  * are refused at the function entry without a non-empty `confirmTargetIds`
  * (even when zero items are pending), delete only explicitly confirmed
- * targets, and append every execution to the persistent audit log. Orphan
- * archiving goes through the injected fail-closed safety guard.
+ * targets, and append every execution to the persistent audit log. Every
+ * executed archiving repair (orphan-workspace and cross-host) is appended too,
+ * including the workspace id for orphan-workspace agents. Dry runs never write
+ * and audited repair outcomes are unchanged. Orphan archiving goes through the
+ * injected fail-closed safety guard.
  */
 export async function runConsistencyRepair(
   input: { categories: AuditCategory[]; dryRun: boolean; confirmTargetIds?: string[] },
@@ -332,6 +335,10 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "planned");
           continue;
         }
+        // Pre-extract the native identity from the shared snapshot so the
+        // audit keeps the real id after the record is archived.
+        const orphanRecord = snapshot.agents.find((agent) => agent.id === item.agentId);
+        const nativeSessionId = orphanRecord ? extractNativeSessionId(orphanRecord) : null;
         if (!dependencies.archiveAgent) {
           push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
@@ -340,11 +347,39 @@ export async function runConsistencyRepair(
           const outcome = await dependencies.archiveAgent(item.agentId);
           if (outcome.status === "archived") {
             push(category, item.agentId, action, "repaired");
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId,
+              workspaceId: item.workspaceId,
+              status: "repaired",
+              error: null,
+            });
           } else {
             push(category, item.agentId, action, "skipped", outcome.reason);
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId,
+              workspaceId: item.workspaceId,
+              status: "skipped",
+              error: outcome.reason,
+            });
           }
         } catch (error) {
-          push(category, item.agentId, action, "failed", errorMessage(error, "Archive failed"));
+          const message = errorMessage(error, "Archive failed");
+          push(category, item.agentId, action, "failed", message);
+          await audit({
+            category,
+            targetId: item.agentId,
+            provider: item.provider,
+            nativeSessionId,
+            workspaceId: item.workspaceId,
+            status: "failed",
+            error: message,
+          });
         }
       }
     } else if (category === "crossHostOrphanChildren") {

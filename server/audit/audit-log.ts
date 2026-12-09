@@ -1,10 +1,13 @@
 /**
- * Persistent audit log for irreversible deletions (P2/P4).
+ * Persistent audit log for irreversible deletions and consistency repairs
+ * (P2/P4).
  *
  * Every native/Paseo deletion executed by the cleanup RPC or the consistency
- * repair appends one JSON line here, so no deletion ever happens without a
- * durable manifest. Appends are serialized per file path and use O_APPEND
- * (`appendFile`), which keeps each small line write atomic on local disks.
+ * repair appends one JSON line here, as does every executed consistency repair
+ * (orphan-workspace and cross-host archiving included), so no repair ever
+ * happens without a durable manifest. Appends are serialized per file path and
+ * use O_APPEND (`appendFile`), which keeps each small line write atomic on
+ * local disks.
  */
 
 import { appendFile, mkdir } from "node:fs/promises";
@@ -28,6 +31,12 @@ export interface DeletionAuditEntry {
   targetId: string;
   provider: string | null;
   nativeSessionId: string | null;
+  /**
+   * Workspace the target belonged to. Set by orphan-workspace repairs so the
+   * trail records which archived/missing workspace the session came from;
+   * omitted by flows that have no single workspace (legacy lines keep loading).
+   */
+  workspaceId?: string | null;
   status: DeletionAuditStatus;
   error: string | null;
 }

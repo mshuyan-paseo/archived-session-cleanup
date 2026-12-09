@@ -415,6 +415,82 @@ describe("runConsistencyRepair execution", () => {
     );
     expect(report.results[0]).toMatchObject({ status: "failed" });
     expect(agents[0]!.archivedAt).toBeNull();
+    // No archive attempt ran, so nothing is recorded as an executed repair.
+    expect(await readAuditEntries()).toEqual([]);
+  });
+
+  test("orphan repair audits every executed outcome with its workspace", async () => {
+    agents.push(
+      record("orphan-archived", {
+        provider: "codex",
+        workspaceId: "ws-archived",
+        persistence: { provider: "codex", sessionId: "native-orphan-archived" },
+      }),
+      record("orphan-missing", {
+        provider: "codex",
+        workspaceId: "ws-gone",
+        persistence: { provider: "codex", sessionId: "native-orphan-missing" },
+      }),
+    );
+    archiveAgent.mockImplementation(async (agentId: string) =>
+      agentId === "orphan-missing"
+        ? { status: "skipped" as const, reason: 'agent status "running" is protected' }
+        : { status: "archived" as const },
+    );
+
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      { ...deps, now: () => new Date("2026-11-07T00:00:00.000Z") },
+    );
+
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["orphan-archived", "repaired"],
+      ["orphan-missing", "skipped"],
+    ]);
+    const entries = await readAuditEntries();
+    expect(entries).toEqual([
+      expect.objectContaining({
+        timestamp: "2026-11-07T00:00:00.000Z",
+        source: "consistency_repair",
+        category: "orphanWorkspaceAgents",
+        targetId: "orphan-archived",
+        provider: "codex",
+        nativeSessionId: "native-orphan-archived",
+        workspaceId: "ws-archived",
+        status: "repaired",
+        error: null,
+      }),
+      expect.objectContaining({
+        targetId: "orphan-missing",
+        workspaceId: "ws-gone",
+        nativeSessionId: "native-orphan-missing",
+        status: "skipped",
+        error: 'agent status "running" is protected',
+      }),
+    ]);
+  });
+
+  test("a throwing orphan archive is audited as failed", async () => {
+    agents.push(record("orphan-1", { workspaceId: "ws-archived" }));
+    archiveAgent.mockRejectedValue(new Error("route closed"));
+
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-1", status: "failed" });
+    const entries = await readAuditEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      category: "orphanWorkspaceAgents",
+      targetId: "orphan-1",
+      provider: "dsh",
+      nativeSessionId: "native-orphan-1",
+      workspaceId: "ws-archived",
+      status: "failed",
+      error: "route closed",
+    });
   });
 
   test("ephemeral repair deletes only confirmed targets and audits each execution", async () => {
