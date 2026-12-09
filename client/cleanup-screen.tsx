@@ -4,13 +4,14 @@ import {
   useRpc,
 } from "@getpaseo/plugin/client";
 import {
+  Icon,
   SettingsAction,
   SettingsCard,
   SettingsRow,
   SettingsSection,
   ScrollView,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
-import { Icon, useToast } from "@getpaseo/plugin/client/react-native";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, View } from "react-native";
 

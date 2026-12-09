@@ -151,21 +151,19 @@ vi.mock("@getpaseo/plugin/client", () => {
 
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const React = await import("react");
+  const toast = { show: () => {}, error: () => {} };
   return {
+    Icon: "Icon",
     ScrollView: "ScrollView",
     SettingsAction: "SettingsAction",
     SettingsCard: "SettingsCard",
     SettingsRow: "SettingsRow",
+    useToast: () => toast,
     // Render the trailing slot like the real component so header actions
     // are reachable in tests.
     SettingsSection: (props: { trailing?: ReactNode; children?: ReactNode }) =>
       React.createElement("SettingsSection", props, props.trailing, props.children),
   };
-});
-
-vi.mock("@getpaseo/plugin/client/react-native", () => {
-  const toast = { show: () => {}, error: () => {} };
-  return { Icon: "Icon", useToast: () => toast };
 });
 
 vi.mock("react-native", () => ({

@@ -3,7 +3,7 @@
   "name": "Archived session cleanup",
   "media": [],
   "requirements": {
-    "paseo": ">=0.20.0"
+    "paseo": ">=0.20.3"
   },
   "build": [
     [
