@@ -73,9 +73,10 @@ client APIs are feature-detected at runtime). Five decoupled modules:
 - `server/audit/` — `archived-cleanup.audit` / `archived-cleanup.repair` RPCs:
   four issue classes with counts, dry-run previews and idempotent repairs.
 - `client/visibility/` — pure classification functions plus a controller that
-  background-opens cross-host/hidden sessions, archives idle agents when their
-  monitored tab is closed, and shows a "运行中协作会话 (N)" header capsule for
-  running ones (reopen / stop-and-archive). All decision logic is unit-tested
+  background-opens cross-host/hidden sessions, ignores layout disconnect blips
+  (`UNAVAILABLE_STATE`) and never auto-archives idle tabs on layout changes, and
+  shows a "运行中协作会话 (N)" header capsule for running ones (reopen /
+  manual stop-and-archive). All decision logic is unit-tested
   outside Electron.
 
 `shared/version.ts` is the single authoritative version for client surfaces

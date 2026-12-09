@@ -45,6 +45,10 @@ export interface LifecycleGuardDependencies {
   logger?: { warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
 
+export function isRunningAgentStatus(status: string | null | undefined): boolean {
+  return status === "running" || status === "initializing";
+}
+
 export type WorkspaceCreateBeforeRequest = PluginHookRequests["workspace.create.before"];
 
 /**
@@ -150,6 +154,7 @@ export function startLifecycleGuard(
   const inFlightRestores = new Set<string>();
   const inFlightArchives = new Set<string>();
   const inFlightDeletions = new Set<string>();
+  const agentStatuses = new Map<string, string>();
   let observation: ObservationApi | null = null;
   let localServerId: string | null = null;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
@@ -178,9 +183,25 @@ export function startLifecycleGuard(
     agentId: string,
   ): Promise<void> {
     if (inFlightArchives.has(agentId)) return;
+    if (isRunningAgentStatus(agentStatuses.get(agentId))) {
+      log.warn("[lifecycle-guard] skipping automatic archive of running agent", agentId);
+      return;
+    }
     inFlightArchives.add(agentId);
     try {
-      await paseo.agents.ref(agentId).archive();
+      const ref = paseo.agents.ref(agentId) as {
+        archive: () => Promise<unknown>;
+        get?: () => Promise<{ status?: string } | null>;
+      };
+      if (typeof ref.get === "function") {
+        const live = await ref.get().catch(() => null);
+        if (live?.status) agentStatuses.set(agentId, live.status);
+        if (isRunningAgentStatus(live?.status)) {
+          log.warn("[lifecycle-guard] skipping automatic archive of running agent", agentId);
+          return;
+        }
+      }
+      await ref.archive();
     } finally {
       inFlightArchives.delete(agentId);
     }
@@ -253,6 +274,7 @@ export function startLifecycleGuard(
 
   async function processEntries(entries: readonly FetchAgentsEntry[]): Promise<void> {
     for (const entry of entries) {
+      agentStatuses.set(entry.agent.id, entry.agent.status);
       await ledger.upsertFromRecord(recordFromSnapshot(entry.agent));
     }
   }
@@ -347,6 +369,7 @@ export function startLifecycleGuard(
 
   hookRemovers.push(
     server.addHook("agent.turn.before", async ({ agent }) => {
+      agentStatuses.set(agent.id, "running");
       const existing = ledger.get(agent.id);
       await ledger.upsertFromRecord(recordFromHookAgent(agent, existing?.archivedAt ?? null));
       maybeRestoreArchivedWorkspace(agent.workspaceId);
@@ -451,10 +474,12 @@ export function startLifecycleGuard(
         update: (message) => {
           if (message.type === "agent_update") {
             if (message.payload.kind === "remove") {
+              agentStatuses.delete(message.payload.agentId);
               void handleAgentDeleted(message.payload.agentId).catch((error) =>
                 log.warn("[lifecycle-guard] deletion handling failed", error),
               );
             } else {
+              agentStatuses.set(message.payload.agent.id, message.payload.agent.status);
               void ledger
                 .upsertFromRecord(recordFromSnapshot(message.payload.agent))
                 .catch(() => {});

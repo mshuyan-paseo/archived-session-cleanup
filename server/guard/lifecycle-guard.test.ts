@@ -10,6 +10,7 @@ import { createLedgerStore, type LedgerStore } from "../ledger/store";
 import type { PaseoWorkspaceRecord } from "../storage";
 import {
   correctBackgroundWorkspaceRequest,
+  isRunningAgentStatus,
   recordFromHookAgent,
   selectOrphanChildren,
   startLifecycleGuard,
@@ -257,6 +258,14 @@ describe("pure guard helpers", () => {
     const record = recordFromHookAgent(hookAgent("a", { parentAgentId: "p" }) as never, null);
     expect(record.parentAgentId).toBe("p");
   });
+
+  test("isRunningAgentStatus detects running and initializing only", () => {
+    expect(isRunningAgentStatus("running")).toBe(true);
+    expect(isRunningAgentStatus("initializing")).toBe(true);
+    expect(isRunningAgentStatus("idle")).toBe(false);
+    expect(isRunningAgentStatus("closed")).toBe(false);
+    expect(isRunningAgentStatus(null)).toBe(false);
+  });
 });
 
 describe("lifecycle hooks", () => {
@@ -389,6 +398,78 @@ describe("lifecycle hooks", () => {
     expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["child-local"]);
     releaseArchive();
     await Promise.all([first, second]);
+  });
+
+  test("agent.archive.after never auto-archives running or initializing same-host children", async () => {
+    harness = await buildHarness({
+      records: [
+        diskRecord("parent"),
+        diskRecord("child-running", { labels: { "paseo.parent-agent-id": "parent" } }),
+        diskRecord("child-init", { labels: { "paseo.parent-agent-id": "parent" } }),
+        diskRecord("child-idle", { labels: { "paseo.parent-agent-id": "parent" } }),
+      ],
+    });
+    harness.updateObserver.current!({
+      type: "agent_update",
+      payload: {
+        kind: "upsert",
+        agent: {
+          id: "child-running",
+          provider: "dsh",
+          cwd: "C:\\project",
+          status: "running",
+          workspaceId: "ws-1",
+          labels: { "paseo.parent-agent-id": "parent" },
+        },
+      },
+    });
+    harness.updateObserver.current!({
+      type: "agent_update",
+      payload: {
+        kind: "upsert",
+        agent: {
+          id: "child-init",
+          provider: "dsh",
+          cwd: "C:\\project",
+          status: "initializing",
+          workspaceId: "ws-1",
+          labels: { "paseo.parent-agent-id": "parent" },
+        },
+      },
+    });
+    await flush();
+
+    await invoke("agent.archive.after", {
+      agent: hookAgent("parent"),
+      archivedAt: "2026-11-07T00:00:00.000Z",
+    });
+    expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["child-idle"]);
+  });
+
+  test("workspace.archive.after skips running agents reported by live ref.get()", async () => {
+    const statusById = new Map<string, string>([
+      ["a-running", "running"],
+      ["a-idle", "idle"],
+    ]);
+    harness = await buildHarness({
+      records: [
+        diskRecord("a-running", { workspaceId: "ws-1" }),
+        diskRecord("a-idle", { workspaceId: "ws-1" }),
+      ],
+    });
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          get: async () => ({ id, status: statusById.get(id) ?? "idle" }),
+          archive: () => harness.archive(id),
+        }),
+      },
+    };
+    await harness.handlers.get("workspace.archive.after")!(
+      { workspace: { id: "ws-1", archivedAt: "2026-11-07" } } as never,
+      { paseo: fakePaseo as unknown as PaseoApi },
+    );
+    expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["a-idle"]);
   });
 });
 

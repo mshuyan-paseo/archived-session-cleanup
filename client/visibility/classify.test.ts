@@ -99,8 +99,8 @@ describe("classifyCrossHostOrHiddenAgent", () => {
 
 describe("decideTabCloseAction", () => {
   test.each([
-    ["idle", "archive"],
-    ["closed", "archive"],
+    ["idle", "ignore"],
+    ["closed", "ignore"],
     ["running", "keep-running"],
     ["initializing", "keep-running"],
     ["error", "ignore"],

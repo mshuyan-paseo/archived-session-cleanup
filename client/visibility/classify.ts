@@ -64,21 +64,21 @@ export function classifyCrossHostOrHiddenAgent(
   };
 }
 
-export type TabCloseAction = "archive" | "keep-running" | "ignore";
+export type TabCloseAction = "keep-running" | "ignore";
 
 /**
- * Decide what a user-closed monitored tab triggers:
- * - idle/closed agents get a real archive (fixes the layout-only close gap);
- * - running/initializing agents are never force-killed — they move to the
- *   header capsule instead;
- * - anything else (error, unknown, unmonitored, archived) is left alone.
+ * Decide what a closed/hidden monitored tab triggers:
+ * - running/initializing agents surface in the workspace header capsule so
+ *   collaborators are never silently lost;
+ * - idle/closed/other agents are never auto-archived on layout changes (layout
+ *   disconnects, UNAVAILABLE_STATE blips, compact mode switches, or remote
+ *   multi-client layout sync must never archive an active or steerable session).
  */
 export function decideTabCloseAction(
   agent: VisibilityAgentSnapshot | undefined,
   monitored: boolean,
 ): TabCloseAction {
   if (!monitored || !agent || agent.archivedAt) return "ignore";
-  if (agent.status === "idle" || agent.status === "closed") return "archive";
   if (agent.status === "running" || agent.status === "initializing") return "keep-running";
   return "ignore";
 }

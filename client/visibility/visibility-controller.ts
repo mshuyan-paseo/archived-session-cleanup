@@ -17,9 +17,10 @@ import {
  * - Feature-detects `client.workspaceLayout`; older clients skip gracefully.
  * - Force-shows cross-host children and unarchived background helpers through
  *   `workspaceLayout.open(..., { intent: "background" })` (no focus stealing).
- * - Tracks monitored tabs through `layout.subscribe`; a user-closed tab archives
- *   idle/closed agents for real, and moves running agents into a header capsule
- *   ("运行中协作会话 (N)") instead of force-killing them.
+ * - Tracks monitored tabs through `layout.subscribe`, ignoring temporary
+ *   `UNAVAILABLE_STATE` (`panes: [], tabs: []`) snapshots during reconnects;
+ *   never auto-archives on tab disappearance, and moves running agents into a
+ *   header capsule ("运行中协作会话 (N)") instead of losing track of them.
  *
  * All decision logic lives in ./classify.ts as pure functions.
  */
@@ -198,6 +199,10 @@ export function mountVisibilityController(
       watch.unsubscribe = layout.subscribe(() => {
         if (released) return;
         const state = layout.get();
+        // Paseo returns UNAVAILABLE_STATE ({ panes: [], tabs: [] }) during relay
+        // reconnects or store hydration; skip diffing so nothing is falsely
+        // treated as closed while the workspace layout is temporarily offline.
+        if (state.panes.length === 0 && state.tabs.length === 0) return;
         const currentTabIds = new Set(state.tabs.map((tab) => tab.id));
         for (const tabId of watch.lastTabIds) {
           if (!currentTabIds.has(tabId)) handleTabClosed(workspaceId, tabId);
@@ -236,13 +241,7 @@ export function mountVisibilityController(
     const agent = activeAgents.get(closedAgentId);
     const action = decideTabCloseAction(agent, monitoredAgents.has(closedAgentId));
     monitoredAgents.delete(closedAgentId);
-    if (action === "archive") {
-      closedByUser.add(closedAgentId);
-      void client.paseo.agents
-        .ref(closedAgentId)
-        .archive()
-        .catch((error) => log.warn("[visibility] tab-close archive failed", closedAgentId, error));
-    } else if (action === "keep-running") {
+    if (action === "keep-running") {
       let collaborators = runningCollaborators.get(workspaceId);
       if (!collaborators) {
         collaborators = new Set();
@@ -250,6 +249,10 @@ export function mountVisibilityController(
       }
       collaborators.add(closedAgentId);
       updateHeaderButton(workspaceId);
+    } else if (agent && !agent.archivedAt) {
+      // Remember that the user dismissed the auto-opened tab so subsequent
+      // snapshots do not spam-reopen it, while leaving the agent unarchived.
+      closedByUser.add(closedAgentId);
     }
   }
 

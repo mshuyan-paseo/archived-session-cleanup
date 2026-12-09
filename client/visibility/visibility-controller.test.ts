@@ -29,6 +29,7 @@ interface FakeLayout {
   listeners: Array<() => void>;
   closeTab: (tabId: string) => void;
   addTab: (tab: FakeTab) => void;
+  emitUnavailable: (runWhileUnavailable?: () => void) => void;
 }
 
 function makeAgent(overrides: Partial<VisibilityAgentSnapshot> = {}): VisibilityAgentSnapshot {
@@ -52,6 +53,7 @@ function makeHarness(entries: VisibilityAgentSnapshot[] = []) {
     if (!layout) {
       const tabs: FakeTab[] = [];
       const listeners: Array<() => void> = [];
+      let layoutUnavailable = false;
       layout = {
         tabs,
         listeners,
@@ -74,7 +76,16 @@ function makeHarness(entries: VisibilityAgentSnapshot[] = []) {
           }
           return { tabId, paneId: "main" };
         }),
-        get: () => ({ tabs, panes: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
+        get: () =>
+          layoutUnavailable
+            ? { tabs: [], panes: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }
+            : {
+                tabs,
+                panes: [{ id: "main", kind: "main", tabIds: tabs.map((t) => t.id), activeTabId: tabs[0]?.id ?? null }],
+                focusedPaneId: null,
+                focusedTabId: null,
+                explorer: { visible: false },
+              },
         subscribe: (listener: () => void) => {
           listeners.push(listener);
           return () => {
@@ -89,6 +100,12 @@ function makeHarness(entries: VisibilityAgentSnapshot[] = []) {
         },
         addTab: (tab: FakeTab) => {
           tabs.push(tab);
+          for (const listener of [...listeners]) listener();
+        },
+        emitUnavailable: () => {
+          layoutUnavailable = true;
+          for (const listener of [...listeners]) listener();
+          layoutUnavailable = false;
           for (const listener of [...listeners]) listener();
         },
       };
@@ -200,7 +217,7 @@ describe("mountVisibilityController", () => {
     expect(harness.openCalls).toHaveLength(0);
   });
 
-  test("closing a monitored idle tab archives the agent for real and never reopens it", async () => {
+  test("closing a monitored idle tab never auto-archives and does not reopen it", async () => {
     const harness = makeHarness([makeAgent({ id: "idle-agent", background: true })]);
     await mount(harness);
     const layout = harness.layoutOf("ws-1");
@@ -208,12 +225,26 @@ describe("mountVisibilityController", () => {
 
     layout.closeTab("tab-idle-agent");
     await flush();
-    expect(harness.archived).toEqual(["idle-agent"]);
+    expect(harness.archived).toEqual([]);
 
-    // The agent still appears in a later snapshot: the user's close sticks.
+    // The agent still appears in a later snapshot: the user's dismissal sticks.
     harness.emitUpdate({ type: "agent_update", payload: { kind: "upsert", agent: makeAgent({ id: "idle-agent", background: true }) } });
     await flush();
     expect(harness.openCalls.filter((call) => (call.target as { params: { agentId: string } }).params.agentId === "idle-agent")).toHaveLength(1);
+  });
+
+  test("UNAVAILABLE_STATE during reconnect never triggers close handling, archives, or capsule entries", async () => {
+    const harness = makeHarness([
+      makeAgent({ id: "idle-child", labels: { "paseo.parent-server-id": "remote-server" }, status: "idle" }),
+      makeAgent({ id: "running-child", labels: { "paseo.parent-server-id": "remote-server" }, status: "running" }),
+    ]);
+    await mount(harness);
+    const layout = harness.layoutOf("ws-1");
+    layout.emitUnavailable();
+    await flush();
+
+    expect(harness.archived).toEqual([]);
+    expect(harness.headerButtons.has("ws-1")).toBe(false);
   });
 
   test("closing a running tab keeps the agent alive and shows the header capsule", async () => {
@@ -284,24 +315,26 @@ describe("mountVisibilityController", () => {
     expect(harness.headerButtons.has("ws-1")).toBe(false);
   });
 
-  test("sequential opens in one workspace stay tracked: closing the second tab archives its agent", async () => {
+  test("sequential opens in one workspace stay tracked: closing the second running tab puts it in capsule", async () => {
     const harness = makeHarness([
-      makeAgent({ id: "a1", background: true }),
-      makeAgent({ id: "a2", background: true }),
+      makeAgent({ id: "a1", background: true, status: "running" }),
+      makeAgent({ id: "a2", background: true, status: "running" }),
     ]);
     await mount(harness);
     const layout = harness.layoutOf("ws-1");
     expect(layout.tabs.map((tab) => tab.id).sort()).toEqual(["tab-a1", "tab-a2"]);
 
     // The first open already fired a layout change event; the second open
-    // must still be tracked by the live watch Set.
+    // must still be tracked by the live watch Set without touching idle agents.
     layout.closeTab("tab-a2");
     await flush();
-    expect(harness.archived).toEqual(["a2"]);
+    expect(harness.archived).toEqual([]);
+    expect(harness.headerButtons.get("ws-1")?.contribution.button.title).toContain("运行中协作会话 (1)");
 
     layout.closeTab("tab-a1");
     await flush();
-    expect(harness.archived).toEqual(["a2", "a1"]);
+    expect(harness.archived).toEqual([]);
+    expect(harness.headerButtons.get("ws-1")?.contribution.button.title).toContain("运行中协作会话 (2)");
   });
 
   test("cleanup releases subscriptions and buttons", async () => {
