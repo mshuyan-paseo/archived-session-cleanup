@@ -57,6 +57,9 @@ const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
   "uncleanedNativeResiduals",
 ]);
 
+/** Non-failed repair results shown before the user expands the full list. */
+const REPAIR_RESULT_PREVIEW_LIMIT = 5;
+
 export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
   const list = useRpc(listArchivedSessions);
   const cleanup = useRpc(cleanupArchivedSessions);
@@ -76,6 +79,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
   const [auditBusy, setAuditBusy] = useState(false);
   const [repairBusyKey, setRepairBusyKey] = useState<string | null>(null);
   const [repairResults, setRepairResults] = useState<RepairResult[]>([]);
+  const [repairResultsExpanded, setRepairResultsExpanded] = useState(false);
   const [hardConfirm, setHardConfirm] = useState<{
     category: AuditCategory;
     targets: string[];
@@ -282,19 +286,25 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
     [load, toast, unarchive],
   );
 
-  const runAudit = useCallback(async () => {
-    setAuditBusy(true);
-    try {
-      const report = await auditRpc({});
-      setAudit(report);
-      setRepairResults([]);
-      setHardConfirm(null);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setAuditBusy(false);
-    }
-  }, [auditRpc, toast]);
+  const runAudit = useCallback(
+    async (preserveRepairResults = false) => {
+      setAuditBusy(true);
+      try {
+        const report = await auditRpc({});
+        setAudit(report);
+        if (!preserveRepairResults) {
+          setRepairResults([]);
+          setRepairResultsExpanded(false);
+        }
+        setHardConfirm(null);
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setAuditBusy(false);
+      }
+    },
+    [auditRpc, toast],
+  );
 
   const runRepair = useCallback(
     async (category: AuditCategory, dryRun: boolean) => {
@@ -303,6 +313,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
       try {
         const response = await repairRpc({ categories: [category], dryRun });
         setRepairResults(response.results);
+        setRepairResultsExpanded(false);
         if (dryRun) {
           toast.show(`干跑预览：${response.results.length} 项计划动作`, { variant: "success" });
         } else {
@@ -312,7 +323,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
           } else {
             toast.show("修复完成", { variant: "success" });
           }
-          await runAudit();
+          await runAudit(true);
         }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
@@ -338,6 +349,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
           .filter((result) => result.status === "planned")
           .map((result) => result.targetId);
         setRepairResults(response.results);
+        setRepairResultsExpanded(false);
         if (targets.length === 0) {
           toast.show("没有需要清理的项目", { variant: "success" });
           return;
@@ -364,19 +376,40 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
       });
       setHardConfirm(null);
       setRepairResults(response.results);
+      setRepairResultsExpanded(false);
       const failures = response.results.filter((result) => result.status === "failed");
       if (failures.length > 0) {
         toast.error(failures[0]?.error ?? "部分修复失败");
       } else {
         toast.show("修复完成", { variant: "success" });
       }
-      await runAudit();
+      await runAudit(true);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setRepairBusyKey(null);
     }
   }, [hardConfirm, repairRpc, runAudit, toast]);
+
+  const repairStatusCounts = useMemo(() => {
+    const counts = { repaired: 0, planned: 0, skipped: 0, failed: 0 };
+    for (const result of repairResults) counts[result.status] += 1;
+    return counts;
+  }, [repairResults]);
+
+  const visibleRepairResults = useMemo(() => {
+    const failed = repairResults.filter((result) => result.status === "failed");
+    const others = repairResults.filter((result) => result.status !== "failed");
+    return [
+      ...failed,
+      ...(repairResultsExpanded ? others : others.slice(0, REPAIR_RESULT_PREVIEW_LIMIT)),
+    ];
+  }, [repairResults, repairResultsExpanded]);
+
+  const nonFailedRepairCount = repairResults.length - repairStatusCounts.failed;
+  const hiddenRepairResultCount = repairResultsExpanded
+    ? 0
+    : Math.max(0, nonFailedRepairCount - REPAIR_RESULT_PREVIEW_LIMIT);
 
   let sessionContent;
   if (loading) {
@@ -556,75 +589,6 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         />
       </SettingsCard>
       <SettingsSection
-        title="Sessions"
-        info="Provider session data is deleted first. Paseo records are kept when provider deletion fails. Working directories are never removed."
-        trailing={
-          <View style={styles.headerActions}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Refresh archived sessions"
-              disabled={loading || busy}
-              hitSlop={8}
-              onPress={() => void load()}
-              style={({ pressed }) => [
-                styles.headerIconButton,
-                pressed && styles.iconButtonPressed,
-              ]}
-            >
-              <Icon
-                name="RefreshCw"
-                size={layout.compact ? 20 : 18}
-                color={loading || busy ? theme.colors.foregroundMuted : theme.colors.foreground}
-              />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Delete selected archived sessions"
-              disabled={selected.size === 0 || busy}
-              hitSlop={8}
-              onPress={() => setConfirming("batch")}
-              style={({ pressed }) => [
-                styles.headerIconButton,
-                pressed && styles.iconButtonPressed,
-              ]}
-            >
-              <Icon
-                name="Trash2"
-                size={layout.compact ? 20 : 18}
-                color={
-                  selected.size > 0 && !busy
-                    ? theme.colors.statusDanger
-                    : theme.colors.foregroundMuted
-                }
-              />
-            </Pressable>
-          </View>
-        }
-      >
-        {confirming === "batch" ? (
-          <SettingsCard>
-            <SettingsAction
-              label="Confirm batch deletion"
-              hint={`Permanently delete ${selected.size} selected session${
-                selected.size === 1 ? "" : "s"
-              }.`}
-              actionLabel="Delete"
-              onPress={() => void runCleanup([...selected])}
-              disabled={busy}
-            />
-            <SettingsAction
-              label="Keep selected sessions"
-              actionLabel="Cancel"
-              onPress={() => setConfirming(null)}
-              disabled={busy}
-            />
-          </SettingsCard>
-        ) : null}
-
-        {sessionContent}
-      </SettingsSection>
-
-      <SettingsSection
         title="一致性体检"
         info="实时检查 Paseo 会话与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
         trailing={
@@ -764,7 +728,12 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         ) : null}
         {repairResults.length > 0 ? (
           <SettingsCard>
-            {repairResults.map((result, index) => (
+            <SettingsRow
+              testID="repair-results-summary"
+              label={`执行结果（共 ${repairResults.length} 项）`}
+              hint={`已修复 ${repairStatusCounts.repaired} · 计划 ${repairStatusCounts.planned} · 跳过 ${repairStatusCounts.skipped} · 失败 ${repairStatusCounts.failed}`}
+            />
+            {visibleRepairResults.map((result, index) => (
               <SettingsRow
                 key={`${result.category}-${result.targetId}-${index}`}
                 testID={`repair-result-${index}`}
@@ -773,8 +742,103 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                 error={result.error}
               />
             ))}
+            {nonFailedRepairCount > REPAIR_RESULT_PREVIEW_LIMIT ? (
+              <SettingsAction
+                testID="repair-results-toggle"
+                label={
+                  repairResultsExpanded
+                    ? "明细已全部展开"
+                    : `还有 ${hiddenRepairResultCount} 项明细未展开`
+                }
+                hint={
+                  repairResultsExpanded
+                    ? `共 ${repairResults.length} 项执行结果`
+                    : `失败项始终展示，其余仅展示前 ${REPAIR_RESULT_PREVIEW_LIMIT} 项`
+                }
+                actionLabel={repairResultsExpanded ? "收起明细" : "展开全部"}
+                onPress={() => setRepairResultsExpanded((current) => !current)}
+              />
+            ) : null}
+            <SettingsAction
+              testID="repair-results-clear"
+              label="清空本次结果"
+              actionLabel="清空"
+              onPress={() => {
+                setRepairResults([]);
+                setRepairResultsExpanded(false);
+              }}
+            />
           </SettingsCard>
         ) : null}
+      </SettingsSection>
+
+      <SettingsSection
+        title="Sessions"
+        info="Provider session data is deleted first. Paseo records are kept when provider deletion fails. Working directories are never removed."
+        trailing={
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Refresh archived sessions"
+              disabled={loading || busy}
+              hitSlop={8}
+              onPress={() => void load()}
+              style={({ pressed }) => [
+                styles.headerIconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+            >
+              <Icon
+                name="RefreshCw"
+                size={layout.compact ? 20 : 18}
+                color={loading || busy ? theme.colors.foregroundMuted : theme.colors.foreground}
+              />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Delete selected archived sessions"
+              disabled={selected.size === 0 || busy}
+              hitSlop={8}
+              onPress={() => setConfirming("batch")}
+              style={({ pressed }) => [
+                styles.headerIconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+            >
+              <Icon
+                name="Trash2"
+                size={layout.compact ? 20 : 18}
+                color={
+                  selected.size > 0 && !busy
+                    ? theme.colors.statusDanger
+                    : theme.colors.foregroundMuted
+                }
+              />
+            </Pressable>
+          </View>
+        }
+      >
+        {confirming === "batch" ? (
+          <SettingsCard>
+            <SettingsAction
+              label="Confirm batch deletion"
+              hint={`Permanently delete ${selected.size} selected session${
+                selected.size === 1 ? "" : "s"
+              }.`}
+              actionLabel="Delete"
+              onPress={() => void runCleanup([...selected])}
+              disabled={busy}
+            />
+            <SettingsAction
+              label="Keep selected sessions"
+              actionLabel="Cancel"
+              onPress={() => setConfirming(null)}
+              disabled={busy}
+            />
+          </SettingsCard>
+        ) : null}
+
+        {sessionContent}
       </SettingsSection>
     </ScrollView>
   );

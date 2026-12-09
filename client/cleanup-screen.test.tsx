@@ -4,6 +4,11 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 import { ArchivedCleanupScreen } from "./cleanup-screen";
 import { PLUGIN_VERSION } from "../shared/version";
+import type {
+  AuditCategory,
+  ConsistencyRepairReport,
+  RepairResult,
+} from "../shared/contracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
@@ -57,7 +62,11 @@ const harness = vi.hoisted(() => {
     warnings: state.auditWarnings,
   }));
   const repairRpc = vi.fn(
-    async (input: { categories: string[]; dryRun: boolean; confirmTargetIds?: string[] }) => {
+    async (input: {
+      categories: AuditCategory[];
+      dryRun: boolean;
+      confirmTargetIds?: string[];
+    }): Promise<ConsistencyRepairReport> => {
       const category = input.categories[0]!;
       if (category === "ephemeralOrphans" || category === "uncleanedNativeResiduals") {
         const targets = state.hardTargets;
@@ -468,6 +477,172 @@ test("cancelling the hard-delete confirmation never submits dryRun: false", asyn
   expect(
     harness.repairRpc.mock.calls.some(([input]) => input.dryRun === false),
   ).toBe(false);
+
+  await act(async () => renderer.unmount());
+});
+
+test("renders the consistency audit section above the sessions section", async () => {
+  const renderer = await renderScreen();
+  const scroll = renderer.root.findByProps({ testID: "archived-session-scroll" });
+
+  // Document order of the rendered nodes: the host info card stays first,
+  // then the consistency audit section, then the sessions section.
+  const nodes = scroll.findAll(() => true);
+  const hostIndex = nodes.findIndex((node) => node.props.testID === "archived-session-host");
+  const auditIndex = nodes.findIndex((node) => node.props.title === "一致性体检");
+  const sessionsIndex = nodes.findIndex((node) => node.props.title === "Sessions");
+  expect(hostIndex).toBeGreaterThanOrEqual(0);
+  expect(auditIndex).toBeGreaterThan(hostIndex);
+  expect(sessionsIndex).toBeGreaterThan(auditIndex);
+
+  await act(async () => renderer.unmount());
+});
+
+test("summarizes repair results and collapses non-failed details behind a toggle", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+
+  // 2 failed + 8 planned results, with the failed items NOT first in the input
+  // order so the test also proves the failed-first sorting.
+  const mixedResults: RepairResult[] = [
+    ...Array.from({ length: 8 }, (_, index) => ({
+      category: "orphanWorkspaceAgents" as const,
+      targetId: `planned-${index}`,
+      action: "archive agent in archived/missing workspace",
+      status: "planned" as const,
+      error: null,
+    })),
+    ...Array.from({ length: 2 }, (_, index) => ({
+      category: "orphanWorkspaceAgents" as const,
+      targetId: `failed-${index}`,
+      action: "archive agent in archived/missing workspace",
+      status: "failed" as const,
+      error: `boom-${index}`,
+    })),
+  ];
+  harness.repairRpc.mockImplementationOnce(async () => ({
+    dryRun: true,
+    results: mixedResults,
+  }));
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.onPress();
+  });
+
+  const detailRows = () =>
+    renderer.root.findAll(
+      (node) =>
+        typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
+    );
+
+  // Summary counts are accurate.
+  const summary = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary.props.label).toBe("执行结果（共 10 项）");
+  expect(summary.props.hint).toBe("已修复 0 · 计划 8 · 跳过 0 · 失败 2");
+
+  // Collapsed: all 2 failed first + the first 5 non-failed = 7 rows.
+  expect(detailRows()).toHaveLength(7);
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("failed-0");
+  expect(renderer.root.findByProps({ testID: "repair-result-1" }).props.label).toContain("failed-1");
+  expect(renderer.root.findByProps({ testID: "repair-result-2" }).props.label).toContain("planned-0");
+  expect(renderer.root.findByProps({ testID: "repair-result-6" }).props.label).toContain("planned-4");
+  expect(renderer.root.findAllByProps({ testID: "repair-result-7" })).toHaveLength(0);
+
+  // The toggle advertises the 3 hidden items.
+  const toggle = renderer.root.findByProps({ testID: "repair-results-toggle" });
+  expect(toggle.props.label).toContain("3");
+  expect(toggle.props.actionLabel).toBe("展开全部");
+
+  // Expand: all 10 rows, failed items still first.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
+  });
+  expect(detailRows()).toHaveLength(10);
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("failed-0");
+  expect(renderer.root.findByProps({ testID: "repair-result-9" }).props.label).toContain("planned-7");
+  expect(renderer.root.findByProps({ testID: "repair-results-toggle" }).props.actionLabel).toBe(
+    "收起明细",
+  );
+
+  // Collapse again: back to 7 rows.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
+  });
+  expect(detailRows()).toHaveLength(7);
+
+  // A fresh batch of results resets the expansion state back to collapsed.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
+  });
+  expect(detailRows()).toHaveLength(10);
+  harness.repairRpc.mockImplementationOnce(async () => ({
+    dryRun: true,
+    results: mixedResults,
+  }));
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.onPress();
+  });
+  expect(detailRows()).toHaveLength(7);
+
+  // Clear removes the whole results card.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "repair-results-clear" }).props.onPress();
+  });
+  expect(renderer.root.findAllByProps({ testID: "repair-results-summary" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: "repair-results-toggle" })).toHaveLength(0);
+  expect(detailRows()).toHaveLength(0);
+
+  await act(async () => renderer.unmount());
+});
+
+test("auto re-audit after a real repair keeps the summary; a manual audit clears it", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+
+  // Real (dryRun: false) repair of a reversible category.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["orphanWorkspaceAgents"],
+    dryRun: false,
+  });
+  // The automatic re-audit ran but preserved the fresh repair results.
+  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
+    "共 1 项",
+  );
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("repaired");
+
+  // A manual audit clears the results and the expansion state.
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+  expect(renderer.root.findAllByProps({ testID: "repair-results-summary" })).toHaveLength(0);
+  expect(
+    renderer.root.findAll(
+      (node) =>
+        typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
+    ),
+  ).toHaveLength(0);
+
+  // Hard-delete confirmation also preserves its results through the auto re-audit.
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
+  });
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
+    "共 2 项",
+  );
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("repaired");
 
   await act(async () => renderer.unmount());
 });
