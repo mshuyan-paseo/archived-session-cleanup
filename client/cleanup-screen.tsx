@@ -16,17 +16,46 @@ import { ActivityIndicator, Pressable, View } from "react-native";
 
 import {
   cleanupArchivedSessions,
+  consistencyAuditRpc,
+  consistencyRepairRpc,
   listArchivedSessions,
   type ArchivedSessionItem,
+  type AuditCategory,
   type CleanupResult,
+  type ConsistencyAuditReport,
+  type RepairResult,
   unarchiveArchivedSessions,
   type UnarchiveResult,
 } from "../shared/contracts";
+import { PLUGIN_VERSION } from "../shared/version";
+
+const AUDIT_CATEGORIES: readonly AuditCategory[] = [
+  "orphanWorkspaceAgents",
+  "unsyncedNativeArchives",
+  "ephemeralOrphans",
+  "pendingDeleteRetries",
+];
+
+const AUDIT_CATEGORY_LABELS: Record<AuditCategory, string> = {
+  orphanWorkspaceAgents: "孤岛工作区会话",
+  unsyncedNativeArchives: "未同步原生归档",
+  ephemeralOrphans: "无主临时空壳",
+  pendingDeleteRetries: "待重试删除",
+};
+
+const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
+  orphanWorkspaceAgents: "属于已归档或不存在工作区的未归档会话",
+  unsyncedNativeArchives: "Paseo 已归档但底层 Provider 尚未归档",
+  ephemeralOrphans: "各家 Provider 明确可识别的无归属空壳垃圾",
+  pendingDeleteRetries: "删除后底层仍待重试或失败的会话",
+};
 
 export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
   const list = useRpc(listArchivedSessions);
   const cleanup = useRpc(cleanupArchivedSessions);
   const unarchive = useRpc(unarchiveArchivedSessions);
+  const auditRpc = useRpc(consistencyAuditRpc);
+  const repairRpc = useRpc(consistencyRepairRpc);
   const paseo = usePaseo();
   const toast = useToast();
   const [items, setItems] = useState<ArchivedSessionItem[]>([]);
@@ -36,6 +65,10 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<string | "batch" | null>(null);
+  const [audit, setAudit] = useState<ConsistencyAuditReport | null>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
+  const [repairBusyKey, setRepairBusyKey] = useState<string | null>(null);
+  const [repairResults, setRepairResults] = useState<RepairResult[]>([]);
   const loadGeneration = useRef(0);
 
   const load = useCallback(async (showLoading = true) => {
@@ -238,6 +271,46 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
     [load, toast, unarchive],
   );
 
+  const runAudit = useCallback(async () => {
+    setAuditBusy(true);
+    try {
+      const report = await auditRpc({});
+      setAudit(report);
+      setRepairResults([]);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setAuditBusy(false);
+    }
+  }, [auditRpc, toast]);
+
+  const runRepair = useCallback(
+    async (category: AuditCategory, dryRun: boolean) => {
+      const busyKey = `${category}:${dryRun ? "dry" : "fix"}`;
+      setRepairBusyKey(busyKey);
+      try {
+        const response = await repairRpc({ categories: [category], dryRun });
+        setRepairResults(response.results);
+        if (dryRun) {
+          toast.show(`干跑预览：${response.results.length} 项计划动作`, { variant: "success" });
+        } else {
+          const failures = response.results.filter((result) => result.status === "failed");
+          if (failures.length > 0) {
+            toast.error(failures[0]?.error ?? "部分修复失败");
+          } else {
+            toast.show("修复完成", { variant: "success" });
+          }
+          await runAudit();
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setRepairBusyKey(null);
+      }
+    },
+    [repairRpc, runAudit, toast],
+  );
+
   let sessionContent;
   if (loading) {
     sessionContent = (
@@ -412,7 +485,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         <SettingsRow
           testID="archived-session-host"
           label={host.label || host.id}
-          hint="归档清理 v0.1.4 · 仅显示和操作此主机的会话"
+          hint={`归档清理 v${PLUGIN_VERSION} · 仅显示和操作此主机的会话`}
         />
       </SettingsCard>
       <SettingsSection
@@ -482,6 +555,115 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         ) : null}
 
         {sessionContent}
+      </SettingsSection>
+
+      <SettingsSection
+        title="一致性体检"
+        info="检查 Paseo 账本与底层 Provider 数据的一致性。干跑预览不改动任何数据；一键修复按分类安全幂等执行。"
+        trailing={
+          <View style={styles.headerActions}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Run consistency audit"
+              disabled={auditBusy || busy}
+              hitSlop={8}
+              onPress={() => void runAudit()}
+              style={({ pressed }) => [
+                styles.headerIconButton,
+                pressed && styles.iconButtonPressed,
+              ]}
+            >
+              <Icon
+                name="Stethoscope"
+                size={layout.compact ? 20 : 18}
+                color={auditBusy || busy ? theme.colors.foregroundMuted : theme.colors.foreground}
+              />
+            </Pressable>
+          </View>
+        }
+      >
+        <SettingsCard>
+          {audit === null ? (
+            <SettingsRow
+              testID="audit-empty"
+              label={auditBusy ? "体检中..." : "尚未体检"}
+              hint="点击右上角体检按钮扫描四类一致性问题"
+            >
+              {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
+            </SettingsRow>
+          ) : (
+            AUDIT_CATEGORIES.map((category) => {
+              const count = audit.counts[category];
+              const dryKey = `${category}:dry`;
+              const fixKey = `${category}:fix`;
+              const categoryBusy = repairBusyKey === dryKey || repairBusyKey === fixKey;
+              return (
+                <SettingsRow
+                  key={category}
+                  testID={`audit-count-${category}`}
+                  label={`${AUDIT_CATEGORY_LABELS[category]} (${count})`}
+                  hint={AUDIT_CATEGORY_HINTS[category]}
+                >
+                  <View style={styles.controls}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Dry-run preview ${category}`}
+                      testID={`audit-dryrun-${category}`}
+                      disabled={categoryBusy || auditBusy}
+                      hitSlop={8}
+                      onPress={() => void runRepair(category, true)}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        pressed && styles.iconButtonPressed,
+                      ]}
+                    >
+                      <Icon
+                        name="Eye"
+                        size={layout.compact ? 20 : 18}
+                        color={theme.colors.foregroundMuted}
+                      />
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Repair ${category}`}
+                      testID={`audit-repair-${category}`}
+                      disabled={count === 0 || categoryBusy || auditBusy}
+                      hitSlop={8}
+                      onPress={() => void runRepair(category, false)}
+                      style={({ pressed }) => [
+                        styles.iconButton,
+                        pressed && styles.iconButtonPressed,
+                      ]}
+                    >
+                      <Icon
+                        name="Wrench"
+                        size={layout.compact ? 20 : 18}
+                        color={
+                          count > 0 && !categoryBusy
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                    </Pressable>
+                  </View>
+                </SettingsRow>
+              );
+            })
+          )}
+        </SettingsCard>
+        {repairResults.length > 0 ? (
+          <SettingsCard>
+            {repairResults.map((result, index) => (
+              <SettingsRow
+                key={`${result.category}-${result.targetId}-${index}`}
+                testID={`repair-result-${index}`}
+                label={`${result.targetId} · ${result.status}`}
+                hint={result.action}
+                error={result.error}
+              />
+            ))}
+          </SettingsCard>
+        ) : null}
       </SettingsSection>
     </ScrollView>
   );

@@ -78,7 +78,7 @@ export function resolveLocalDaemonAddress(home: string): string {
   return mapped;
 }
 
-function readLocalCredentialToken(home: string): string | null {
+export function readLocalCredentialToken(home: string): string | null {
   try {
     const token = readFileSync(path.join(home, "local-credential"), "utf8").trim();
     return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;

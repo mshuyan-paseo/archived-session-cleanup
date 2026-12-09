@@ -1,7 +1,16 @@
+import { extractNativeSessionId } from "./adapters/extract";
+import { resolveProviderFamily } from "./adapters/registry";
+
 export interface ArchivedAgentPersistence {
   provider: string;
   sessionId: string;
   nativeHandle?: string;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface ArchivedAgentRuntimeInfo {
+  provider?: string;
+  sessionId?: string | null;
 }
 
 export interface ArchivedAgentRecord {
@@ -12,6 +21,12 @@ export interface ArchivedAgentRecord {
   title?: string | null;
   archivedAt: string | null;
   persistence?: ArchivedAgentPersistence | null;
+  /** Live provider session info; some providers mirror the native id here. */
+  runtimeInfo?: ArchivedAgentRuntimeInfo | null;
+  /** Paseo labels; parent/child links live under `paseo.parent-*` keys. */
+  labels?: Record<string, string> | null;
+  /** Hidden helper agents fixed at creation. */
+  background?: boolean;
 }
 
 export type CleanupStatus =
@@ -50,14 +65,23 @@ export async function cleanupArchivedAgent(
   const persistence = record.persistence ?? null;
 
   if (persistence) {
-    const shared = allRecords.some(
-      (candidate) =>
-        candidate.id !== record.id &&
-        candidate.persistence?.provider === persistence.provider &&
-        (candidate.persistence.sessionId === persistence.sessionId ||
-          (persistence.nativeHandle !== undefined &&
-            candidate.persistence.nativeHandle === persistence.nativeHandle)),
-    );
+    const family = resolveProviderFamily(persistence.provider);
+    const nativeId = extractNativeSessionId(record);
+    const shared = allRecords.some((candidate) => {
+      if (candidate.id === record.id || !candidate.persistence) return false;
+      // Aliases of one provider share the same native session namespace.
+      if (resolveProviderFamily(candidate.persistence.provider) !== family) return false;
+      const candidateNativeId = extractNativeSessionId(candidate);
+      if (nativeId !== null && candidateNativeId !== null) {
+        return nativeId === candidateNativeId;
+      }
+      // Fallback when either side cannot be unwrapped: raw id comparison.
+      return (
+        candidate.persistence.sessionId === persistence.sessionId ||
+        (persistence.nativeHandle !== undefined &&
+          candidate.persistence.nativeHandle === persistence.nativeHandle)
+      );
+    });
     if (shared) {
       return result(record.id, "provider_shared", {
         error: "Provider session is shared by another Paseo record",

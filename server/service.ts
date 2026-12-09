@@ -43,7 +43,19 @@ export async function listArchivedSessions() {
     }));
 }
 
-export async function cleanupArchivedSessions(agentIds: string[]) {
+export interface CleanupSessionsOptions {
+  /**
+   * Called right after the provider session is confirmed deleted/missing and
+   * before the Paseo record deletion runs, so observers of `agent_deleted`
+   * already see the native deletion completed in the ledger.
+   */
+  onProviderDeleted?: (agentId: string) => Promise<void> | void;
+}
+
+export async function cleanupArchivedSessions(
+  agentIds: string[],
+  options: CleanupSessionsOptions = {},
+) {
   const records = await readAgentRecords();
   const results = [];
 
@@ -74,7 +86,13 @@ export async function cleanupArchivedSessions(agentIds: string[]) {
       record: record as ArchivedAgentRecord,
       allRecords: records,
       dependencies: {
-        deleteProviderSession: (candidate) => deleteProviderSession(candidate),
+        deleteProviderSession: async (candidate) => {
+          const providerResult = await deleteProviderSession(candidate);
+          if (providerResult === "deleted" || providerResult === "missing") {
+            await options.onProviderDeleted?.(candidate.id);
+          }
+          return providerResult;
+        },
         deletePaseoAgent: (id) => deletePaseoAgent(id),
         paseoRecordExists: (id) => waitForPaseoRecordDeletion(id),
       },

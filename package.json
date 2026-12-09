@@ -17,8 +17,8 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.19.1",
-    "@types/node": "^20.9.0",
+    "@getpaseo/plugin": "0.20.2",
+    "@types/node": "^24.19.4",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "^19.3.1",
     "react": "19.1.0",
@@ -29,6 +29,6 @@
     "zod": "^4.4.3"
   },
   "dependencies": {
-    "@getpaseo/client": "0.19.1"
+    "@getpaseo/client": "0.20.2"
   }
 }

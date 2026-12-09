@@ -45,3 +45,40 @@ desktop version can remove the entire menu from a supported mobile client.
 The UI hooks and scrolling APIs used here are available in the official 0.15.0
 SDK. Compatibility tests exercise the actual manifest against mobile, desktop,
 future stable versions, and a client below the supported API floor.
+
+2026-12-08: Architecture upgrade to a full-lifecycle session governance and
+consistency audit center, built only on the public `@getpaseo/plugin` /
+`@getpaseo/client` 0.20.2 APIs (manifest requirement stays `>=0.15.0`; newer
+client APIs are feature-detected at runtime). Five decoupled modules:
+
+- `server/adapters/` — one lifecycle adapter per provider (codex, opencode,
+  claude, dsh, antigravity, devin) behind a registry; `server/provider-delete.ts`
+  remains a thin backward-compatible facade. Plugin-wrapped persistence
+  (`plugin:{"version":1,"data":{"sessionId":...}}`) is unwrapped recursively.
+  DSH archive/unarchive uses a file lock plus atomic tmp+rename writes that
+  preserve every other `workspace.json` field; deletion validates strict id
+  shapes and matches session directories by exact name inside the sessions
+  root (never derived from cwd). Antigravity/Devin follow strategy 1A: no
+  native soft-archive, hard delete via the official CLIs, read-only SQLite
+  scans for strictly identified ephemeral shells.
+- `server/ledger/` — authoritative ownership ledger at
+  `PASEO_HOME/plugin-data/archived-session-cleanup/ledger.json`, serial write
+  queue + atomic writes, disk calibration. Safety invariant: entries only come
+  from Paseo records; external tool sessions are never deletion targets.
+- `server/guard/` — lifecycle hooks (background-workspace correction, island
+  workspace restore with dedup, fallback archives for orphaned agents and
+  same-host children, DSH native archive sync) plus deletion observation and
+  60s reconciliation with capped 5s/15s/60s native-deletion retries. Devin
+  title-generation shell auto-cleanup has an explicit switch.
+- `server/audit/` — `archived-cleanup.audit` / `archived-cleanup.repair` RPCs:
+  four issue classes with counts, dry-run previews and idempotent repairs.
+- `client/visibility/` — pure classification functions plus a controller that
+  background-opens cross-host/hidden sessions, archives idle agents when their
+  monitored tab is closed, and shows a "运行中协作会话 (N)" header capsule for
+  running ones (reopen / stop-and-archive). All decision logic is unit-tested
+  outside Electron.
+
+`shared/version.ts` is the single authoritative version for client surfaces
+(unit-tested against `package.json`). `@types/node` was aligned to the Node 24
+runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;
+no production `~/.paseo`, `~/.dsh`, `~/.gemini` or Devin data is touched.

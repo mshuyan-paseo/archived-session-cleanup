@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
-import { unarchiveArchivedSessions } from "./service";
+import { cleanupArchivedSessions, unarchiveArchivedSessions } from "./service";
+import { readAgentRecords as readAgentRecordsMock } from "./storage";
+import { deletePaseoAgent } from "./paseo-cli";
+import { deleteProviderSession } from "./provider-delete";
 import type { ArchivedAgentRecord } from "./cleanup";
 
 // Every external boundary fails closed unless explicitly supplied by a test.
@@ -80,5 +83,42 @@ describe("unarchiveArchivedSessions", () => {
     });
     expect(results).toEqual([{ agentId: "missing", status: "not_found", error: null }]);
     expect(order).toEqual([]);
+  });
+});
+
+describe("cleanupArchivedSessions onProviderDeleted", () => {
+  function archivedRecord(): ArchivedAgentRecord {
+    return { ...record(), persistence: { provider: "codex", sessionId: "thread-1" } };
+  }
+
+  test("marks the native deletion before the Paseo record delete runs", async () => {
+    vi.mocked(readAgentRecordsMock).mockResolvedValueOnce([archivedRecord()]).mockResolvedValue([]);
+    vi.mocked(deleteProviderSession).mockResolvedValue("deleted");
+    const callOrder: string[] = [];
+    vi.mocked(deletePaseoAgent).mockImplementation(async () => {
+      callOrder.push("paseo-delete");
+    });
+
+    const results = await cleanupArchivedSessions(["agent-1"], {
+      onProviderDeleted: async (id) => {
+        callOrder.push(`provider-deleted:${id}`);
+      },
+    });
+
+    expect(results).toEqual([
+      { agentId: "agent-1", status: "deleted", providerDeleted: true, paseoDeleted: true, error: null },
+    ]);
+    expect(callOrder).toEqual(["provider-deleted:agent-1", "paseo-delete"]);
+  });
+
+  test("does not fire the callback when provider deletion fails", async () => {
+    vi.mocked(readAgentRecordsMock).mockResolvedValueOnce([archivedRecord()]).mockResolvedValue([]);
+    vi.mocked(deleteProviderSession).mockRejectedValue(new Error("provider failed"));
+    const callback = vi.fn();
+
+    const results = await cleanupArchivedSessions(["agent-1"], { onProviderDeleted: callback });
+
+    expect(results[0]!.status).toBe("provider_failed");
+    expect(callback).not.toHaveBeenCalled();
   });
 });

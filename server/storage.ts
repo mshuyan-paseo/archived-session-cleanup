@@ -25,6 +25,12 @@ export async function readAgentRecords(home = resolvePaseoHome()): Promise<Archi
         title: parsed.title ?? null,
         archivedAt: parsed.archivedAt ?? null,
         persistence: parsed.persistence ?? null,
+        runtimeInfo: parsed.runtimeInfo ?? null,
+        labels:
+          parsed.labels && typeof parsed.labels === "object"
+            ? (parsed.labels as Record<string, string>)
+            : null,
+        background: parsed.background === true,
       });
     } catch (error) {
       console.warn(`[archived-session-cleanup] Skipping unreadable agent record ${file}`, error);
@@ -61,4 +67,41 @@ function isArchivedAgentRecord(value: Partial<ArchivedAgentRecord>): value is Ar
     typeof value.provider === "string" &&
     typeof value.cwd === "string"
   );
+}
+
+export interface PaseoWorkspaceRecord {
+  workspaceId: string;
+  archivedAt: string | null;
+  background: boolean;
+  metadata: Record<string, unknown> | null;
+}
+
+/** Reads `projects/workspaces.json`; missing or unreadable storage yields []. */
+export async function readWorkspaceRecords(home = resolvePaseoHome()): Promise<PaseoWorkspaceRecord[]> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(path.join(home, "projects", "workspaces.json"), "utf8"));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return [];
+    console.warn("[archived-session-cleanup] Skipping unreadable workspaces.json", error);
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const records: PaseoWorkspaceRecord[] = [];
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object") continue;
+    const value = entry as Record<string, unknown>;
+    if (typeof value.workspaceId !== "string") continue;
+    records.push({
+      workspaceId: value.workspaceId,
+      archivedAt: typeof value.archivedAt === "string" ? value.archivedAt : null,
+      background: value.background === true,
+      metadata:
+        value.metadata && typeof value.metadata === "object"
+          ? (value.metadata as Record<string, unknown>)
+          : null,
+    });
+  }
+  return records;
 }

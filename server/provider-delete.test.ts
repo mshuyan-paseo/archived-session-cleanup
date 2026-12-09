@@ -122,6 +122,58 @@ describe("deleteProviderSession", () => {
     }
   });
 
+  test("opencode reports missing when the CLI is uninstalled and its database is already gone", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const result = await deleteProviderSession(
+        {
+          id: "agent-1",
+          provider: "opencode",
+          cwd: "/workspace/project",
+          archivedAt: "2026-10-22T00:00:00.000Z",
+          persistence: { provider: "opencode", sessionId: "ses_123" },
+        },
+        {
+          home,
+          runCommand: async () => {
+            throw new Error("spawn opencode ENOENT");
+          },
+        },
+      );
+      expect(result).toBe("missing");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("opencode keeps the launch error when its database still exists", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const dbDir = path.join(home, ".local", "share", "opencode");
+      await mkdir(dbDir, { recursive: true });
+      await writeFile(path.join(dbDir, "opencode.db"), "", "utf8");
+      await expect(
+        deleteProviderSession(
+          {
+            id: "agent-1",
+            provider: "opencode",
+            cwd: "/workspace/project",
+            archivedAt: "2026-10-22T00:00:00.000Z",
+            persistence: { provider: "opencode", sessionId: "ses_123" },
+          },
+          {
+            home,
+            runCommand: async () => {
+              throw new Error("spawn opencode ENOENT");
+            },
+          },
+        ),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("refuses unsafe session IDs before touching the CLI or filesystem", async () => {
     const configDir = await mkdtemp(path.join(tmpdir(), "paseo-plugin-claude-"));
     const cwd = "/tmp/paseo-plugin-project";

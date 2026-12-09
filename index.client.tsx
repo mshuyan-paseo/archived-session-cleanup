@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 import { ArchivedCleanupScreen } from "./client/cleanup-screen";
 import { ArchivedCleanupSidebarItem } from "./client/sidebar-entry";
+import { mountVisibilityController } from "./client/visibility/visibility-controller";
 
 export default function contribute(client: PluginClientContext) {
   client.addScreen({
@@ -24,5 +25,17 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: "archived-cleanup" });
     },
   });
-  return () => {};
+
+  // Visibility governance is an enhancement: a failure here must never take
+  // down the archive screen itself. Older clients skip it via feature checks.
+  let visibilityCleanup = () => {};
+  try {
+    visibilityCleanup = mountVisibilityController(client);
+  } catch (error) {
+    console.warn("[archived-session-cleanup] visibility controller unavailable", error);
+  }
+
+  return () => {
+    visibilityCleanup();
+  };
 }

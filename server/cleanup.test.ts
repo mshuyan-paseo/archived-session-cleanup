@@ -135,3 +135,82 @@ describe("cleanupArchivedAgent", () => {
     });
   });
 });
+
+describe("cross-alias shared session protection", () => {
+  const uuid = "b76a3f0e-712a-4f3e-a6a2-e28f0674c532";
+  const wrapped = `plugin:{"version":1,"data":{"sessionId":"${uuid}"}}`;
+
+  function agRecord(id: string, provider: string, sessionId: string): ArchivedAgentRecord {
+    return record({
+      id,
+      provider,
+      persistence: { provider, sessionId },
+    });
+  }
+
+  test("antigravity-forms live record protects a historical antigravity record with the same native conversation", async () => {
+    let providerDeleteCalled = false;
+    const result = await cleanupArchivedAgent({
+      record: agRecord("old-ag", "antigravity", wrapped),
+      allRecords: [
+        agRecord("old-ag", "antigravity", wrapped),
+        agRecord("live-forms", "antigravity-forms", wrapped),
+      ],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          providerDeleteCalled = true;
+          return "deleted";
+        },
+      }),
+    });
+    expect(result.status).toBe("provider_shared");
+    expect(providerDeleteCalled).toBe(false);
+  });
+
+  test("dsh-managed live record protects a historical dsh record with the same native session", async () => {
+    const result = await cleanupArchivedAgent({
+      record: agRecord("old-dsh", "dsh", uuid),
+      allRecords: [
+        agRecord("old-dsh", "dsh", uuid),
+        agRecord("live-managed", "dsh-managed", wrapped),
+      ],
+      dependencies: dependencies(),
+    });
+    expect(result.status).toBe("provider_shared");
+  });
+
+  test("unwrapped native ids match even when raw spellings differ", async () => {
+    const result = await cleanupArchivedAgent({
+      record: agRecord("a1", "antigravity", wrapped),
+      allRecords: [agRecord("a1", "antigravity", wrapped), agRecord("a2", "antigravity", uuid)],
+      dependencies: dependencies(),
+    });
+    expect(result.status).toBe("provider_shared");
+  });
+
+  test("different provider families with the same raw id are not shared", async () => {
+    let providerDeleteCalled = false;
+    const result = await cleanupArchivedAgent({
+      record: agRecord("a1", "codex", "thread-1"),
+      allRecords: [agRecord("a1", "codex", "thread-1"), agRecord("a2", "opencode", "thread-1")],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          providerDeleteCalled = true;
+          return "deleted";
+        },
+      }),
+    });
+    expect(result.status).toBe("deleted");
+    expect(providerDeleteCalled).toBe(true);
+  });
+
+  test("falls back to raw id comparison when an envelope cannot be unwrapped", async () => {
+    const broken = "plugin:{broken-json";
+    const result = await cleanupArchivedAgent({
+      record: agRecord("a1", "antigravity", broken),
+      allRecords: [agRecord("a1", "antigravity", broken), agRecord("a2", "antigravity-forms", broken)],
+      dependencies: dependencies(),
+    });
+    expect(result.status).toBe("provider_shared");
+  });
+});

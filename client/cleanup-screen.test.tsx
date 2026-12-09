@@ -1,7 +1,9 @@
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 
 import { ArchivedCleanupScreen } from "./cleanup-screen";
+import { PLUGIN_VERSION } from "../shared/version";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
@@ -28,6 +30,39 @@ const harness = vi.hoisted(() => {
   };
   const cleanupRpc = async () => ({ results: [] });
   const unarchiveRpc = async () => ({ results: [] });
+  const auditRpc = vi.fn(async () => ({
+    generatedAt: "2026-11-07T00:00:00.000Z",
+    counts: {
+      orphanWorkspaceAgents: 2,
+      unsyncedNativeArchives: 1,
+      ephemeralOrphans: 3,
+      pendingDeleteRetries: 0,
+    },
+    orphanWorkspaceAgents: [
+      {
+        agentId: "orphan-1",
+        provider: "codex",
+        title: null,
+        workspaceId: "ws-archived",
+        reason: "workspace_archived" as const,
+      },
+    ],
+    unsyncedNativeArchives: [],
+    ephemeralOrphans: [],
+    pendingDeleteRetries: [],
+  }));
+  const repairRpc = vi.fn(async (input: { categories: string[]; dryRun: boolean }) => ({
+    dryRun: input.dryRun,
+    results: [
+      {
+        category: input.categories[0],
+        targetId: "orphan-1",
+        action: "archive agent in archived/missing workspace",
+        status: input.dryRun ? ("planned" as const) : ("repaired" as const),
+        error: null,
+      },
+    ],
+  }));
   const subscription = {
     release: async () => {},
     subscribe: ({ update }: { update: () => void }) => {
@@ -39,7 +74,7 @@ const harness = vi.hoisted(() => {
       list: async () => ({ entries: [], subscription }),
     },
   };
-  return { cleanupRpc, listRpc, paseo, state, unarchiveRpc };
+  return { auditRpc, cleanupRpc, listRpc, paseo, repairRpc, state, unarchiveRpc };
 });
 
 vi.mock("@getpaseo/plugin/client", () => {
@@ -48,18 +83,26 @@ vi.mock("@getpaseo/plugin/client", () => {
     useRpc: (contract: { name: string }) => {
       if (contract.name === "archived-cleanup.list") return harness.listRpc;
       if (contract.name === "archived-cleanup.cleanup") return harness.cleanupRpc;
+      if (contract.name === "archived-cleanup.audit") return harness.auditRpc;
+      if (contract.name === "archived-cleanup.repair") return harness.repairRpc;
       return harness.unarchiveRpc;
     },
   };
 });
 
-vi.mock("@getpaseo/plugin/client/ui", () => ({
-  ScrollView: "ScrollView",
-  SettingsAction: "SettingsAction",
-  SettingsCard: "SettingsCard",
-  SettingsRow: "SettingsRow",
-  SettingsSection: "SettingsSection",
-}));
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  const React = await import("react");
+  return {
+    ScrollView: "ScrollView",
+    SettingsAction: "SettingsAction",
+    SettingsCard: "SettingsCard",
+    SettingsRow: "SettingsRow",
+    // Render the trailing slot like the real component so header actions
+    // are reachable in tests.
+    SettingsSection: (props: { trailing?: ReactNode; children?: ReactNode }) =>
+      React.createElement("SettingsSection", props, props.trailing, props.children),
+  };
+});
 
 vi.mock("@getpaseo/plugin/client/react-native", () => {
   const toast = { show: () => {}, error: () => {} };
@@ -76,6 +119,8 @@ beforeEach(() => {
   harness.state.items = [];
   harness.state.listCalls = 0;
   harness.state.emitUpdate = null;
+  harness.auditRpc.mockClear();
+  harness.repairRpc.mockClear();
 });
 
 test.each([
@@ -117,7 +162,7 @@ test.each([
   expect(scrollView.props.keyboardShouldPersistTaps).toBe("handled");
   expect(renderer!.root.findByProps({ testID: "archived-session-host" }).props).toMatchObject({
     label: "Host",
-    hint: expect.stringContaining("0.1.4"),
+    hint: expect.stringContaining(PLUGIN_VERSION),
   });
 
   await act(async () => renderer!.unmount());
@@ -179,4 +224,94 @@ test("refreshes an open screen when another client changes agent records", async
   ).toHaveLength(0);
 
   await act(async () => renderer!.unmount());
+});
+
+const auditTheme = {
+  colors: {
+    accent: "#00ff00",
+    accentForeground: "#000000",
+    border: "#333333",
+    foreground: "#ffffff",
+    foregroundMuted: "#aaaaaa",
+    statusDanger: "#ff0000",
+    statusSuccess: "#00aa00",
+    statusWarning: "#ffaa00",
+    surface0: "#000000",
+    surface1: "#111111",
+    surface2: "#222222",
+  },
+};
+
+async function renderScreen() {
+  let renderer: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      <ArchivedCleanupScreen
+        theme={auditTheme}
+        host={{ id: "host", label: "Host" }}
+        layout={{ compact: false, platform: "web" }}
+      />,
+    );
+  });
+  return renderer!;
+}
+
+test("shows the consistency audit section and loads four category counts", async () => {
+  const renderer = await renderScreen();
+
+  // Before the first audit the section invites the user to run it.
+  expect(renderer.root.findByProps({ testID: "audit-empty" })).toBeTruthy();
+
+  const refresh = renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" });
+  await act(async () => {
+    refresh.props.onPress();
+  });
+
+  expect(harness.auditRpc).toHaveBeenCalledTimes(1);
+  expect(
+    renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label,
+  ).toContain("(2)");
+  expect(
+    renderer.root.findByProps({ testID: "audit-count-unsyncedNativeArchives" }).props.label,
+  ).toContain("(1)");
+  expect(
+    renderer.root.findByProps({ testID: "audit-count-ephemeralOrphans" }).props.label,
+  ).toContain("(3)");
+  expect(
+    renderer.root.findByProps({ testID: "audit-count-pendingDeleteRetries" }).props.label,
+  ).toContain("(0)");
+
+  await act(async () => renderer.unmount());
+});
+
+test("dry-run previews planned actions without repair; repair re-audits", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+
+  const dryRun = renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" });
+  await act(async () => {
+    dryRun.props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["orphanWorkspaceAgents"],
+    dryRun: true,
+  });
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain(
+    "planned",
+  );
+
+  const repair = renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" });
+  await act(async () => {
+    repair.props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["orphanWorkspaceAgents"],
+    dryRun: false,
+  });
+  // A real repair refreshes the audit afterwards.
+  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+  await act(async () => renderer.unmount());
 });
