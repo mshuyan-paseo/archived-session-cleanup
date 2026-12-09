@@ -46,10 +46,10 @@ The UI hooks and scrolling APIs used here are available in the official 0.15.0
 SDK. Compatibility tests exercise the actual manifest against mobile, desktop,
 future stable versions, and a client below the supported API floor.
 
-2026-12-08: Architecture upgrade to a full-lifecycle session governance and
+2026-12-08: Architecture upgrade to a session lifecycle governance and
 consistency audit center, built only on the public `@getpaseo/plugin` /
 `@getpaseo/client` 0.20.2 APIs (manifest requirement stays `>=0.15.0`; newer
-client APIs are feature-detected at runtime). Five decoupled modules:
+client APIs are feature-detected at runtime). Decoupled modules:
 
 - `server/adapters/` — one lifecycle adapter per provider (codex, opencode,
   claude, dsh, antigravity, devin) behind a registry; `server/provider-delete.ts`
@@ -65,19 +65,37 @@ client APIs are feature-detected at runtime). Five decoupled modules:
   `PASEO_HOME/plugin-data/archived-session-cleanup/ledger.json`, serial write
   queue + atomic writes, disk calibration. Safety invariant: entries only come
   from Paseo records; external tool sessions are never deletion targets.
-- `server/guard/` — lifecycle hooks (background-workspace correction, island
-  workspace restore with dedup, fallback archives for orphaned agents and
-  same-host children, DSH native archive sync) plus deletion observation and
-  60s reconciliation with capped 5s/15s/60s native-deletion retries. Devin
-  title-generation shell auto-cleanup has an explicit switch.
+  Disk calibration never marks entries deleted: a missing directory, corrupt
+  files or an incomplete read only produce warnings, and `deletedAt` is written
+  exclusively by the explicit cleanup RPC or a real-time `agent_deleted` event.
+- `server/guard/` — lifecycle hooks (ledger recording, DSH native archive sync,
+  guarded fallback archives for orphaned agents and same-host children) plus
+  deletion observation and a 60s reconciliation that only calibrates the ledger
+  from disk. Automatic archiving shares one fail-closed safety contract
+  (`evaluateAutoArchiveSafety` / `archiveAgentSafely`): live status is read via
+  the public `PaseoAgentHandle.refresh()` (`refreshed?.agent.status`), only
+  `idle`/`closed` sessions are archivable, `running`/`initializing`/`error` and
+  unknown statuses are protected, and any unarchived descendant with a
+  protected or unverified status blocks archiving its parent. The guard never
+  hard-deletes native sessions on timers or deletion events; `agent_deleted`
+  only marks the ledger `pending_retry` for user-confirmed cleanup. Workspace
+  restoration is an explicit human action through the unarchive RPC.
 - `server/audit/` — `archived-cleanup.audit` / `archived-cleanup.repair` RPCs:
   four issue classes with counts, dry-run previews and idempotent repairs.
-- `client/visibility/` — pure classification functions plus a controller that
-  background-opens cross-host/hidden sessions, ignores layout disconnect blips
-  (`UNAVAILABLE_STATE`) and never auto-archives idle tabs on layout changes, and
-  shows a "运行中协作会话 (N)" header capsule for running ones (reopen /
-  manual stop-and-archive). All decision logic is unit-tested
-  outside Electron.
+  Read/scan failures are returned as `warnings` and shown in the UI.
+  Irreversible repairs (`ephemeralOrphans`, `pendingDeleteRetries`) require a
+  preview plus a non-empty `confirmTargetIds` confirmation, delete only the
+  confirmed targets, and append every execution to the persistent
+  `audit-log.jsonl` (`server/audit/audit-log.ts`), as does the cleanup RPC.
+
+2026-12-09 (scheme A rework): removed the `client/visibility/` module entirely
+(cross-host/background visibility governance is owned by
+`remote-workspaces-sidebar` v0.4.0+); removed the `workspace.create.before`
+background-workspace rewrite, automatic island workspace restoration, Devin
+ephemeral auto-cleanup and all timer-driven native hard deletion with its
+exponential-backoff retry loop. `scripts/release.mjs` now also synchronizes
+`shared/version.ts` (plain-text UTF-8 edit) with `package.json` and the
+manifest, covered by `scripts/release-selftest.mjs`.
 
 `shared/version.ts` is the single authoritative version for client surfaces
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24

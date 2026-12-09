@@ -6,17 +6,25 @@ import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vi
 import type { PaseoApi } from "@getpaseo/client";
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
-import { createLedgerStore, type LedgerStore } from "../ledger/store";
+import { createLedgerStore, type LedgerEntry, type LedgerStore } from "../ledger/store";
 import type { PaseoWorkspaceRecord } from "../storage";
+import { restorePaseoWorkspace } from "../workspace-restore";
 import {
-  correctBackgroundWorkspaceRequest,
-  isRunningAgentStatus,
+  evaluateAutoArchiveSafety,
+  isProtectedFromAutoArchiveStatus,
   recordFromHookAgent,
   selectOrphanChildren,
   startLifecycleGuard,
   type GuardServer,
   type LifecycleGuardDependencies,
+  type LifecycleGuardHandle,
 } from "./lifecycle-guard";
+
+// The guard must never restore workspaces implicitly; spy on the real module.
+vi.mock("../workspace-restore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../workspace-restore")>();
+  return { ...actual, restorePaseoWorkspace: vi.fn(async () => {}) };
+});
 
 // Real-time based yield: setImmediate rounds alone do not wait for slow fs
 // I/O completion on Windows. Date.now/setImmediate are deliberately not faked
@@ -79,6 +87,30 @@ function hookAgent(id: string, overrides: Record<string, unknown> = {}) {
   };
 }
 
+function ledgerEntry(overrides: Partial<LedgerEntry> & { agentId: string }): LedgerEntry {
+  return {
+    provider: "dsh",
+    nativeSessionId: null,
+    cwd: "C:\\project",
+    workspaceId: null,
+    parentAgentId: null,
+    parentServerId: null,
+    archivedAt: null,
+    deletedAt: null,
+    nativeSyncState: "active",
+    retryCount: 0,
+    lastError: null,
+    updatedAt: "2026-11-07T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+interface AgentHandleStub {
+  refresh?: () => Promise<{ agent: { id: string; status: string } } | null>;
+  current?: () => { status: string } | null;
+  archive: () => Promise<{ archivedAt: string }>;
+}
+
 interface Harness {
   handlers: Map<string, (payload: never, context: { paseo: PaseoApi }) => Promise<unknown>>;
   removers: Map<string, ReturnType<typeof vi.fn>>;
@@ -91,9 +123,10 @@ interface Harness {
   home: string;
   records: ArchivedAgentRecord[];
   workspaces: PaseoWorkspaceRecord[];
-  restoreWorkspace: ReturnType<typeof vi.fn>;
+  liveStatuses: Map<string, string>;
   adapters: Map<string, ProviderLifecycleAdapter>;
   deps: LifecycleGuardDependencies;
+  handle: LifecycleGuardHandle;
   dispose: () => void;
 }
 
@@ -106,7 +139,7 @@ async function buildHarness(options: {
   workspaces?: PaseoWorkspaceRecord[];
   adapters?: ProviderLifecycleAdapter[];
   deps?: Partial<LifecycleGuardDependencies>;
-  fakeTimers?: boolean;
+  refFactory?: (id: string, liveStatuses: Map<string, string>) => AgentHandleStub;
 }): Promise<Harness> {
   const home = await mkdtemp(path.join(tmpdir(), "paseo-guard-test-"));
   dirCleanups.push(() => rm(home, { recursive: true, force: true }));
@@ -131,6 +164,15 @@ async function buildHarness(options: {
     }) as GuardServer["addHook"],
   };
   const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+  const liveStatuses = new Map<string, string>();
+  const defaultRefFactory = (id: string): AgentHandleStub => ({
+    // Matches the public PaseoAgentHandle.refresh() contract:
+    // Promise<PaseoAgentRefetchResult | null> with { agent: { status } }.
+    refresh: async () => ({ agent: { id, status: liveStatuses.get(id) ?? "idle" } }),
+    current: () => null,
+    archive: () => archive(id),
+  });
+  const refFactory = options.refFactory ?? defaultRefFactory;
   const updateObserver: { current: ((message: unknown) => void) | null } = { current: null };
   const subscription = {
     subscribe: (observer: { update?: (message: unknown) => void }) => {
@@ -142,7 +184,7 @@ async function buildHarness(options: {
   const api = {
     hosts: { list: vi.fn(async () => ({ self: { serverId: "local-server", label: "Local" }, hosts: [] })) },
     agents: {
-      ref: (id: string) => ({ archive: () => archive(id) }),
+      ref: (id: string) => refFactory(id, liveStatuses),
       list: vi.fn(async () => ({ entries: [], subscription, subscriptionId: "sub-1", requestId: "r", pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } })),
     },
     observeEvents: vi.fn(() => ({
@@ -154,13 +196,11 @@ async function buildHarness(options: {
   } as unknown as PaseoApi;
   const observationDispose = vi.fn(async () => {});
   const adapters = new Map((options.adapters ?? []).map((adapter) => [adapter.id, adapter]));
-  const restoreWorkspace = vi.fn(async () => {});
   const warnings: unknown[][] = [];
   const effectiveLedger = options.deps?.ledger ?? ledger;
   const deps: LifecycleGuardDependencies = {
     ledger: effectiveLedger,
     createObservationApi: async () => ({ api, dispose: observationDispose }),
-    restoreWorkspace,
     getAdapter: (provider) =>
       adapters.get(provider) ??
       [...adapters.values()].find((adapter) => adapter.matches(provider)) ??
@@ -171,8 +211,8 @@ async function buildHarness(options: {
     logger: { warn: (...args: unknown[]) => warnings.push(args), error: (...args: unknown[]) => warnings.push(args) },
     ...options.deps,
   };
-  const dispose = startLifecycleGuard(server, deps);
-  guardDisposers.push(dispose);
+  const handle = startLifecycleGuard(server, deps);
+  guardDisposers.push(handle.dispose);
   await waitForStartup(() => updateObserver.current !== null || warnings.length > 0);
   if (warnings.length > 0) {
     console.error("GUARD WARNINGS:", JSON.stringify(warnings, null, 1).slice(0, 2000));
@@ -189,19 +229,38 @@ async function buildHarness(options: {
     home,
     records,
     workspaces,
-    restoreWorkspace,
+    liveStatuses,
     adapters,
     deps,
-    dispose,
+    handle,
+    dispose: handle.dispose,
   };
 }
 
 const invoke = (name: string, payload: unknown) =>
   harness.handlers.get(name)!(payload as never, { paseo: harness.api });
 
+function observeStatus(agentId: string, status: string, labels: Record<string, string> = {}) {
+  harness.updateObserver.current!({
+    type: "agent_update",
+    payload: {
+      kind: "upsert",
+      agent: {
+        id: agentId,
+        provider: "dsh",
+        cwd: "C:\\project",
+        status,
+        workspaceId: "ws-1",
+        labels,
+      },
+    },
+  });
+}
+
 beforeEach(() => {
   guardDisposers = [];
   dirCleanups = [];
+  vi.mocked(restorePaseoWorkspace).mockClear();
 });
 
 afterEach(async () => {
@@ -220,20 +279,103 @@ afterEach(async () => {
 });
 
 describe("pure guard helpers", () => {
-  test("correctBackgroundWorkspaceRequest flips hidden workspaces unless whitelisted", () => {
-    const base = { source: { kind: "directory" as const, path: "C:\\x" } };
-    expect(correctBackgroundWorkspaceRequest({ ...base, background: true })).toMatchObject({
-      background: false,
+  test("isProtectedFromAutoArchiveStatus protects everything except idle/closed (M1)", () => {
+    expect(isProtectedFromAutoArchiveStatus("idle")).toBe(false);
+    expect(isProtectedFromAutoArchiveStatus("closed")).toBe(false);
+    expect(isProtectedFromAutoArchiveStatus("running")).toBe(true);
+    expect(isProtectedFromAutoArchiveStatus("initializing")).toBe(true);
+    expect(isProtectedFromAutoArchiveStatus("error")).toBe(true);
+    expect(isProtectedFromAutoArchiveStatus("some-future-status")).toBe(true);
+    expect(isProtectedFromAutoArchiveStatus(null)).toBe(true);
+    expect(isProtectedFromAutoArchiveStatus(undefined)).toBe(true);
+  });
+
+  test("evaluateAutoArchiveSafety allows only confirmed idle/closed targets", () => {
+    const base = { agentId: "a", entries: [] as LedgerEntry[], agentStatuses: new Map<string, string>() };
+    expect(evaluateAutoArchiveSafety({ ...base, status: "idle" }).safe).toBe(true);
+    expect(evaluateAutoArchiveSafety({ ...base, status: "closed" }).safe).toBe(true);
+    for (const status of ["running", "initializing", "error", "unknown", null]) {
+      const decision = evaluateAutoArchiveSafety({ ...base, status });
+      expect(decision.safe).toBe(false);
+      expect(decision.reason).toBeTruthy();
+    }
+  });
+
+  test("evaluateAutoArchiveSafety blocks parents with active descendants recursively", () => {
+    const entries = [
+      ledgerEntry({ agentId: "parent" }),
+      ledgerEntry({ agentId: "child", parentAgentId: "parent" }),
+      ledgerEntry({ agentId: "grandchild", parentAgentId: "child" }),
+    ];
+    const statuses = new Map<string, string>([
+      ["child", "idle"],
+      ["grandchild", "running"],
+    ]);
+    const decision = evaluateAutoArchiveSafety({
+      agentId: "parent",
+      status: "idle",
+      entries,
+      agentStatuses: statuses,
     });
+    expect(decision.safe).toBe(false);
+    expect(decision.reason).toContain("grandchild");
+
+    // error and initializing descendants block too.
+    for (const status of ["error", "initializing"]) {
+      expect(
+        evaluateAutoArchiveSafety({
+          agentId: "parent",
+          status: "idle",
+          entries,
+          agentStatuses: new Map([["child", "idle"], ["grandchild", status]]),
+        }).safe,
+      ).toBe(false);
+    }
+
+    // An unverified descendant status is fail-closed as well.
     expect(
-      correctBackgroundWorkspaceRequest({
-        ...base,
-        background: true,
-        metadata: { allowBackgroundWorkspace: true },
-      }),
-    ).toBeUndefined();
-    expect(correctBackgroundWorkspaceRequest({ ...base, background: false })).toBeUndefined();
-    expect(correctBackgroundWorkspaceRequest({ ...base })).toBeUndefined();
+      evaluateAutoArchiveSafety({
+        agentId: "parent",
+        status: "idle",
+        entries,
+        agentStatuses: new Map([["child", "idle"]]),
+      }).safe,
+    ).toBe(false);
+
+    // All descendants idle -> safe.
+    expect(
+      evaluateAutoArchiveSafety({
+        agentId: "parent",
+        status: "idle",
+        entries,
+        agentStatuses: new Map([["child", "idle"], ["grandchild", "closed"]]),
+      }).safe,
+    ).toBe(true);
+  });
+
+  test("archived/deleted descendants do not block, cycles terminate", () => {
+    const entries = [
+      ledgerEntry({ agentId: "parent" }),
+      ledgerEntry({ agentId: "child", parentAgentId: "parent", archivedAt: "2026-11-01" }),
+      ledgerEntry({ agentId: "gone", parentAgentId: "parent", deletedAt: "2026-11-01" }),
+    ];
+    const statuses = new Map([["child", "running"], ["gone", "running"]]);
+    expect(
+      evaluateAutoArchiveSafety({ agentId: "parent", status: "idle", entries, agentStatuses: statuses }).safe,
+    ).toBe(true);
+
+    const cyclic = [
+      ledgerEntry({ agentId: "a", parentAgentId: "b" }),
+      ledgerEntry({ agentId: "b", parentAgentId: "a" }),
+    ];
+    expect(
+      evaluateAutoArchiveSafety({
+        agentId: "a",
+        status: "idle",
+        entries: cyclic,
+        agentStatuses: new Map([["a", "idle"], ["b", "idle"]]),
+      }).safe,
+    ).toBe(true);
   });
 
   test("selectOrphanChildren keeps same-host unarchived children only", () => {
@@ -258,14 +400,6 @@ describe("pure guard helpers", () => {
     const record = recordFromHookAgent(hookAgent("a", { parentAgentId: "p" }) as never, null);
     expect(record.parentAgentId).toBe("p");
   });
-
-  test("isRunningAgentStatus detects running and initializing only", () => {
-    expect(isRunningAgentStatus("running")).toBe(true);
-    expect(isRunningAgentStatus("initializing")).toBe(true);
-    expect(isRunningAgentStatus("idle")).toBe(false);
-    expect(isRunningAgentStatus("closed")).toBe(false);
-    expect(isRunningAgentStatus(null)).toBe(false);
-  });
 });
 
 describe("lifecycle hooks", () => {
@@ -278,23 +412,14 @@ describe("lifecycle hooks", () => {
     });
   });
 
-  test("workspace.create.before corrects background workspaces", async () => {
+  test("no workspace.create.before hook is registered (no request rewriting)", async () => {
     harness = await buildHarness({});
-    const result = await invoke("workspace.create.before", {
-      request: { background: true, source: { kind: "directory", path: "C:\\x" } },
-    });
-    expect(result).toMatchObject({ background: false });
+    expect(harness.handlers.has("workspace.create.before")).toBe(false);
   });
 
-  test("agent.open.before restores an archived workspace asynchronously with a dedup lock", async () => {
-    let releaseRestore!: () => void;
-    const restoreGate = new Promise<void>((resolve) => {
-      releaseRestore = resolve;
-    });
-    const restoreWorkspace = vi.fn(() => restoreGate);
+  test("agent.open.before records the agent but never restores workspaces", async () => {
     harness = await buildHarness({
       workspaces: [{ workspaceId: "ws-archived", archivedAt: "2026-11-01", background: false, metadata: null }],
-      deps: { restoreWorkspace },
     });
     const request = {
       agentId: "agent-1",
@@ -311,23 +436,20 @@ describe("lifecycle hooks", () => {
       env: {},
       mcpServers: {},
     };
-    // The hook must resolve without awaiting the workspace write.
     await invoke("agent.open.before", { request });
-    expect(restoreWorkspace).toHaveBeenCalledTimes(1);
-    await invoke("agent.open.before", { request });
-    expect(restoreWorkspace).toHaveBeenCalledTimes(1);
-    releaseRestore();
     await flush();
-    await invoke("agent.open.before", { request });
-    expect(restoreWorkspace).toHaveBeenCalledTimes(2);
+    expect(harness.ledger.get("agent-1")).toBeTruthy();
+    expect(restorePaseoWorkspace).not.toHaveBeenCalled();
   });
 
-  test("agent.turn.before also triggers the island restore", async () => {
+  test("agent.turn.before records running status without restoring workspaces", async () => {
     harness = await buildHarness({
       workspaces: [{ workspaceId: "ws-1", archivedAt: "2026-11-01", background: false, metadata: null }],
     });
     await invoke("agent.turn.before", { agent: hookAgent("agent-1"), turnId: "t1" });
-    expect(harness.restoreWorkspace).toHaveBeenCalledWith("ws-1");
+    await flush();
+    expect(harness.ledger.get("agent-1")).toBeTruthy();
+    expect(restorePaseoWorkspace).not.toHaveBeenCalled();
   });
 
   test("workspace.archive.after fallback-archives unarchived agents of that workspace", async () => {
@@ -342,6 +464,100 @@ describe("lifecycle hooks", () => {
       workspace: { id: "ws-1", archivedAt: "2026-11-07" },
     });
     expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["a-active"]);
+  });
+
+  test("workspace.archive.after skips running/error agents reported by live refresh() (P1/M1)", async () => {
+    harness = await buildHarness({
+      records: [
+        diskRecord("a-running", { workspaceId: "ws-1" }),
+        diskRecord("a-error", { workspaceId: "ws-1" }),
+        diskRecord("a-init", { workspaceId: "ws-1" }),
+        diskRecord("a-idle", { workspaceId: "ws-1" }),
+      ],
+    });
+    harness.liveStatuses.set("a-running", "running");
+    harness.liveStatuses.set("a-error", "error");
+    harness.liveStatuses.set("a-init", "initializing");
+    await invoke("workspace.archive.after", {
+      workspace: { id: "ws-1", archivedAt: "2026-11-07" },
+    });
+    expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["a-idle"]);
+  });
+
+  test("refresh() failure is fail-closed: no archive, warning logged (P1)", async () => {
+    harness = await buildHarness({
+      records: [diskRecord("a-1", { workspaceId: "ws-1" })],
+      refFactory: (id) => ({
+        refresh: async () => {
+          throw new Error("daemon unreachable");
+        },
+        archive: () => harness.archive(id),
+      }),
+    });
+    await invoke("workspace.archive.after", {
+      workspace: { id: "ws-1", archivedAt: "2026-11-07" },
+    });
+    expect(harness.archive).not.toHaveBeenCalled();
+    const outcome = await harness.handle.archiveAgentSafely(harness.api, "a-1");
+    expect(outcome).toMatchObject({ status: "skipped" });
+  });
+
+  test("refresh() returning null without any fallback status is fail-closed (P1)", async () => {
+    harness = await buildHarness({
+      records: [diskRecord("a-1", { workspaceId: "ws-1" })],
+      refFactory: (id) => ({
+        refresh: async () => null,
+        current: () => null,
+        archive: () => harness.archive(id),
+      }),
+    });
+    await invoke("workspace.archive.after", {
+      workspace: { id: "ws-1", archivedAt: "2026-11-07" },
+    });
+    expect(harness.archive).not.toHaveBeenCalled();
+  });
+
+  test("handles without refresh() fall back to current() then memory", async () => {
+    const currentStatuses = new Map<string, string | null>([["a-current-running", "running"]]);
+    harness = await buildHarness({
+      records: [
+        diskRecord("a-current-running", { workspaceId: "ws-1" }),
+        diskRecord("a-current-idle", { workspaceId: "ws-1" }),
+        diskRecord("a-memory-running", { workspaceId: "ws-1" }),
+      ],
+      refFactory: (id) => ({
+        current: () => {
+          const status = currentStatuses.get(id);
+          return status ? { status } : null;
+        },
+        archive: () => harness.archive(id),
+      }),
+    });
+    currentStatuses.set("a-current-idle", "idle");
+    observeStatus("a-memory-running", "running");
+    await flush();
+    await invoke("workspace.archive.after", {
+      workspace: { id: "ws-1", archivedAt: "2026-11-07" },
+    });
+    expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["a-current-idle"]);
+  });
+
+  test("a parent with a running descendant is never auto-archived (M1/P5)", async () => {
+    harness = await buildHarness({
+      records: [
+        diskRecord("parent", { workspaceId: "ws-1" }),
+        diskRecord("child", {
+          workspaceId: "ws-2",
+          labels: { "paseo.parent-agent-id": "parent" },
+        }),
+      ],
+    });
+    observeStatus("child", "running", { "paseo.parent-agent-id": "parent" });
+    await flush();
+    await invoke("workspace.archive.after", {
+      workspace: { id: "ws-1", archivedAt: "2026-11-07" },
+    });
+    expect(harness.archive).not.toHaveBeenCalled();
   });
 
   test("agent.archive.after syncs native soft archive and marks 1A providers", async () => {
@@ -400,81 +616,43 @@ describe("lifecycle hooks", () => {
     await Promise.all([first, second]);
   });
 
-  test("agent.archive.after never auto-archives running or initializing same-host children", async () => {
+  test("agent.archive.after never auto-archives running/initializing/error children (M1)", async () => {
     harness = await buildHarness({
       records: [
         diskRecord("parent"),
         diskRecord("child-running", { labels: { "paseo.parent-agent-id": "parent" } }),
         diskRecord("child-init", { labels: { "paseo.parent-agent-id": "parent" } }),
+        diskRecord("child-error", { labels: { "paseo.parent-agent-id": "parent" } }),
         diskRecord("child-idle", { labels: { "paseo.parent-agent-id": "parent" } }),
       ],
     });
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: {
-        kind: "upsert",
-        agent: {
-          id: "child-running",
-          provider: "dsh",
-          cwd: "C:\\project",
-          status: "running",
-          workspaceId: "ws-1",
-          labels: { "paseo.parent-agent-id": "parent" },
-        },
-      },
-    });
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: {
-        kind: "upsert",
-        agent: {
-          id: "child-init",
-          provider: "dsh",
-          cwd: "C:\\project",
-          status: "initializing",
-          workspaceId: "ws-1",
-          labels: { "paseo.parent-agent-id": "parent" },
-        },
-      },
-    });
-    await flush();
-
+    harness.liveStatuses.set("child-running", "running");
+    harness.liveStatuses.set("child-init", "initializing");
+    harness.liveStatuses.set("child-error", "error");
     await invoke("agent.archive.after", {
       agent: hookAgent("parent"),
       archivedAt: "2026-11-07T00:00:00.000Z",
     });
     expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["child-idle"]);
   });
+});
 
-  test("workspace.archive.after skips running agents reported by live ref.get()", async () => {
-    const statusById = new Map<string, string>([
-      ["a-running", "running"],
-      ["a-idle", "idle"],
-    ]);
-    harness = await buildHarness({
-      records: [
-        diskRecord("a-running", { workspaceId: "ws-1" }),
-        diskRecord("a-idle", { workspaceId: "ws-1" }),
-      ],
+describe("exposed unified safe archive (reconciler injection contract)", () => {
+  test("archiveAgentSafely archives idle and reports skipped reasons otherwise", async () => {
+    harness = await buildHarness({ records: [diskRecord("a-idle"), diskRecord("a-running")] });
+    harness.liveStatuses.set("a-running", "running");
+    expect(await harness.handle.archiveAgentSafely(harness.api, "a-idle")).toEqual({
+      status: "archived",
     });
-    const fakePaseo = {
-      agents: {
-        ref: (id: string) => ({
-          get: async () => ({ id, status: statusById.get(id) ?? "idle" }),
-          archive: () => harness.archive(id),
-        }),
-      },
-    };
-    await harness.handlers.get("workspace.archive.after")!(
-      { workspace: { id: "ws-1", archivedAt: "2026-11-07" } } as never,
-      { paseo: fakePaseo as unknown as PaseoApi },
-    );
+    const skipped = await harness.handle.archiveAgentSafely(harness.api, "a-running");
+    expect(skipped.status).toBe("skipped");
+    if (skipped.status === "skipped") expect(skipped.reason).toContain("running");
     expect(harness.archive.mock.calls.map((call) => call[0])).toEqual(["a-idle"]);
   });
 });
 
-describe("deletion observation and retries", () => {
-  test("agent_update remove deletes the native session through the adapter", async () => {
+describe("deletion observation never hard-deletes in the background (P3)", () => {
+  test("agent_update remove only marks the ledger pending_retry", async () => {
     const dsh = makeAdapter("dsh");
     harness = await buildHarness({ records: [diskRecord("agent-1")], adapters: [dsh] });
     harness.updateObserver.current!({
@@ -482,14 +660,31 @@ describe("deletion observation and retries", () => {
       payload: { kind: "remove", agentId: "agent-1" },
     });
     await flush(150);
-    expect(dsh.deleteNative).toHaveBeenCalledTimes(1);
+    expect(dsh.deleteNative).not.toHaveBeenCalled();
     expect(harness.ledger.get("agent-1")).toMatchObject({
-      nativeSyncState: "hard_deleted",
+      nativeSyncState: "pending_retry",
       deletedAt: expect.any(String),
+      lastError: null,
     });
   });
 
-  test("shared native sessions are never deleted; unknown agents are ignored", async () => {
+  test("hard_deleted entries ignore repeated agent_deleted signals", async () => {
+    const dsh = makeAdapter("dsh");
+    harness = await buildHarness({ records: [diskRecord("agent-1")], adapters: [dsh] });
+    await harness.ledger.patch("agent-1", {
+      deletedAt: "2026-11-07T00:00:00.000Z",
+      nativeSyncState: "hard_deleted",
+    });
+    harness.updateObserver.current!({
+      type: "agent_update",
+      payload: { kind: "remove", agentId: "agent-1" },
+    });
+    await flush(150);
+    expect(dsh.deleteNative).not.toHaveBeenCalled();
+    expect(harness.ledger.get("agent-1")?.deletedAt).toBe("2026-11-07T00:00:00.000Z");
+  });
+
+  test("unknown agents are ignored and shared sessions are never touched", async () => {
     const dsh = makeAdapter("dsh");
     harness = await buildHarness({
       records: [
@@ -511,159 +706,12 @@ describe("deletion observation and retries", () => {
     expect(harness.ledger.get("agent-1")?.deletedAt).toBeTruthy();
     expect(harness.ledger.get("external-vscode-session")).toBeUndefined();
   });
-
-  test("failed deletions retry with 5s/15s/60s backoff and stop after 3 retries", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    const deleteNative = vi.fn(async () => {
-      throw new Error("process lock held");
-    });
-    const dsh = makeAdapter("dsh", { deleteNative });
-    harness = await buildHarness({
-      records: [diskRecord("agent-1")],
-      adapters: [dsh],
-      fakeTimers: true,
-    });
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: { kind: "remove", agentId: "agent-1" },
-    });
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(1);
-    expect(harness.ledger.get("agent-1")).toMatchObject({
-      nativeSyncState: "pending_retry",
-      retryCount: 1,
-    });
-    await vi.advanceTimersByTimeAsync(5_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(15_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(3);
-    await vi.advanceTimersByTimeAsync(60_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(4);
-    expect(harness.ledger.get("agent-1")).toMatchObject({
-      nativeSyncState: "pending_retry",
-      retryCount: 3,
-      lastError: "process lock held",
-    });
-    await vi.advanceTimersByTimeAsync(300_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(4);
-  });
-
-  test("pending retries survive a restart and resume from the ledger", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    const deleteNative = vi.fn(async (_target: unknown) => "deleted" as const);
-    const dsh = makeAdapter("dsh", { deleteNative });
-    harness = await buildHarness({ adapters: [dsh], fakeTimers: true });
-    await harness.ledger.upsertFromRecord(diskRecord("agent-restart"));
-    await harness.ledger.patch("agent-restart", {
-      deletedAt: "2026-11-07T00:00:00.000Z",
-      nativeSyncState: "pending_retry",
-      retryCount: 1,
-      lastError: "lock",
-    });
-    harness.dispose();
-    await flush();
-    // Restart: a fresh guard over the same ledger file recovers the retry.
-    const revived = await buildHarness({ adapters: [dsh], fakeTimers: true, deps: { ledger: harness.ledger } });
-    harness = revived;
-    await vi.advanceTimersByTimeAsync(15_000);
-    await flush(150);
-    expect(deleteNative).toHaveBeenCalled();
-    expect(harness.ledger.get("agent-restart")?.nativeSyncState).toBe("hard_deleted");
-  });
 });
 
-describe("deletion idempotency and retry exhaustion", () => {
-  test("hard_deleted entries ignore repeated agent_deleted signals", async () => {
-    const dsh = makeAdapter("dsh");
-    harness = await buildHarness({ records: [diskRecord("agent-1")], adapters: [dsh] });
-    await harness.ledger.patch("agent-1", {
-      deletedAt: "2026-11-07T00:00:00.000Z",
-      nativeSyncState: "hard_deleted",
-    });
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: { kind: "remove", agentId: "agent-1" },
-    });
-    await flush(150);
-    expect(dsh.deleteNative).not.toHaveBeenCalled();
-  });
-
-  test("concurrent deletion signals delete the native session only once", async () => {
-    let release!: () => void;
-    const gate = new Promise<"deleted">((resolve) => {
-      release = () => resolve("deleted");
-    });
-    const deleteNative = vi.fn((_target: unknown) => gate);
-    const dsh = makeAdapter("dsh", { deleteNative });
-    harness = await buildHarness({ records: [diskRecord("agent-1")], adapters: [dsh] });
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: { kind: "remove", agentId: "agent-1" },
-    });
-    await flush(80);
-    harness.updateObserver.current!({
-      type: "agent_update",
-      payload: { kind: "remove", agentId: "agent-1" },
-    });
-    await flush(80);
-    expect(deleteNative).toHaveBeenCalledTimes(1);
-    release();
-    await flush(150);
-    expect(harness.ledger.get("agent-1")?.nativeSyncState).toBe("hard_deleted");
-  });
-
-  test("reconcile resumes partial retries with recorded progress and never restarts exhausted ones", async () => {
+describe("low-frequency reconciliation only calibrates the ledger (P3)", () => {
+  test("timer ticks never call deleteNative or ephemeral scans, even for pending retries", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    const deleteNative = vi.fn(async (_target: unknown) => {
-      throw new Error("locked");
-    });
-    const dsh = makeAdapter("dsh", { deleteNative });
-    harness = await buildHarness({
-      adapters: [dsh],
-      fakeTimers: true,
-      deps: { reconcileIntervalMs: 60_000 },
-    });
-    // Seed after startup so the startup recovery loop does not schedule it.
-    await harness.ledger.upsertFromRecord(diskRecord("agent-x"));
-    await harness.ledger.patch("agent-x", {
-      deletedAt: "2026-11-07T00:00:00.000Z",
-      nativeSyncState: "pending_retry",
-      retryCount: 1,
-      lastError: "locked",
-    });
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(1);
-    expect(harness.ledger.get("agent-x")?.retryCount).toBe(2);
-
-    await vi.advanceTimersByTimeAsync(15_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(2);
-
-    await vi.advanceTimersByTimeAsync(60_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(3);
-    expect(harness.ledger.get("agent-x")).toMatchObject({
-      nativeSyncState: "pending_retry",
-      retryCount: 3,
-    });
-
-    // Further reconciliation ticks must skip the exhausted entry.
-    await vi.advanceTimersByTimeAsync(240_000);
-    await flush(120);
-    expect(deleteNative).toHaveBeenCalledTimes(3);
-  });
-});
-
-describe("low-frequency reconciliation", () => {
-  test("auto-cleans strictly identified Devin shells by default and respects the switch", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    const deleteNative = vi.fn(async (_target: unknown) => "deleted" as const);
+    const deleteNative = vi.fn(async () => "deleted" as const);
     const scanEphemeralOrphans = vi.fn(async () => [
       { provider: "devin", nativeSessionId: "title-shell-1", reason: "title_generation_session", detail: null },
     ]);
@@ -672,40 +720,38 @@ describe("low-frequency reconciliation", () => {
       scanEphemeralOrphans,
       deleteNative,
     });
-    harness = await buildHarness({ adapters: [devin], fakeTimers: true, deps: { reconcileIntervalMs: 60_000 } });
-    await vi.advanceTimersByTimeAsync(60_000);
-    await flush(150);
-    expect(scanEphemeralOrphans).toHaveBeenCalled();
-    expect(deleteNative).toHaveBeenCalledTimes(1);
-    expect(deleteNative.mock.calls[0]![0]).toMatchObject({ nativeSessionId: "title-shell-1" });
-    harness.dispose();
-    await flush(50);
-
-    const off = await buildHarness({
-      adapters: [devin],
-      fakeTimers: true,
-      deps: { reconcileIntervalMs: 60_000, autoCleanDevinEphemeral: false },
+    const dsh = makeAdapter("dsh", { deleteNative });
+    harness = await buildHarness({
+      adapters: [devin, dsh],
+      deps: { reconcileIntervalMs: 60_000 },
     });
-    harness = off;
-    deleteNative.mockClear();
-    scanEphemeralOrphans.mockClear();
-    await vi.advanceTimersByTimeAsync(120_000);
-    await flush(150);
-    expect(scanEphemeralOrphans).not.toHaveBeenCalled();
+    await harness.ledger.upsertFromRecord(diskRecord("agent-x"));
+    await harness.ledger.patch("agent-x", {
+      deletedAt: "2026-11-07T00:00:00.000Z",
+      nativeSyncState: "pending_retry",
+      retryCount: 1,
+      lastError: "locked",
+    });
+
+    for (let tick = 0; tick < 5; tick += 1) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await flush(80);
+    }
     expect(deleteNative).not.toHaveBeenCalled();
+    expect(scanEphemeralOrphans).not.toHaveBeenCalled();
+    expect(harness.ledger.get("agent-x")).toMatchObject({
+      nativeSyncState: "pending_retry",
+      deletedAt: "2026-11-07T00:00:00.000Z",
+    });
   });
 
-  test("reconciliation skips native deletion while another live record shares the session", async () => {
+  test("reconciliation still calibrates the ledger from disk", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    const dsh = makeAdapter("dsh");
-    const records = [diskRecord("agent-sharer", { persistence: { provider: "dsh", sessionId: "native-shared" } })];
-    harness = await buildHarness({ records, adapters: [dsh], fakeTimers: true, deps: { reconcileIntervalMs: 60_000 } });
-    await harness.ledger.upsertFromRecord(diskRecord("agent-vanished", { persistence: { provider: "dsh", sessionId: "native-shared" } }));
-    // agent-vanished is absent from disk; agent-sharer still owns the native id.
+    harness = await buildHarness({ deps: { reconcileIntervalMs: 60_000 } });
+    harness.records.push(diskRecord("agent-new-on-disk"));
     await vi.advanceTimersByTimeAsync(60_000);
-    await flush(150);
-    expect(dsh.deleteNative).not.toHaveBeenCalled();
-    expect(harness.ledger.get("agent-vanished")?.deletedAt).toBeTruthy();
+    await flush(120);
+    expect(harness.ledger.get("agent-new-on-disk")).toBeTruthy();
   });
 });
 
@@ -717,7 +763,7 @@ describe("dispose", () => {
       capabilities: { softArchive: false, hardDelete: true, detectEphemeral: true },
       scanEphemeralOrphans,
     });
-    harness = await buildHarness({ adapters: [devin], fakeTimers: true, deps: { reconcileIntervalMs: 60_000 } });
+    harness = await buildHarness({ adapters: [devin], deps: { reconcileIntervalMs: 60_000 } });
     harness.dispose();
     await flush(50);
     expect(harness.observationDispose).toHaveBeenCalled();

@@ -45,6 +45,14 @@ function fixture(t, options = {}) {
       fr: { name: 'Exemple' },
     },
   });
+  if (options.versionTs) {
+    mkdirSync(join(cwd, 'shared'), { recursive: true });
+    writeFileSync(
+      join(cwd, 'shared', 'version.ts'),
+      '/** Single authoritative plugin version for client surfaces. */\nexport const PLUGIN_VERSION = "0.2.3";\n',
+      'utf8',
+    );
+  }
   git('add', '.');
   git('commit', '-qm', 'Initial fixture');
   const before = git('rev-parse', 'HEAD');
@@ -142,4 +150,43 @@ test('rolls back metadata and leaves both refs unchanged if Git rejects publishi
   unchanged();
   assert.equal(read('package.json').version, '0.2.3');
   assert.equal(read('package-lock.json').packages[''].version, '0.2.3');
+});
+
+test('synchronizes shared/version.ts atomically and stays idempotent on re-runs', (t) => {
+  const { cwd, git, read, run } = fixture(t, { versionTs: true });
+  const readVersionTs = () => readFileSync(join(cwd, 'shared', 'version.ts'), 'utf8');
+  const first = run('v0.2.4');
+  assert.equal(first.status, 0, first.stderr);
+  const commit = git('rev-parse', 'HEAD');
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(read('package-lock.json').version, '0.2.4');
+  assert.equal(read('paseo-plugin.json').description, 'v0.2.4 · Root description');
+  // shared/version.ts is updated as plain UTF-8 text, keeping surrounding code.
+  const versionTs = readVersionTs();
+  assert.match(versionTs, /export const PLUGIN_VERSION = "0\.2\.4";/);
+  assert.match(versionTs, /Single authoritative plugin version/);
+  // shared/version.test.ts constraints: equal to package.json, stable semver.
+  const declared = versionTs.match(/export const PLUGIN_VERSION = "([^"]+)";/)[1];
+  assert.equal(declared, read('package.json').version);
+  assert.match(declared, /^\d+\.\d+\.\d+$/);
+  // Re-running the same version is a no-op with the text file in the tree.
+  const again = run('0.2.4');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already released/);
+  assert.equal(git('rev-parse', 'HEAD'), commit);
+  // A subsequent release keeps all three copies in sync again.
+  const next = run('0.2.5');
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(read('package.json').version, '0.2.5');
+  assert.match(readVersionTs(), /export const PLUGIN_VERSION = "0\.2\.5";/);
+  assert.equal(read('paseo-plugin.json').description, 'v0.2.5 · Root description');
+});
+
+test('repositories without shared/version.ts keep the original release behavior', (t) => {
+  const { git, read, run } = fixture(t);
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.doesNotMatch(git('ls-tree', '--name-only', 'HEAD'), /shared\/version\.ts/);
 });

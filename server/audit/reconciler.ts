@@ -10,29 +10,84 @@ import { extractNativeSessionId } from "../adapters/extract";
 import { allAdapters, getAdapter as registryGetAdapter } from "../adapters/registry";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
+import type { SafeArchiveOutcome } from "../guard/lifecycle-guard";
 import type { LedgerStore } from "../ledger/store";
 import {
-  readAgentRecords,
-  readWorkspaceRecords,
+  readAgentRecordsWithDiagnostics,
+  readWorkspaceRecordsWithDiagnostics,
   resolvePaseoHome,
+  type AgentRecordsDiagnostics,
   type PaseoWorkspaceRecord,
+  type WorkspaceRecordsDiagnostics,
 } from "../storage";
+import {
+  appendDeletionAuditEntry,
+  type DeletionAuditEntry,
+} from "./audit-log";
 
 export interface AuditDependencies {
   ledger: LedgerStore;
+  /** Legacy plain readers; wrapped into diagnostics without skip information. */
   readAgentRecords?: (home?: string) => Promise<ArchivedAgentRecord[]>;
   readWorkspaceRecords?: (home?: string) => Promise<PaseoWorkspaceRecord[]>;
+  /** Preferred diagnostics readers (P2/G3). */
+  readAgentRecordsWithDiagnostics?: (home?: string) => Promise<AgentRecordsDiagnostics>;
+  readWorkspaceRecordsWithDiagnostics?: (home?: string) => Promise<WorkspaceRecordsDiagnostics>;
   getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
   adapters?: readonly ProviderLifecycleAdapter[];
   paseoHome?: string;
   env?: NodeJS.ProcessEnv;
   /** Provider storage root override for tests. */
   home?: string;
-  /** Archiving a Paseo agent; supplied from the RPC context's paseo API. */
-  archiveAgent?: (agentId: string) => Promise<void>;
+  /**
+   * Guarded archiving supplied by `index.server.ts` from the lifecycle guard's
+   * unified safety contract (`archiveAgentSafely`: refresh + status guard +
+   * descendant protection). A bare `ref.archive()` must never be injected.
+   */
+  archiveAgent?: (agentId: string) => Promise<SafeArchiveOutcome>;
   /** Calibrate the ledger from disk (writes the plugin's own ledger only). */
   calibrateLedger?: boolean;
   now?: () => Date;
+  /** Audit sink override for tests; defaults to the persistent audit log. */
+  appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
+}
+
+const HARD_DELETE_CONFIRM_ERROR =
+  "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation";
+
+function resolveAgentReader(
+  dependencies: AuditDependencies,
+): (home?: string) => Promise<AgentRecordsDiagnostics> {
+  if (dependencies.readAgentRecordsWithDiagnostics) {
+    return dependencies.readAgentRecordsWithDiagnostics;
+  }
+  const plain = dependencies.readAgentRecords;
+  if (plain) {
+    return async (home) => ({
+      records: await plain(home),
+      directoryMissing: false,
+      unreadableFiles: [],
+      skippedCount: 0,
+    });
+  }
+  return readAgentRecordsWithDiagnostics;
+}
+
+function resolveWorkspaceReader(
+  dependencies: AuditDependencies,
+): (home?: string) => Promise<WorkspaceRecordsDiagnostics> {
+  if (dependencies.readWorkspaceRecordsWithDiagnostics) {
+    return dependencies.readWorkspaceRecordsWithDiagnostics;
+  }
+  const plain = dependencies.readWorkspaceRecords;
+  if (plain) {
+    return async (home) => ({
+      records: await plain(home),
+      fileMissing: false,
+      readError: null,
+    });
+  }
+  return readWorkspaceRecordsWithDiagnostics;
 }
 
 /**
@@ -42,23 +97,52 @@ export interface AuditDependencies {
  *    provider has not archived the native session;
  * 3. ephemeralOrphans — strictly-identified ownerless provider shells;
  * 4. pendingDeleteRetries — ledger entries whose native deletion still retries.
+ *
+ * G3: corrupt/skipped reads and adapter scan failures are formatted into
+ * `warnings` and returned to the UI instead of being silently swallowed.
  */
 export async function runConsistencyAudit(
   dependencies: AuditDependencies,
 ): Promise<ConsistencyAuditReport> {
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
-  const readRecords = dependencies.readAgentRecords ?? readAgentRecords;
-  const readWorkspaces = dependencies.readWorkspaceRecords ?? readWorkspaceRecords;
+  const readAgentDiag = resolveAgentReader(dependencies);
+  const readWorkspaceDiag = resolveWorkspaceReader(dependencies);
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const adapters = dependencies.adapters ?? allAdapters;
   const now = dependencies.now ?? (() => new Date());
+  const warnings: string[] = [];
 
-  const records = await readRecords(paseoHome);
-  const workspaces = await readWorkspaces(paseoHome);
-  if (dependencies.calibrateLedger !== false) {
-    await dependencies.ledger.syncFromDisk();
-  } else {
-    await dependencies.ledger.load();
+  const agentDiagnostics = await readAgentDiag(paseoHome);
+  if (agentDiagnostics.directoryMissing) {
+    warnings.push(
+      `Paseo agents directory missing under ${paseoHome}; audit results may be incomplete`,
+    );
+  }
+  if (agentDiagnostics.skippedCount > 0) {
+    warnings.push(
+      `Skipped ${agentDiagnostics.skippedCount} unreadable agent record(s): ${agentDiagnostics.unreadableFiles.join(", ")}`,
+    );
+  }
+  const records = agentDiagnostics.records;
+
+  const workspaceDiagnostics = await readWorkspaceDiag(paseoHome);
+  if (workspaceDiagnostics.readError) {
+    warnings.push(`workspaces.json read failed: ${workspaceDiagnostics.readError}`);
+  } else if (workspaceDiagnostics.fileMissing) {
+    warnings.push(
+      `workspaces.json missing under ${paseoHome}; workspace membership cannot be verified`,
+    );
+  }
+  const workspaces = workspaceDiagnostics.records;
+
+  try {
+    if (dependencies.calibrateLedger !== false) {
+      await dependencies.ledger.syncFromDisk();
+    } else {
+      await dependencies.ledger.load();
+    }
+  } catch (error) {
+    warnings.push(`ledger calibration failed: ${errorMessage(error, "unknown error")}`);
   }
 
   const workspaceById = new Map(workspaces.map((workspace) => [workspace.workspaceId, workspace]));
@@ -100,7 +184,10 @@ export async function runConsistencyAudit(
           env: dependencies.env,
           home: dependencies.home,
         });
-      } catch {
+      } catch (error) {
+        warnings.push(
+          `provider "${adapter.id}" native archive listing failed: ${errorMessage(error, "unknown error")}`,
+        );
         archivedIds = new Set<string>();
       }
       archivedIdsCache.set(adapter.id, archivedIds);
@@ -129,8 +216,12 @@ export async function runConsistencyAudit(
         home: dependencies.home,
       });
       ephemeralOrphans.push(...items);
-    } catch {
-      // A provider scan must never break the whole audit.
+    } catch (error) {
+      // A provider scan must never break the whole audit, but it must be
+      // visible to the user (G3).
+      warnings.push(
+        `provider "${adapter.id}" ephemeral scan failed: ${errorMessage(error, "unknown error")}`,
+      );
     }
   }
 
@@ -157,24 +248,50 @@ export async function runConsistencyAudit(
     unsyncedNativeArchives,
     ephemeralOrphans,
     pendingDeleteRetries,
+    warnings,
   };
 }
 
 /**
  * Safe, idempotent repair per selected category. `dryRun: true` only reports
  * the planned actions and performs no Paseo/provider mutations.
+ *
+ * P4: irreversible categories (`ephemeralOrphans`, `pendingDeleteRetries`)
+ * refuse to execute without a non-empty `confirmTargetIds`, only delete
+ * explicitly confirmed targets, and append every execution to the persistent
+ * audit log. P5: orphan archiving goes through the injected unified safety
+ * guard, which skips running/initializing/error/unknown sessions and parents
+ * with active descendants.
  */
 export async function runConsistencyRepair(
-  input: { categories: AuditCategory[]; dryRun: boolean },
+  input: { categories: AuditCategory[]; dryRun: boolean; confirmTargetIds?: string[] },
   dependencies: AuditDependencies,
 ): Promise<ConsistencyRepairReport> {
   const report = await runConsistencyAudit(
     input.dryRun ? { ...dependencies, calibrateLedger: false } : dependencies,
   );
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
-  const readRecords = dependencies.readAgentRecords ?? readAgentRecords;
+  const readRecords = resolveAgentReader(dependencies);
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
+  const now = dependencies.now ?? (() => new Date());
   const results: RepairResult[] = [];
+
+  const confirmIds = new Set(input.confirmTargetIds ?? []);
+  const hardConfirmed = confirmIds.size > 0;
+  const appendAudit =
+    dependencies.appendAudit ??
+    ((entry: DeletionAuditEntry) => appendDeletionAuditEntry(entry, { paseoHome }));
+  const audit = async (entry: Omit<DeletionAuditEntry, "timestamp" | "source">): Promise<void> => {
+    try {
+      await appendAudit({
+        timestamp: now().toISOString(),
+        source: "consistency_repair",
+        ...entry,
+      });
+    } catch (error) {
+      console.warn("[archived-session-cleanup] audit log write failed", error);
+    }
+  };
 
   const push = (
     category: AuditCategory,
@@ -197,14 +314,18 @@ export async function runConsistencyRepair(
           continue;
         }
         try {
-          await dependencies.archiveAgent(item.agentId);
-          push(category, item.agentId, action, "repaired");
+          const outcome = await dependencies.archiveAgent(item.agentId);
+          if (outcome.status === "archived") {
+            push(category, item.agentId, action, "repaired");
+          } else {
+            push(category, item.agentId, action, "skipped", outcome.reason);
+          }
         } catch (error) {
           push(category, item.agentId, action, "failed", errorMessage(error, "Archive failed"));
         }
       }
     } else if (category === "unsyncedNativeArchives") {
-      const records = input.dryRun ? [] : await readRecords(paseoHome);
+      const records = input.dryRun ? [] : (await readRecords(paseoHome)).records;
       for (const item of report.unsyncedNativeArchives) {
         const action = "sync native soft archive";
         if (input.dryRun) {
@@ -235,6 +356,14 @@ export async function runConsistencyRepair(
           push(category, item.nativeSessionId, action, "planned");
           continue;
         }
+        if (!hardConfirmed) {
+          push(category, item.nativeSessionId, action, "failed", HARD_DELETE_CONFIRM_ERROR);
+          continue;
+        }
+        if (!confirmIds.has(item.nativeSessionId)) {
+          push(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
+          continue;
+        }
         const adapter = getAdapter(item.provider);
         if (!adapter?.capabilities.hardDelete) {
           push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
@@ -254,15 +383,48 @@ export async function runConsistencyRepair(
             },
             { env: dependencies.env, home: dependencies.home },
           );
-          push(
-            category,
-            item.nativeSessionId,
-            action,
-            result === "missing" ? "skipped" : "repaired",
-            result === "missing" ? "Already gone" : null,
-          );
+          if (result === "missing") {
+            push(category, item.nativeSessionId, action, "skipped", "Already gone");
+            await audit({
+              category,
+              targetId: item.nativeSessionId,
+              provider: item.provider,
+              nativeSessionId: item.nativeSessionId,
+              status: "missing",
+              error: null,
+            });
+          } else if (result === "unsupported") {
+            push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+            await audit({
+              category,
+              targetId: item.nativeSessionId,
+              provider: item.provider,
+              nativeSessionId: item.nativeSessionId,
+              status: "skipped",
+              error: "Provider deletion unsupported",
+            });
+          } else {
+            push(category, item.nativeSessionId, action, "repaired");
+            await audit({
+              category,
+              targetId: item.nativeSessionId,
+              provider: item.provider,
+              nativeSessionId: item.nativeSessionId,
+              status: "deleted",
+              error: null,
+            });
+          }
         } catch (error) {
-          push(category, item.nativeSessionId, action, "failed", errorMessage(error, "Deletion failed"));
+          const message = errorMessage(error, "Deletion failed");
+          push(category, item.nativeSessionId, action, "failed", message);
+          await audit({
+            category,
+            targetId: item.nativeSessionId,
+            provider: item.provider,
+            nativeSessionId: item.nativeSessionId,
+            status: "failed",
+            error: message,
+          });
         }
       }
     } else if (category === "pendingDeleteRetries") {
@@ -270,6 +432,14 @@ export async function runConsistencyRepair(
         const action = "retry native deletion";
         if (input.dryRun) {
           push(category, item.agentId, action, "planned");
+          continue;
+        }
+        if (!hardConfirmed) {
+          push(category, item.agentId, action, "failed", HARD_DELETE_CONFIRM_ERROR);
+          continue;
+        }
+        if (!confirmIds.has(item.agentId)) {
+          push(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
         const entry = dependencies.ledger.get(item.agentId);
@@ -294,12 +464,28 @@ export async function runConsistencyRepair(
           );
           if (result === "unsupported") {
             push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId: entry.nativeSessionId,
+              status: "skipped",
+              error: "Provider deletion unsupported",
+            });
           } else {
             await dependencies.ledger.patch(item.agentId, {
               nativeSyncState: "hard_deleted",
               lastError: null,
             });
             push(category, item.agentId, action, "repaired");
+            await audit({
+              category,
+              targetId: item.agentId,
+              provider: item.provider,
+              nativeSessionId: entry.nativeSessionId,
+              status: result === "missing" ? "missing" : "deleted",
+              error: null,
+            });
           }
         } catch (error) {
           const message = errorMessage(error, "Deletion failed");
@@ -308,6 +494,14 @@ export async function runConsistencyRepair(
             lastError: message,
           });
           push(category, item.agentId, action, "failed", message);
+          await audit({
+            category,
+            targetId: item.agentId,
+            provider: item.provider,
+            nativeSessionId: entry.nativeSessionId,
+            status: "failed",
+            error: message,
+          });
         }
       }
     }

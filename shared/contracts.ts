@@ -120,6 +120,8 @@ export const consistencyAuditRpc = defineRpc({
     unsyncedNativeArchives: z.array(unsyncedNativeArchiveSchema),
     ephemeralOrphans: z.array(ephemeralOrphanItemSchema),
     pendingDeleteRetries: z.array(pendingDeleteRetrySchema),
+    /** Read/scan problems surfaced to the UI instead of being swallowed (G3). */
+    warnings: z.array(z.string()).default([]),
   }),
 });
 
@@ -135,7 +137,13 @@ export const consistencyRepairRpc = defineRpc({
   name: "archived-cleanup.repair",
   input: z.object({
     categories: z.array(auditCategorySchema).min(1),
-    dryRun: z.boolean(),
+    dryRun: z.boolean().default(true),
+    /**
+     * P4 hard-delete gate: required (non-empty) when executing irreversible
+     * categories (`ephemeralOrphans`, `pendingDeleteRetries`) with
+     * `dryRun: false`. Only targetIds in this set may be deleted.
+     */
+    confirmTargetIds: z.array(z.string()).optional(),
   }),
   output: z.object({
     dryRun: z.boolean(),

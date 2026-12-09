@@ -7,6 +7,8 @@ const DEV = 'refs/heads/dev';
 const PACKAGE = 'package.json';
 const MANIFEST = 'paseo-plugin.json';
 const LOCK = 'package-lock.json';
+const VERSION_TS = 'shared/version.ts';
+const VERSION_TS_PATTERN = /export const PLUGIN_VERSION = "[^"]*";/;
 const stableVersion = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
 const oldPrefix = /^(?:v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\s*·\s*)+/i;
 const bumps = ['major', 'minor', 'patch'];
@@ -97,6 +99,15 @@ function prepareMetadata(base, input) {
     }
     edits.push([LOCK, lock]);
   }
+  if (git(['ls-tree', '--name-only', base, '--', VERSION_TS]) === VERSION_TS) {
+    // Plain-text UTF-8 source file: keep everything except the version literal.
+    const source = git(['cat-file', 'blob', base + ':' + VERSION_TS]).replace(/^\uFEFF/, '');
+    if (!VERSION_TS_PATTERN.test(source)) {
+      throw new Error(VERSION_TS + ' must declare export const PLUGIN_VERSION = "X.Y.Z";');
+    }
+    const updated = source.replace(VERSION_TS_PATTERN, 'export const PLUGIN_VERSION = "' + version + '";');
+    edits.push([VERSION_TS, updated.endsWith('\n') ? updated : updated + '\n']);
+  }
   return { version, current, edits };
 }
 
@@ -110,7 +121,10 @@ function createTree(base, edits) {
     for (const [file, value] of edits) {
       const mode = git(['ls-tree', base, '--', file]).split(' ')[0];
       if (mode !== '100644' && mode !== '100755') throw new Error('Expected a tracked regular file: ' + file);
-      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input: formatJson(value) });
+      // String values are plain-text UTF-8 files (e.g. shared/version.ts);
+      // only JSON documents go through formatJson.
+      const content = typeof value === 'string' ? value : formatJson(value);
+      const blob = git(['hash-object', '-w', '--stdin', '--path=' + file], { input: content });
       git(['update-index', '--cacheinfo', mode + ',' + blob + ',' + file], { env });
     }
     return git(['write-tree'], { env });
@@ -166,8 +180,13 @@ function release(input) {
   const tagRef = 'refs/tags/' + tag;
   const [existingType, , existingCommit] = tagFields(tagRef);
   if (existingType) {
-    const metadataMatches = edits.every(([name, value]) =>
-      JSON.stringify(readJson(base, name)) === JSON.stringify(value));
+    const metadataMatches = edits.every(([name, value]) => {
+      if (name === VERSION_TS) {
+        // git() trims trailing newlines; compare the plain text on equal terms.
+        return git(['cat-file', 'blob', base + ':' + name]).replace(/^\uFEFF/, '') === String(value).trimEnd();
+      }
+      return JSON.stringify(readJson(base, name)) === JSON.stringify(value);
+    });
     if (current === version && metadataMatches && existingType === 'tag' && existingCommit === base) {
       console.log(tag + ' already released at ' + base + ' (no changes)');
       return;

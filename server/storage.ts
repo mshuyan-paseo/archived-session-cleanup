@@ -8,16 +8,53 @@ export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
 }
 
-export async function readAgentRecords(home = resolvePaseoHome()): Promise<ArchivedAgentRecord[]> {
+/**
+ * Diagnostics for an agent-record scan (P2): callers must be able to tell a
+ * missing directory, skipped unreadable/invalid files and a clean read apart,
+ * so a partial read is never mistaken for "these sessions no longer exist".
+ */
+export interface AgentRecordsDiagnostics {
+  records: ArchivedAgentRecord[];
+  /** The `agents/` directory does not exist (ENOENT). */
+  directoryMissing: boolean;
+  /** Files that failed to read/parse or failed the record shape check. */
+  unreadableFiles: string[];
+  /** Number of skipped files (parse failures + invalid shapes). */
+  skippedCount: number;
+}
+
+export async function readAgentRecordsWithDiagnostics(
+  home = resolvePaseoHome(),
+): Promise<AgentRecordsDiagnostics> {
   const agentsDir = path.join(home, "agents");
-  const files = await collectJsonFiles(agentsDir);
-  const records: ArchivedAgentRecord[] = [];
+  const diagnostics: AgentRecordsDiagnostics = {
+    records: [],
+    directoryMissing: false,
+    unreadableFiles: [],
+    skippedCount: 0,
+  };
+
+  let files: string[];
+  try {
+    files = await collectJsonFiles(agentsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      diagnostics.directoryMissing = true;
+      return diagnostics;
+    }
+    throw error;
+  }
 
   for (const file of files) {
     try {
       const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<ArchivedAgentRecord>;
-      if (!isArchivedAgentRecord(parsed)) continue;
-      records.push({
+      if (!isArchivedAgentRecord(parsed)) {
+        diagnostics.unreadableFiles.push(file);
+        diagnostics.skippedCount += 1;
+        console.warn(`[archived-session-cleanup] Skipping invalid agent record ${file}`);
+        continue;
+      }
+      diagnostics.records.push({
         id: parsed.id,
         provider: parsed.provider,
         cwd: parsed.cwd,
@@ -33,22 +70,23 @@ export async function readAgentRecords(home = resolvePaseoHome()): Promise<Archi
         background: parsed.background === true,
       });
     } catch (error) {
+      diagnostics.unreadableFiles.push(file);
+      diagnostics.skippedCount += 1;
       console.warn(`[archived-session-cleanup] Skipping unreadable agent record ${file}`, error);
     }
   }
 
-  return records;
+  return diagnostics;
+}
+
+/** Compatibility export: records only, for callers that do not need diagnostics. */
+export async function readAgentRecords(home = resolvePaseoHome()): Promise<ArchivedAgentRecord[]> {
+  return (await readAgentRecordsWithDiagnostics(home)).records;
 }
 
 async function collectJsonFiles(directory: string): Promise<string[]> {
-  let entries;
-  try {
-    entries = await readdir(directory, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-
+  // ENOENT propagates so the diagnostics reader can report a missing root.
+  const entries = await readdir(directory, { withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
     const target = path.join(directory, entry.name);
@@ -76,18 +114,41 @@ export interface PaseoWorkspaceRecord {
   metadata: Record<string, unknown> | null;
 }
 
-/** Reads `projects/workspaces.json`; missing or unreadable storage yields []. */
-export async function readWorkspaceRecords(home = resolvePaseoHome()): Promise<PaseoWorkspaceRecord[]> {
-  let parsed: unknown;
+/** Diagnostics for the workspace store read (G3). */
+export interface WorkspaceRecordsDiagnostics {
+  records: PaseoWorkspaceRecord[];
+  /** `projects/workspaces.json` does not exist (ENOENT). */
+  fileMissing: boolean;
+  /** Non-ENOENT read/parse/shape failure description; null on success. */
+  readError: string | null;
+}
+
+export async function readWorkspaceRecordsWithDiagnostics(
+  home = resolvePaseoHome(),
+): Promise<WorkspaceRecordsDiagnostics> {
+  let raw: string;
   try {
-    parsed = JSON.parse(await readFile(path.join(home, "projects", "workspaces.json"), "utf8"));
+    raw = await readFile(path.join(home, "projects", "workspaces.json"), "utf8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return [];
-    console.warn("[archived-session-cleanup] Skipping unreadable workspaces.json", error);
-    return [];
+    if (code === "ENOENT") {
+      return { records: [], fileMissing: true, readError: null };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[archived-session-cleanup] Could not read workspaces.json", error);
+    return { records: [], fileMissing: false, readError: message };
   }
-  if (!Array.isArray(parsed)) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[archived-session-cleanup] Could not parse workspaces.json", error);
+    return { records: [], fileMissing: false, readError: message };
+  }
+  if (!Array.isArray(parsed)) {
+    return { records: [], fileMissing: false, readError: "workspaces.json is not an array" };
+  }
   const records: PaseoWorkspaceRecord[] = [];
   for (const entry of parsed) {
     if (!entry || typeof entry !== "object") continue;
@@ -103,5 +164,10 @@ export async function readWorkspaceRecords(home = resolvePaseoHome()): Promise<P
           : null,
     });
   }
-  return records;
+  return { records, fileMissing: false, readError: null };
+}
+
+/** Compatibility export: reads `projects/workspaces.json`; failures yield []. */
+export async function readWorkspaceRecords(home = resolvePaseoHome()): Promise<PaseoWorkspaceRecord[]> {
+  return (await readWorkspaceRecordsWithDiagnostics(home)).records;
 }

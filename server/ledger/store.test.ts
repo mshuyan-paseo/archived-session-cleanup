@@ -245,7 +245,7 @@ describe("patch", () => {
 });
 
 describe("syncFromDisk", () => {
-  test("reads disk fixtures, caches workspaces, and marks vanished records deleted", async () => {
+  test("reads disk fixtures, caches workspaces, and never marks vanished records deleted (P2)", async () => {
     const home = await makeTempDir("paseo-ledger-sync-");
     try {
       const agentsDir = path.join(home, "agents", "ws-1");
@@ -289,15 +289,108 @@ describe("syncFromDisk", () => {
       expect(store.getWorkspace("ws-1")?.archivedAt).toBe("2025-12-01T00:00:00.000Z");
       expect(store.getWorkspace("ws-2")?.background).toBe(true);
 
-      // Remove the agent record, then sync again: it must be soft-marked deleted.
+      // Remove the agent record, then sync again: disk disappearance is NOT
+      // deletion evidence; the entry must stay untouched (P2).
       await rm(path.join(agentsDir, "a.json"));
       const second = await store.syncFromDisk();
       expect(second.added).toBe(0);
       expect(second.updated).toBe(0);
-      expect(second.removed).toBe(1);
-      expect(store.get("agent-a")?.deletedAt).not.toBeNull();
+      expect(second.removed).toBe(0);
+      expect(store.get("agent-a")?.deletedAt).toBeNull();
+      expect(store.get("agent-a")?.nativeSyncState).toBe("active");
     } finally {
       await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("a corrupt single file is skipped with a warning and never marks entries deleted (P2)", async () => {
+    const home = await makeTempDir("paseo-ledger-corrupt-file-");
+    try {
+      const agentsDir = path.join(home, "agents");
+      await mkdir(agentsDir, { recursive: true });
+      await writeFile(
+        path.join(agentsDir, "good.json"),
+        JSON.stringify({ id: "agent-good", provider: "codex", cwd: "/w", archivedAt: null }),
+        "utf8",
+      );
+      await writeFile(path.join(agentsDir, "bad.json"), "{corrupt json", "utf8");
+
+      const store = createLedgerStore({ filePath: path.join(home, "ledger.json"), paseoHome: home });
+      await store.load();
+      // Pre-existing ledger knowledge about the agent whose file is corrupt.
+      await store.upsertFromRecord(makeRecord("agent-bad", { persistence: { provider: "codex", sessionId: "s-bad" } }));
+
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await store.syncFromDisk();
+      expect(result.added).toBe(1);
+      expect(result.removed).toBe(0);
+      expect(store.get("agent-good")).toBeTruthy();
+      expect(store.get("agent-bad")?.deletedAt).toBeNull();
+      expect(store.get("agent-bad")?.nativeSessionId).toBe("s-bad");
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("unreadable agent record"))).toBe(true);
+      warn.mockRestore();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("a missing agents directory keeps every ledger entry and warns (P2)", async () => {
+    const home = await makeTempDir("paseo-ledger-missing-dir-");
+    try {
+      const store = createLedgerStore({ filePath: path.join(home, "ledger.json"), paseoHome: home });
+      await store.load();
+      await store.upsertFromRecord(makeRecord("agent-1", { persistence: { provider: "codex", sessionId: "s1" } }));
+
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await store.syncFromDisk();
+      expect(result).toEqual({ added: 0, updated: 0, removed: 0 });
+      expect(store.get("agent-1")?.deletedAt).toBeNull();
+      expect(store.get("agent-1")?.nativeSessionId).toBe("s1");
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("agents directory missing"))).toBe(true);
+      warn.mockRestore();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("an empty agents directory keeps every ledger entry (P2)", async () => {
+    const home = await makeTempDir("paseo-ledger-empty-dir-");
+    try {
+      await mkdir(path.join(home, "agents"), { recursive: true });
+      const store = createLedgerStore({ filePath: path.join(home, "ledger.json"), paseoHome: home });
+      await store.load();
+      await store.upsertFromRecord(makeRecord("agent-1"));
+      const result = await store.syncFromDisk();
+      expect(result.removed).toBe(0);
+      expect(store.get("agent-1")?.deletedAt).toBeNull();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("diagnostics reader skip counts warn and preserve entries (P2)", async () => {
+    const dir = await makeTempDir("paseo-ledger-diag-");
+    try {
+      const store = createLedgerStore({
+        filePath: path.join(dir, "ledger.json"),
+        paseoHome: dir,
+        readAgentRecordsWithDiagnostics: async () => ({
+          records: [],
+          directoryMissing: false,
+          unreadableFiles: [path.join(dir, "agents", "x.json")],
+          skippedCount: 1,
+        }),
+      });
+      await store.load();
+      await store.upsertFromRecord(makeRecord("agent-1"));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await store.syncFromDisk();
+      expect(result.removed).toBe(0);
+      expect(store.get("agent-1")?.deletedAt).toBeNull();
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("Skipped 1 unreadable"))).toBe(true);
+      warn.mockRestore();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 
@@ -332,33 +425,19 @@ describe("syncFromDisk", () => {
 });
 
 describe("deletedAt resurrection", () => {
-  test("upsertFromRecord resurrects a record previously marked deleted by sync", async () => {
+  test("upsertFromRecord resurrects a record explicitly marked deleted", async () => {
     const home = await makeTempDir("paseo-ledger-resurrect-");
     try {
-      const agentsDir = path.join(home, "agents", "ws-1");
-      await mkdir(agentsDir, { recursive: true });
-      const agentFile = path.join(agentsDir, "a.json");
-      await writeFile(
-        agentFile,
-        JSON.stringify({
-          id: "agent-a",
-          provider: "codex",
-          cwd: "/w",
-          archivedAt: null,
-          persistence: { provider: "codex", sessionId: "native-a" },
-        }),
-        "utf8",
-      );
-
       const store = createLedgerStore({ filePath: path.join(home, "ledger.json"), paseoHome: home });
       await store.load();
-      await store.syncFromDisk();
-      expect(store.get("agent-a")?.deletedAt).toBeNull();
-
-      // Record vanishes -> sync soft-marks it deleted.
-      await rm(agentFile);
-      const second = await store.syncFromDisk();
-      expect(second.removed).toBe(1);
+      await store.upsertFromRecord(
+        makeRecord("agent-a", { persistence: { provider: "codex", sessionId: "native-a" } }),
+      );
+      // Only an explicit cleanup RPC / agent_deleted event writes deletedAt.
+      await store.patch("agent-a", {
+        deletedAt: "2026-01-02T00:00:00.000Z",
+        nativeSyncState: "pending_retry",
+      });
       expect(store.get("agent-a")?.deletedAt).not.toBeNull();
 
       // A live record for the same id arrives via upsert -> resurrection.
@@ -372,7 +451,7 @@ describe("deletedAt resurrection", () => {
     }
   });
 
-  test("syncFromDisk resurrects a record that reappears on disk", async () => {
+  test("syncFromDisk keeps entries through disappearance and reappearance (P2)", async () => {
     const home = await makeTempDir("paseo-ledger-resync-");
     try {
       const agentsDir = path.join(home, "agents", "ws-1");
@@ -392,9 +471,10 @@ describe("deletedAt resurrection", () => {
       await store.syncFromDisk();
       await rm(agentFile);
       await store.syncFromDisk();
-      expect(store.get("agent-a")?.deletedAt).not.toBeNull();
+      // Disappearance alone never sets deletedAt.
+      expect(store.get("agent-a")?.deletedAt).toBeNull();
 
-      // Record reappears on disk -> next sync must clear deletedAt, not re-mark.
+      // Record reappears on disk -> next sync keeps it live.
       await writeFile(agentFile, recordJson, "utf8");
       const third = await store.syncFromDisk();
       expect(third.removed).toBe(0);

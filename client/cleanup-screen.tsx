@@ -50,6 +50,12 @@ const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
   pendingDeleteRetries: "删除后底层仍待重试或失败的会话",
 };
 
+/** Irreversible categories: repair requires preview + explicit confirmation. */
+const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
+  "ephemeralOrphans",
+  "pendingDeleteRetries",
+]);
+
 export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
   const list = useRpc(listArchivedSessions);
   const cleanup = useRpc(cleanupArchivedSessions);
@@ -69,6 +75,10 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
   const [auditBusy, setAuditBusy] = useState(false);
   const [repairBusyKey, setRepairBusyKey] = useState<string | null>(null);
   const [repairResults, setRepairResults] = useState<RepairResult[]>([]);
+  const [hardConfirm, setHardConfirm] = useState<{
+    category: AuditCategory;
+    targets: string[];
+  } | null>(null);
   const loadGeneration = useRef(0);
 
   const load = useCallback(async (showLoading = true) => {
@@ -277,6 +287,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
       const report = await auditRpc({});
       setAudit(report);
       setRepairResults([]);
+      setHardConfirm(null);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -310,6 +321,61 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
     },
     [repairRpc, runAudit, toast],
   );
+
+  /**
+   * P4: hard-delete categories never execute directly. The wrench button
+   * first runs a dry-run preview, then opens a confirmation block listing
+   * the planned targets; only the user's explicit confirm submits
+   * `dryRun: false` with the previewed targetIds as `confirmTargetIds`.
+   */
+  const startHardRepair = useCallback(
+    async (category: AuditCategory) => {
+      setRepairBusyKey(`${category}:fix`);
+      try {
+        const response = await repairRpc({ categories: [category], dryRun: true });
+        const targets = response.results
+          .filter((result) => result.status === "planned")
+          .map((result) => result.targetId);
+        setRepairResults(response.results);
+        if (targets.length === 0) {
+          toast.show("没有需要清理的项目", { variant: "success" });
+          return;
+        }
+        setHardConfirm({ category, targets });
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setRepairBusyKey(null);
+      }
+    },
+    [repairRpc, toast],
+  );
+
+  const confirmHardRepair = useCallback(async () => {
+    if (!hardConfirm) return;
+    const { category, targets } = hardConfirm;
+    setRepairBusyKey(`${category}:fix`);
+    try {
+      const response = await repairRpc({
+        categories: [category],
+        dryRun: false,
+        confirmTargetIds: targets,
+      });
+      setHardConfirm(null);
+      setRepairResults(response.results);
+      const failures = response.results.filter((result) => result.status === "failed");
+      if (failures.length > 0) {
+        toast.error(failures[0]?.error ?? "部分修复失败");
+      } else {
+        toast.show("修复完成", { variant: "success" });
+      }
+      await runAudit();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRepairBusyKey(null);
+    }
+  }, [hardConfirm, repairRpc, runAudit, toast]);
 
   let sessionContent;
   if (loading) {
@@ -559,7 +625,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
 
       <SettingsSection
         title="一致性体检"
-        info="检查 Paseo 账本与底层 Provider 数据的一致性。干跑预览不改动任何数据；一键修复按分类安全幂等执行。"
+        info="检查 Paseo 账本与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
         trailing={
           <View style={styles.headerActions}>
             <Pressable
@@ -629,7 +695,11 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                       testID={`audit-repair-${category}`}
                       disabled={count === 0 || categoryBusy || auditBusy}
                       hitSlop={8}
-                      onPress={() => void runRepair(category, false)}
+                      onPress={() =>
+                        HARD_DELETE_CATEGORIES.has(category)
+                          ? void startHardRepair(category)
+                          : void runRepair(category, false)
+                      }
                       style={({ pressed }) => [
                         styles.iconButton,
                         pressed && styles.iconButtonPressed,
@@ -651,6 +721,46 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
             })
           )}
         </SettingsCard>
+        {audit && audit.warnings.length > 0 ? (
+          <SettingsCard>
+            <SettingsRow
+              testID="audit-warnings"
+              label={`体检告警（${audit.warnings.length}）`}
+              hint="以下读取或扫描异常可能使体检结果不完整，请先检查对应存储再决定修复。"
+            />
+            {audit.warnings.map((warning, index) => (
+              <SettingsRow
+                key={`warning-${index}`}
+                testID={`audit-warning-${index}`}
+                label={`告警 ${index + 1}`}
+                error={warning}
+              />
+            ))}
+          </SettingsCard>
+        ) : null}
+        {hardConfirm ? (
+          <SettingsCard>
+            <SettingsAction
+              testID="hard-delete-confirm"
+              label="确认永久删除"
+              hint={`将永久删除 ${hardConfirm.targets.length} 项「${
+                AUDIT_CATEGORY_LABELS[hardConfirm.category]
+              }」，操作不可逆，并写入本地 audit-log.jsonl。目标：${hardConfirm.targets
+                .slice(0, 5)
+                .join("、")}${hardConfirm.targets.length > 5 ? " 等" : ""}`}
+              actionLabel="确认删除"
+              onPress={() => void confirmHardRepair()}
+              disabled={repairBusyKey !== null || auditBusy}
+            />
+            <SettingsAction
+              testID="hard-delete-cancel"
+              label="保留这些项目"
+              actionLabel="取消"
+              onPress={() => setHardConfirm(null)}
+              disabled={repairBusyKey !== null}
+            />
+          </SettingsCard>
+        ) : null}
         {repairResults.length > 0 ? (
           <SettingsCard>
             {repairResults.map((result, index) => (

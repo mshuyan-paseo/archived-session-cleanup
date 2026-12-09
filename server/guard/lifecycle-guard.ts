@@ -1,5 +1,11 @@
-import type { PluginHookAgent, PluginHookRequests, PluginServerContext } from "@getpaseo/plugin/server";
-import { createPaseoApi, type PaseoAgent, type PaseoAgentListResult, type PaseoApi } from "@getpaseo/client";
+import type { PluginHookAgent, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  createPaseoApi,
+  type PaseoAgent,
+  type PaseoAgentListResult,
+  type PaseoAgentRefetchResult,
+  type PaseoApi,
+} from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 
 /** Public list-entry shape (derived; the SDK does not re-export the alias). */
@@ -8,14 +14,9 @@ type FetchAgentsEntry = PaseoAgentListResult["entries"][number];
 import type { ArchivedAgentRecord } from "../cleanup";
 import { getAdapter as registryGetAdapter } from "../adapters/registry";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
-import { errorMessage } from "../adapters/util";
 import type { LedgerEntry, LedgerRecordInput, LedgerStore } from "../ledger/store";
 import { readAgentRecords, resolvePaseoHome } from "../storage";
-import {
-  readLocalCredentialToken,
-  resolveLocalDaemonAddress,
-  restorePaseoWorkspace,
-} from "../workspace-restore";
+import { readLocalCredentialToken, resolveLocalDaemonAddress } from "../workspace-restore";
 
 /** The slice of the plugin server context the guard needs. */
 export interface GuardServer {
@@ -31,37 +32,108 @@ export interface LifecycleGuardDependencies {
   ledger: LedgerStore;
   /** Long-lived local daemon API for background observation (injectable). */
   createObservationApi?: (signal: AbortSignal) => Promise<ObservationApi>;
-  restoreWorkspace?: (workspaceId: string) => Promise<void>;
   getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
   readAgentRecords?: typeof readAgentRecords;
   paseoHome?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   reconcileIntervalMs?: number;
-  /** Exponential backoff delays for native deletion retries (max 3 retries). */
-  retryDelaysMs?: readonly number[];
-  /** Auto-clean strictly-identified Devin title-generation shells. Default true. */
-  autoCleanDevinEphemeral?: boolean;
   logger?: { warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 }
 
-export function isRunningAgentStatus(status: string | null | undefined): boolean {
-  return status === "running" || status === "initializing";
+/**
+ * M1 fail-closed status guard: ONLY explicitly `"idle"` or `"closed"` agents
+ * may be auto-archived. `"running"`, `"initializing"`, `"error"` and any
+ * unknown/null status are protected.
+ */
+export function isProtectedFromAutoArchiveStatus(status: string | null | undefined): boolean {
+  return status !== "idle" && status !== "closed";
 }
 
-export type WorkspaceCreateBeforeRequest = PluginHookRequests["workspace.create.before"];
+export interface AutoArchiveSafetyInput {
+  agentId: string;
+  /** Freshest confirmed status of the target itself (null = unverified). */
+  status: string | null | undefined;
+  entries: readonly LedgerEntry[];
+  /** Runtime status table observed from the daemon list/updates. */
+  agentStatuses: ReadonlyMap<string, string>;
+}
+
+export interface AutoArchiveSafetyDecision {
+  safe: boolean;
+  reason: string | null;
+}
+
+interface DescendantBlocker {
+  agentId: string;
+  status: string | null;
+}
 
 /**
- * Hidden "black hole" workspaces are corrected at creation: `background: true`
- * becomes `false` unless the caller explicitly whitelists it through metadata.
+ * Walk the full parentAgentId descendant tree through the ledger. Any
+ * unarchived, undeleted descendant whose runtime status is protected
+ * (running/initializing/error/unknown) blocks auto-archiving the root.
+ * Archived/deleted descendants do not block, but their subtrees are still
+ * traversed so a live grandchild under an archived child is still seen.
  */
-export function correctBackgroundWorkspaceRequest(
-  request: WorkspaceCreateBeforeRequest,
-): WorkspaceCreateBeforeRequest | undefined {
-  if (request.background !== true) return undefined;
-  if (request.metadata?.allowBackgroundWorkspace === true) return undefined;
-  return { ...request, background: false };
+function findProtectedDescendant(
+  rootAgentId: string,
+  entries: readonly LedgerEntry[],
+  agentStatuses: ReadonlyMap<string, string>,
+): DescendantBlocker | null {
+  const childrenByParent = new Map<string, LedgerEntry[]>();
+  for (const entry of entries) {
+    if (!entry.parentAgentId) continue;
+    const siblings = childrenByParent.get(entry.parentAgentId);
+    if (siblings) siblings.push(entry);
+    else childrenByParent.set(entry.parentAgentId, [entry]);
+  }
+  const visited = new Set<string>([rootAgentId]);
+  const queue: string[] = [rootAgentId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const child of childrenByParent.get(current) ?? []) {
+      if (visited.has(child.agentId)) continue;
+      visited.add(child.agentId);
+      if (!child.archivedAt && !child.deletedAt) {
+        const status = agentStatuses.get(child.agentId) ?? null;
+        if (isProtectedFromAutoArchiveStatus(status)) {
+          return { agentId: child.agentId, status };
+        }
+      }
+      queue.push(child.agentId);
+    }
+  }
+  return null;
 }
+
+/**
+ * Unified auto-archive safety contract (P1 + M1 + P5 + descendant protection).
+ * Shared by `workspace.archive.after`, `agent.archive.after` cascades and the
+ * consistency repair's `orphanWorkspaceAgents` handler (injected via
+ * `index.server.ts`). Fail-closed: an unverified status is never archived.
+ */
+export function evaluateAutoArchiveSafety(input: AutoArchiveSafetyInput): AutoArchiveSafetyDecision {
+  if (isProtectedFromAutoArchiveStatus(input.status)) {
+    return {
+      safe: false,
+      reason: `agent status "${input.status ?? "unknown"}" is protected from auto-archive`,
+    };
+  }
+  const blocker = findProtectedDescendant(input.agentId, input.entries, input.agentStatuses);
+  if (blocker) {
+    return {
+      safe: false,
+      reason: `unarchived descendant ${blocker.agentId} has protected status "${blocker.status ?? "unknown"}"`,
+    };
+  }
+  return { safe: true, reason: null };
+}
+
+/** Result of a guarded archive attempt; consumed by hooks and the reconciler. */
+export type SafeArchiveOutcome =
+  | { status: "archived" }
+  | { status: "skipped"; reason: string };
 
 /** Unarchived same-host children of an archived parent that need a fallback archive. */
 export function selectOrphanChildren(
@@ -124,25 +196,36 @@ function entryToRecord(entry: LedgerEntry): ArchivedAgentRecord {
   };
 }
 
-const DEFAULT_RETRY_DELAYS_MS = [5_000, 15_000, 60_000] as const;
 const DEFAULT_RECONCILE_INTERVAL_MS = 60_000;
+
+export interface LifecycleGuardHandle {
+  /** Release every hook, subscription and timer the guard created. */
+  dispose(): void;
+  /**
+   * Unified safe auto-archive for external callers (consistency repair).
+   * Uses the public `PaseoAgentHandle.refresh()` contract, the fail-closed
+   * status guard and the descendant protection — never a bare archive call.
+   */
+  archiveAgentSafely(paseo: PaseoApi, agentId: string): Promise<SafeArchiveOutcome>;
+}
 
 /**
  * Deterministic lifecycle invariant guard.
  *
  * Registers Paseo lifecycle hooks and runs a low-frequency background
- * reconciliation so Paseo records, provider-native sessions and workspaces
- * stay consistent across archive/delete/restore flows. Returns a dispose
- * function that releases every hook, subscription and timer it created.
+ * reconciliation that ONLY calibrates the ledger from disk. The guard never
+ * hard-deletes native sessions on a timer or in reaction to deletion events:
+ * `agent_deleted`/`remove` merely mark the ledger entry `pending_retry` so the
+ * user can preview and confirm residual cleanup in the audit panel. Workspace
+ * restoration happens exclusively through the explicit unarchive RPC.
  */
 export function startLifecycleGuard(
   server: GuardServer,
   dependencies: LifecycleGuardDependencies,
-): () => void {
+): LifecycleGuardHandle {
   const ledger = dependencies.ledger;
   const log = dependencies.logger ?? console;
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
-  const retryDelays = dependencies.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
   const now = () => (dependencies.now ? dependencies.now() : Date.now());
   const isoNow = () => new Date(now()).toISOString();
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
@@ -150,126 +233,89 @@ export function startLifecycleGuard(
   const abort = new AbortController();
   const hookRemovers: Array<() => void> = [];
   const subscriptionReleasers: Array<() => void> = [];
-  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const inFlightRestores = new Set<string>();
   const inFlightArchives = new Set<string>();
-  const inFlightDeletions = new Set<string>();
   const agentStatuses = new Map<string, string>();
   let observation: ObservationApi | null = null;
   let localServerId: string | null = null;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let disposed = false;
 
-  const restoreWorkspace =
-    dependencies.restoreWorkspace ??
-    ((workspaceId: string) => restorePaseoWorkspace(workspaceId, { home: paseoHome }));
-
-  function triggerWorkspaceRestore(workspaceId: string): void {
-    if (inFlightRestores.has(workspaceId)) return;
-    inFlightRestores.add(workspaceId);
-    void restoreWorkspace(workspaceId)
-      .catch((error) => log.warn("[lifecycle-guard] workspace restore failed", workspaceId, error))
-      .finally(() => inFlightRestores.delete(workspaceId));
-  }
-
-  function maybeRestoreArchivedWorkspace(workspaceId: string | null | undefined): void {
-    if (!workspaceId) return;
-    const workspace = ledger.getWorkspace(workspaceId);
-    if (workspace?.archivedAt) triggerWorkspaceRestore(workspaceId);
-  }
-
-  async function archiveAgentVia(
-    paseo: PaseoApi,
-    agentId: string,
-  ): Promise<void> {
-    if (inFlightArchives.has(agentId)) return;
-    if (isRunningAgentStatus(agentStatuses.get(agentId))) {
-      log.warn("[lifecycle-guard] skipping automatic archive of running agent", agentId);
-      return;
+  /**
+   * Guarded archive shared by every automatic path.
+   *
+   * P1 fix: reads the live status through the public `PaseoAgentHandle`
+   * contract — `await ref.refresh()` and `refreshed?.agent.status`. Minimal
+   * stubs without `refresh` fall back to `ref.current()?.status` and the
+   * observed in-memory status table. Fail-closed: when `refresh()` throws, or
+   * no public channel can confirm a current status, the archive is refused.
+   */
+  async function archiveAgentSafely(paseo: PaseoApi, agentId: string): Promise<SafeArchiveOutcome> {
+    if (disposed) return { status: "skipped", reason: "guard disposed" };
+    if (inFlightArchives.has(agentId)) {
+      return { status: "skipped", reason: "archive already in flight" };
     }
     inFlightArchives.add(agentId);
     try {
-      const ref = paseo.agents.ref(agentId) as {
-        archive: () => Promise<unknown>;
-        get?: () => Promise<{ status?: string } | null>;
-      };
-      if (typeof ref.get === "function") {
-        const live = await ref.get().catch(() => null);
-        if (live?.status) agentStatuses.set(agentId, live.status);
-        if (isRunningAgentStatus(live?.status)) {
-          log.warn("[lifecycle-guard] skipping automatic archive of running agent", agentId);
-          return;
+      const ref = paseo.agents.ref(agentId);
+      let status: string | null = null;
+      if (typeof ref.refresh === "function") {
+        let refreshed: PaseoAgentRefetchResult | null;
+        try {
+          refreshed = await ref.refresh();
+        } catch (error) {
+          log.warn(
+            "[lifecycle-guard] refresh failed; refusing auto-archive (fail-closed)",
+            agentId,
+            error,
+          );
+          return { status: "skipped", reason: "refresh failed; current status unverified" };
         }
+        status = refreshed?.agent?.status ?? null;
+        if (status == null) {
+          status = ref.current?.()?.status ?? agentStatuses.get(agentId) ?? null;
+        }
+      } else {
+        // Minimal handle without refresh(): public current() + memory fallback.
+        status = ref.current?.()?.status ?? agentStatuses.get(agentId) ?? null;
+      }
+      if (status == null) {
+        log.warn(
+          "[lifecycle-guard] cannot confirm current status; refusing auto-archive (fail-closed)",
+          agentId,
+        );
+        return { status: "skipped", reason: "current status unverified" };
+      }
+      agentStatuses.set(agentId, status);
+      const decision = evaluateAutoArchiveSafety({
+        agentId,
+        status,
+        entries: ledger.entries(),
+        agentStatuses,
+      });
+      if (!decision.safe) {
+        log.warn("[lifecycle-guard] skipping automatic archive", agentId, decision.reason);
+        return { status: "skipped", reason: decision.reason ?? "unsafe" };
       }
       await ref.archive();
+      return { status: "archived" };
     } finally {
       inFlightArchives.delete(agentId);
     }
   }
 
-  async function attemptNativeDeletion(entry: LedgerEntry, attempt: number): Promise<void> {
-    if (disposed || inFlightDeletions.has(entry.agentId)) return;
-    // Re-read authoritative state: a concurrent path (RPC cleanup callback or
-    // another event) may already have completed this deletion.
-    const fresh = ledger.get(entry.agentId);
-    if (!fresh || fresh.nativeSyncState === "hard_deleted") return;
-    const adapter = getAdapter(entry.provider);
-    if (!adapter || !adapter.capabilities.hardDelete || !entry.nativeSessionId) return;
-    inFlightDeletions.add(entry.agentId);
-    try {
-      const result = await adapter.deleteNative(
-        { record: entryToRecord(entry), nativeSessionId: entry.nativeSessionId },
-        { env: dependencies.env },
-      );
-      if (result === "unsupported") {
-        await ledger.patch(entry.agentId, {
-          nativeSyncState: "hard_deleted",
-          lastError: "provider deletion unsupported",
-        });
-      } else {
-        await ledger.patch(entry.agentId, {
-          nativeSyncState: "hard_deleted",
-          deletedAt: entry.deletedAt ?? isoNow(),
-          lastError: null,
-        });
-      }
-      retryTimers.delete(entry.agentId);
-    } catch (error) {
-      const nextAttempt = attempt + 1;
-      const willRetry = nextAttempt <= retryDelays.length && !disposed;
-      await ledger.patch(entry.agentId, {
-        nativeSyncState: "pending_retry",
-        // retryCount tracks performed retries; the final failure keeps the
-        // cap (3) instead of counting the exhausted schedule slot.
-        retryCount: willRetry ? nextAttempt : attempt,
-        lastError: errorMessage(error, "Native deletion failed"),
-      });
-      if (willRetry) {
-        const timer = setTimeout(() => {
-          retryTimers.delete(entry.agentId);
-          const latest = ledger.get(entry.agentId);
-          if (latest) void attemptNativeDeletion(latest, nextAttempt);
-        }, retryDelays[nextAttempt - 1]);
-        retryTimers.set(entry.agentId, timer);
-      }
-    } finally {
-      inFlightDeletions.delete(entry.agentId);
-    }
-  }
-
+  /**
+   * Deletion events NEVER hard-delete native sessions in the background.
+   * With a ledger entry that is not already hard_deleted, record the deletion
+   * mark and leave residual native cleanup to the user-confirmed audit repair.
+   */
   async function handleAgentDeleted(agentId: string): Promise<void> {
     const entry = ledger.get(agentId);
-    // Safety invariant: sessions without a ledger entry are external tool
-    // sessions and never become deletion targets. Already-deleted entries and
-    // in-flight deletions are ignored so repeated agent_deleted signals (e.g.
-    // after an RPC cleanup) never delete the native session twice.
-    if (!entry || entry.nativeSyncState === "hard_deleted" || inFlightDeletions.has(agentId)) {
-      return;
-    }
-    if (!entry.deletedAt) await ledger.patch(agentId, { deletedAt: isoNow() });
-    if (!entry.nativeSessionId) return;
-    if (ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, agentId)) return;
-    await attemptNativeDeletion({ ...entry, deletedAt: entry.deletedAt ?? isoNow() }, 0);
+    if (!entry || entry.nativeSyncState === "hard_deleted") return;
+    await ledger.patch(agentId, {
+      deletedAt: entry.deletedAt ?? isoNow(),
+      nativeSyncState: "pending_retry",
+      lastError: null,
+    });
   }
 
   async function processEntries(entries: readonly FetchAgentsEntry[]): Promise<void> {
@@ -279,63 +325,13 @@ export function startLifecycleGuard(
     }
   }
 
+  /** Periodic calibration only: no native deletion, no deletedAt writes. */
   async function reconcile(): Promise<void> {
     if (disposed) return;
     try {
       await ledger.syncFromDisk();
-      for (const entry of ledger.entries()) {
-        if (
-          entry.deletedAt &&
-          entry.nativeSyncState !== "hard_deleted" &&
-          entry.nativeSessionId &&
-          !retryTimers.has(entry.agentId) &&
-          !inFlightDeletions.has(entry.agentId) &&
-          // Exhausted retries stay pending for the audit/repair engine; the
-          // reconciler must not restart them on every tick.
-          !(entry.nativeSyncState === "pending_retry" && entry.retryCount >= retryDelays.length)
-        ) {
-          if (ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, entry.agentId)) {
-            continue;
-          }
-          void attemptNativeDeletion(
-            entry,
-            entry.nativeSyncState === "pending_retry" ? entry.retryCount : 0,
-          );
-        }
-      }
-      if (dependencies.autoCleanDevinEphemeral !== false) {
-        await cleanDevinEphemeralShells();
-      }
     } catch (error) {
       log.warn("[lifecycle-guard] reconciliation failed", error);
-    }
-  }
-
-  async function cleanDevinEphemeralShells(): Promise<void> {
-    const devin = getAdapter("devin");
-    if (!devin?.scanEphemeralOrphans || !devin.capabilities.detectEphemeral) return;
-    const items = await devin.scanEphemeralOrphans({
-      activeNativeSessionIds: ledger.activeNativeSessionIds(),
-      env: dependencies.env,
-    });
-    for (const item of items) {
-      try {
-        await devin.deleteNative(
-          {
-            record: {
-              id: `ephemeral-${item.nativeSessionId}`,
-              provider: item.provider,
-              cwd: paseoHome,
-              archivedAt: null,
-              persistence: { provider: item.provider, sessionId: item.nativeSessionId },
-            },
-            nativeSessionId: item.nativeSessionId,
-          },
-          { env: dependencies.env },
-        );
-      } catch (error) {
-        log.warn("[lifecycle-guard] devin ephemeral cleanup failed", item.nativeSessionId, error);
-      }
     }
   }
 
@@ -360,9 +356,8 @@ export function startLifecycleGuard(
         labels: request.labels ?? null,
         background: request.background,
       });
-      // Island revival: the workspace is archived while an agent opens.
-      // Restore asynchronously with a dedup lock; never await writes here.
-      maybeRestoreArchivedWorkspace(request.workspaceId);
+      // Workspace restoration is an explicit human action (unarchive RPC);
+      // opening an agent never rewrites workspace state here.
       return undefined;
     }),
   );
@@ -372,13 +367,6 @@ export function startLifecycleGuard(
       agentStatuses.set(agent.id, "running");
       const existing = ledger.get(agent.id);
       await ledger.upsertFromRecord(recordFromHookAgent(agent, existing?.archivedAt ?? null));
-      maybeRestoreArchivedWorkspace(agent.workspaceId);
-    }),
-  );
-
-  hookRemovers.push(
-    server.addHook("workspace.create.before", async ({ request }) => {
-      return correctBackgroundWorkspaceRequest(request);
     }),
   );
 
@@ -391,7 +379,7 @@ export function startLifecycleGuard(
       );
       for (const record of unarchived) {
         try {
-          await archiveAgentVia(context.paseo, record.id);
+          await archiveAgentSafely(context.paseo, record.id);
         } catch (error) {
           log.warn("[lifecycle-guard] fallback agent archive failed", record.id, error);
         }
@@ -427,11 +415,12 @@ export function startLifecycleGuard(
           await ledger.patch(agent.id, { nativeSyncState: "soft_archived" });
         }
       }
-      // Fallback-archive same-host children the core may have detached.
+      // Fallback-archive same-host children the core may have detached,
+      // through the same unified safety guard (never a bare archive).
       const children = selectOrphanChildren(ledger.entries(), agent.id, localServerId);
       for (const child of children) {
         try {
-          await archiveAgentVia(context.paseo, child.agentId);
+          await archiveAgentSafely(context.paseo, child.agentId);
         } catch (error) {
           log.warn("[lifecycle-guard] child fallback archive failed", child.agentId, error);
         }
@@ -506,23 +495,6 @@ export function startLifecycleGuard(
         },
       });
 
-      // Recover deletion retries that survived a plugin restart.
-      for (const entry of ledger.entries()) {
-        if (
-          entry.nativeSyncState === "pending_retry" &&
-          entry.deletedAt &&
-          entry.retryCount < retryDelays.length
-        ) {
-          const attempt = entry.retryCount;
-          const timer = setTimeout(() => {
-            retryTimers.delete(entry.agentId);
-            const fresh = ledger.get(entry.agentId);
-            if (fresh) void attemptNativeDeletion(fresh, attempt);
-          }, retryDelays[attempt]);
-          retryTimers.set(entry.agentId, timer);
-        }
-      }
-
       reconcileTimer = setInterval(
         () => void reconcile(),
         dependencies.reconcileIntervalMs ?? DEFAULT_RECONCILE_INTERVAL_MS,
@@ -553,27 +525,28 @@ export function startLifecycleGuard(
     };
   }
 
-  return () => {
-    if (disposed) return;
-    disposed = true;
-    abort.abort();
-    for (const remove of hookRemovers) {
-      try {
-        remove();
-      } catch {
-        // already released
+  return {
+    archiveAgentSafely,
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      abort.abort();
+      for (const remove of hookRemovers) {
+        try {
+          remove();
+        } catch {
+          // already released
+        }
       }
-    }
-    for (const release of subscriptionReleasers) {
-      try {
-        release();
-      } catch {
-        // already released
+      for (const release of subscriptionReleasers) {
+        try {
+          release();
+        } catch {
+          // already released
+        }
       }
-    }
-    for (const timer of retryTimers.values()) clearTimeout(timer);
-    retryTimers.clear();
-    if (reconcileTimer) clearInterval(reconcileTimer);
-    void observation?.dispose().catch(() => {});
+      if (reconcileTimer) clearInterval(reconcileTimer);
+      void observation?.dispose().catch(() => {});
+    },
   };
 }

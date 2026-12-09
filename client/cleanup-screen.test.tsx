@@ -19,10 +19,14 @@ const harness = vi.hoisted(() => {
     }>;
     listCalls: number;
     emitUpdate: (() => void) | null;
+    auditWarnings: string[];
+    hardTargets: string[];
   } = {
     items: [],
     listCalls: 0,
     emitUpdate: null,
+    auditWarnings: [],
+    hardTargets: ["shell-1", "shell-2"],
   };
   const listRpc = async () => {
     state.listCalls += 1;
@@ -50,19 +54,65 @@ const harness = vi.hoisted(() => {
     unsyncedNativeArchives: [],
     ephemeralOrphans: [],
     pendingDeleteRetries: [],
+    warnings: state.auditWarnings,
   }));
-  const repairRpc = vi.fn(async (input: { categories: string[]; dryRun: boolean }) => ({
-    dryRun: input.dryRun,
-    results: [
-      {
-        category: input.categories[0],
-        targetId: "orphan-1",
-        action: "archive agent in archived/missing workspace",
-        status: input.dryRun ? ("planned" as const) : ("repaired" as const),
-        error: null,
-      },
-    ],
-  }));
+  const repairRpc = vi.fn(
+    async (input: { categories: string[]; dryRun: boolean; confirmTargetIds?: string[] }) => {
+      const category = input.categories[0]!;
+      if (category === "ephemeralOrphans" || category === "pendingDeleteRetries") {
+        const targets = state.hardTargets;
+        if (input.dryRun) {
+          return {
+            dryRun: true,
+            results: targets.map((targetId) => ({
+              category,
+              targetId,
+              action: "delete",
+              status: "planned" as const,
+              error: null,
+            })),
+          };
+        }
+        const confirmed = input.confirmTargetIds ?? [];
+        if (confirmed.length === 0) {
+          return {
+            dryRun: false,
+            results: targets.map((targetId) => ({
+              category,
+              targetId,
+              action: "delete",
+              status: "failed" as const,
+              error: "confirm required",
+            })),
+          };
+        }
+        return {
+          dryRun: false,
+          results: targets
+            .filter((targetId) => confirmed.includes(targetId))
+            .map((targetId) => ({
+              category,
+              targetId,
+              action: "delete",
+              status: "repaired" as const,
+              error: null,
+            })),
+        };
+      }
+      return {
+        dryRun: input.dryRun,
+        results: [
+          {
+            category,
+            targetId: "orphan-1",
+            action: "archive agent in archived/missing workspace",
+            status: input.dryRun ? ("planned" as const) : ("repaired" as const),
+            error: null,
+          },
+        ],
+      };
+    },
+  );
   const subscription = {
     release: async () => {},
     subscribe: ({ update }: { update: () => void }) => {
@@ -119,6 +169,8 @@ beforeEach(() => {
   harness.state.items = [];
   harness.state.listCalls = 0;
   harness.state.emitUpdate = null;
+  harness.state.auditWarnings = [];
+  harness.state.hardTargets = ["shell-1", "shell-2"];
   harness.auditRpc.mockClear();
   harness.repairRpc.mockClear();
 });
@@ -312,6 +364,86 @@ test("dry-run previews planned actions without repair; repair re-audits", async 
   });
   // A real repair refreshes the audit afterwards.
   expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
+
+  await act(async () => renderer.unmount());
+});
+
+test("shows audit warnings prominently when reads or scans failed (G3)", async () => {
+  harness.state.auditWarnings = [
+    "Skipped 1 unreadable agent record(s): C:\\home\\.paseo\\agents\\bad.json",
+    'provider "devin" ephemeral scan failed: db locked',
+  ];
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+
+  expect(renderer.root.findByProps({ testID: "audit-warnings" }).props.label).toContain("2");
+  expect(renderer.root.findByProps({ testID: "audit-warning-0" }).props.error).toContain(
+    "unreadable agent record",
+  );
+  expect(renderer.root.findByProps({ testID: "audit-warning-1" }).props.error).toContain(
+    "db locked",
+  );
+
+  await act(async () => renderer.unmount());
+});
+
+test("hard-delete repair previews first, then deletes only after explicit confirmation (P4)", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+
+  // The wrench must NOT execute dryRun: false directly.
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["ephemeralOrphans"],
+    dryRun: true,
+  });
+  expect(
+    harness.repairRpc.mock.calls.some(([input]) => input.dryRun === false),
+  ).toBe(false);
+
+  // The confirmation block lists the planned targets and the audit trail.
+  const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
+  expect(confirm.props.hint).toContain("2");
+  expect(confirm.props.hint).toContain("shell-1");
+  expect(confirm.props.hint).toContain("audit-log.jsonl");
+
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  expect(harness.repairRpc).toHaveBeenCalledWith({
+    categories: ["ephemeralOrphans"],
+    dryRun: false,
+    confirmTargetIds: ["shell-1", "shell-2"],
+  });
+  // Confirmation repairs re-audit afterwards.
+  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+
+  await act(async () => renderer.unmount());
+});
+
+test("cancelling the hard-delete confirmation never submits dryRun: false", async () => {
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "Run consistency audit" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  const cancel = renderer.root.findByProps({ testID: "hard-delete-cancel" });
+  await act(async () => {
+    cancel.props.onPress();
+  });
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  expect(
+    harness.repairRpc.mock.calls.some(([input]) => input.dryRun === false),
+  ).toBe(false);
 
   await act(async () => renderer.unmount());
 });

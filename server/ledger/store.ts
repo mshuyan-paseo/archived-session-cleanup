@@ -23,9 +23,11 @@ import { extractNativeSessionId } from "../adapters/extract";
 import { resolveProviderFamily } from "../adapters/registry";
 import {
   resolvePaseoHome,
-  readAgentRecords as defaultReadAgentRecords,
-  readWorkspaceRecords as defaultReadWorkspaceRecords,
+  readAgentRecordsWithDiagnostics as defaultReadAgentRecordsWithDiagnostics,
+  readWorkspaceRecordsWithDiagnostics as defaultReadWorkspaceRecordsWithDiagnostics,
+  type AgentRecordsDiagnostics,
   type PaseoWorkspaceRecord,
+  type WorkspaceRecordsDiagnostics,
 } from "../storage";
 
 export type NativeSyncState = "active" | "soft_archived" | "hard_deleted" | "pending_retry";
@@ -89,8 +91,12 @@ export interface LedgerStore {
 export interface LedgerStoreOptions {
   filePath?: string;
   paseoHome?: string;
+  /** Legacy plain reader; wrapped into diagnostics with no skip information. */
   readAgentRecords?: (home?: string) => Promise<ArchivedAgentRecord[]>;
   readWorkspaceRecords?: (home?: string) => Promise<PaseoWorkspaceRecord[]>;
+  /** Preferred diagnostics readers (P2/G3): distinguish missing/skipped/clean. */
+  readAgentRecordsWithDiagnostics?: (home?: string) => Promise<AgentRecordsDiagnostics>;
+  readWorkspaceRecordsWithDiagnostics?: (home?: string) => Promise<WorkspaceRecordsDiagnostics>;
   now?: () => Date;
 }
 
@@ -134,8 +140,8 @@ function resolveParentField(
 class FileLedgerStore implements LedgerStore {
   readonly filePath: string;
   private readonly paseoHome: string;
-  private readonly readAgentRecords: (home?: string) => Promise<ArchivedAgentRecord[]>;
-  private readonly readWorkspaceRecords: (home?: string) => Promise<PaseoWorkspaceRecord[]>;
+  private readonly readAgentDiagnostics: (home?: string) => Promise<AgentRecordsDiagnostics>;
+  private readonly readWorkspaceDiagnostics: (home?: string) => Promise<WorkspaceRecordsDiagnostics>;
   private readonly now: () => Date;
 
   private entriesMap = new Map<string, LedgerEntry>();
@@ -146,8 +152,27 @@ class FileLedgerStore implements LedgerStore {
   constructor(options: LedgerStoreOptions) {
     this.paseoHome = options.paseoHome ?? resolvePaseoHome();
     this.filePath = options.filePath ?? defaultLedgerPath(this.paseoHome);
-    this.readAgentRecords = options.readAgentRecords ?? defaultReadAgentRecords;
-    this.readWorkspaceRecords = options.readWorkspaceRecords ?? defaultReadWorkspaceRecords;
+    const plainAgents = options.readAgentRecords;
+    this.readAgentDiagnostics =
+      options.readAgentRecordsWithDiagnostics ??
+      (plainAgents
+        ? async (home) => ({
+            records: await plainAgents(home),
+            directoryMissing: false,
+            unreadableFiles: [],
+            skippedCount: 0,
+          })
+        : defaultReadAgentRecordsWithDiagnostics);
+    const plainWorkspaces = options.readWorkspaceRecords;
+    this.readWorkspaceDiagnostics =
+      options.readWorkspaceRecordsWithDiagnostics ??
+      (plainWorkspaces
+        ? async (home) => ({
+            records: await plainWorkspaces(home),
+            fileMissing: false,
+            readError: null,
+          })
+        : defaultReadWorkspaceRecordsWithDiagnostics);
     this.now = options.now ?? (() => new Date());
   }
 
@@ -192,12 +217,12 @@ class FileLedgerStore implements LedgerStore {
   /**
    * Merge a record into the in-memory map without persisting. The input always
    * represents a live Paseo record, so `deletedAt` is reset to null (a
-   * reappearing record is resurrected). Only syncFromDisk's disappearance
-   * detection or an explicit patch may set a non-null deletedAt; preserving a
-   * stale deletedAt here would let guard reconciliation delete a live agent's
-   * native session. Sync progress (nativeSyncState/retryCount/lastError) is
-   * preserved on existing entries, and nativeSessionId/parent links are
-   * preserved when the input omits them (partial hook records).
+   * reappearing record is resurrected). Only an explicit cleanup RPC or a
+   * real-time `agent_deleted` event may set a non-null deletedAt; disk
+   * disappearance alone is never deletion evidence (P2). Sync progress
+   * (nativeSyncState/retryCount/lastError) is preserved on existing entries,
+   * and nativeSessionId/parent links are preserved when the input omits them
+   * (partial hook records).
    */
   private applyRecord(
     input: LedgerRecordInput,
@@ -342,41 +367,55 @@ class FileLedgerStore implements LedgerStore {
       const nowIso = this.now().toISOString();
       // Read first; a read failure rejects before any mutation, leaving the
       // existing ledger intact.
-      const records = await this.readAgentRecords(this.paseoHome);
-      const workspaceRecords = await this.readWorkspaceRecords(this.paseoHome);
+      const agentDiagnostics = await this.readAgentDiagnostics(this.paseoHome);
+      const workspaceDiagnostics = await this.readWorkspaceDiagnostics(this.paseoHome);
+
+      // P2: a missing directory, skipped corrupt files or a failed workspace
+      // read are NOT deletion evidence. Warn loudly and keep every existing
+      // entry untouched; `deletedAt` is only ever written by the explicit
+      // cleanup RPC or a real-time agent_deleted event.
+      if (agentDiagnostics.directoryMissing) {
+        console.warn(
+          `[archived-session-cleanup] Paseo agents directory missing under ${this.paseoHome}; keeping all ledger entries (no deletion marks)`,
+        );
+      }
+      if (agentDiagnostics.skippedCount > 0) {
+        console.warn(
+          `[archived-session-cleanup] Skipped ${agentDiagnostics.skippedCount} unreadable agent record(s) during sync; keeping existing ledger entries: ${agentDiagnostics.unreadableFiles.join(", ")}`,
+        );
+      }
+      if (workspaceDiagnostics.readError) {
+        console.warn(
+          `[archived-session-cleanup] workspaces.json read failed during sync (${workspaceDiagnostics.readError}); keeping the existing workspace cache`,
+        );
+      }
 
       let added = 0;
       let updated = 0;
-      let removed = 0;
-      const seen = new Set<string>();
-      for (const record of records) {
-        seen.add(record.id);
+      for (const record of agentDiagnostics.records) {
         const { created } = this.applyRecord(record, nowIso);
         if (created) added += 1;
         else updated += 1;
       }
 
-      // Entries present in the ledger but gone from disk are soft-marked deleted.
-      for (const [agentId, entry] of this.entriesMap) {
-        if (!seen.has(agentId) && entry.deletedAt === null) {
-          this.entriesMap.set(agentId, { ...entry, deletedAt: nowIso, updatedAt: nowIso });
-          removed += 1;
+      // Replace the workspace cache with the on-disk state only when the read
+      // succeeded; a failed read keeps the previous cache. A missing file
+      // legitimately means no workspaces are recorded.
+      if (!workspaceDiagnostics.readError) {
+        this.workspacesMap = new Map();
+        for (const ws of workspaceDiagnostics.records) {
+          this.workspacesMap.set(ws.workspaceId, {
+            workspaceId: ws.workspaceId,
+            archivedAt: ws.archivedAt,
+            background: ws.background,
+          });
         }
       }
 
-      // Replace the workspace cache wholesale with the on-disk state.
-      this.workspacesMap = new Map();
-      for (const ws of workspaceRecords) {
-        this.workspacesMap.set(ws.workspaceId, {
-          workspaceId: ws.workspaceId,
-          archivedAt: ws.archivedAt,
-          background: ws.background,
-        });
-      }
-
-      // Single merged persist for the whole sync.
+      // Single merged persist for the whole sync. `removed` stays 0: disk
+      // disappearance never marks entries deleted (kept for API compatibility).
       await this.persist();
-      return { added, updated, removed };
+      return { added, updated, removed: 0 };
     });
   }
 
