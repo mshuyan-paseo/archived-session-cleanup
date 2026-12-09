@@ -307,10 +307,19 @@ export function startLifecycleGuard(
    * Deletion events NEVER hard-delete native sessions in the background.
    * With a ledger entry that is not already hard_deleted, record the deletion
    * mark and leave residual native cleanup to the user-confirmed audit repair.
+   * A native session still shared with another live Paseo agent only gets the
+   * deletion mark — never `pending_retry`, so it cannot enter the cleanup list.
    */
   async function handleAgentDeleted(agentId: string): Promise<void> {
     const entry = ledger.get(agentId);
     if (!entry || entry.nativeSyncState === "hard_deleted") return;
+    if (
+      entry.nativeSessionId &&
+      ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, agentId)
+    ) {
+      await ledger.patch(agentId, { deletedAt: entry.deletedAt ?? isoNow() });
+      return;
+    }
     await ledger.patch(agentId, {
       deletedAt: entry.deletedAt ?? isoNow(),
       nativeSyncState: "pending_retry",

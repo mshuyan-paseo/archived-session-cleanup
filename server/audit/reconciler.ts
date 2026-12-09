@@ -228,6 +228,15 @@ export async function runConsistencyAudit(
   const pendingDeleteRetries: ConsistencyAuditReport["pendingDeleteRetries"] = dependencies.ledger
     .entries()
     .filter((entry) => entry.nativeSyncState === "pending_retry")
+    // Shared-native protection (layer 2): a native session still owned by
+    // another live Paseo agent must never surface as a cleanup target.
+    .filter(
+      (entry) =>
+        !(
+          entry.nativeSessionId !== null &&
+          dependencies.ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, entry.agentId)
+        ),
+    )
     .map((entry) => ({
       agentId: entry.agentId,
       provider: entry.provider,
@@ -446,6 +455,24 @@ export async function runConsistencyRepair(
         const adapter = getAdapter(item.provider);
         if (!entry || !adapter?.capabilities.hardDelete || !entry.nativeSessionId) {
           push(category, item.agentId, action, "skipped", "Entry or adapter unavailable");
+          continue;
+        }
+        // Shared-native protection (layer 3, defense in depth): re-check right
+        // before the irreversible call in case a live sharer appeared after
+        // the audit snapshot. Never delete a shared native session.
+        if (
+          dependencies.ledger.isNativeSessionShared(entry.provider, entry.nativeSessionId, entry.agentId)
+        ) {
+          const reason = "Native session is shared with another active Paseo agent";
+          push(category, item.agentId, action, "skipped", reason);
+          await audit({
+            category,
+            targetId: item.agentId,
+            provider: item.provider,
+            nativeSessionId: entry.nativeSessionId,
+            status: "skipped",
+            error: reason,
+          });
           continue;
         }
         try {

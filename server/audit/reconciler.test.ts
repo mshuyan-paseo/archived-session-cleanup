@@ -507,6 +507,85 @@ describe("P4 hard-delete confirmation gate", () => {
   });
 });
 
+describe("shared native session protection (layers 2 and 3)", () => {
+  test("audit excludes pending retries whose native session is still shared (layer 2)", async () => {
+    await ledger.upsertFromRecord(record("gone-agent"));
+    await ledger.patch("gone-agent", {
+      deletedAt: "2026-11-06T00:00:00.000Z",
+      nativeSyncState: "pending_retry",
+      retryCount: 1,
+      lastError: "lock",
+    });
+    // A live Paseo agent still owns the same native session id.
+    await ledger.upsertFromRecord(
+      record("live-sharer", { persistence: { provider: "dsh", sessionId: "native-gone-agent" } }),
+    );
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.pendingDeleteRetries).toBe(0);
+    expect(report.pendingDeleteRetries).toEqual([]);
+  });
+
+  test("repair re-checks sharing before deletion and writes a skipped audit entry (layer 3)", async () => {
+    await ledger.upsertFromRecord(record("retry-shared"));
+    await ledger.patch("retry-shared", {
+      deletedAt: "2026-11-06T00:00:00.000Z",
+      nativeSyncState: "pending_retry",
+      retryCount: 1,
+      lastError: "lock",
+    });
+    // Simulate a live sharer reviving after the audit snapshot: the audit
+    // filter sees no sharing, but the pre-delete re-check does.
+    let sharerRevived = false;
+    const wrapped: LedgerStore = {
+      filePath: ledger.filePath,
+      load: () => ledger.load(),
+      entries: () => ledger.entries(),
+      get: (agentId) => {
+        if (agentId === "retry-shared") sharerRevived = true;
+        return ledger.get(agentId);
+      },
+      workspaces: () => ledger.workspaces(),
+      getWorkspace: (workspaceId) => ledger.getWorkspace(workspaceId),
+      upsertFromRecord: (input) => ledger.upsertFromRecord(input),
+      patch: (agentId, patch) => ledger.patch(agentId, patch),
+      syncFromDisk: () => ledger.syncFromDisk(),
+      isNativeSessionShared: (provider, nativeSessionId, excludeAgentId) =>
+        sharerRevived && excludeAgentId === "retry-shared"
+          ? true
+          : ledger.isNativeSessionShared(provider, nativeSessionId, excludeAgentId),
+      activeNativeSessionIds: () => ledger.activeNativeSessionIds(),
+    };
+
+    const report = await runConsistencyRepair(
+      { categories: ["pendingDeleteRetries"], dryRun: false, confirmTargetIds: ["retry-shared"] },
+      { ...deps, ledger: wrapped },
+    );
+
+    expect(report.results).toEqual([
+      {
+        category: "pendingDeleteRetries",
+        targetId: "retry-shared",
+        action: "retry native deletion",
+        status: "skipped",
+        error: "Native session is shared with another active Paseo agent",
+      },
+    ]);
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(ledger.get("retry-shared")?.nativeSyncState).toBe("pending_retry");
+    const entries = await readAuditEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      source: "consistency_repair",
+      category: "pendingDeleteRetries",
+      targetId: "retry-shared",
+      provider: "dsh",
+      nativeSessionId: "native-retry-shared",
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    });
+  });
+});
+
 describe("P5 integration: repair through the real lifecycle guard", () => {
   test("orphan repair skips running/error sessions and parents with active descendants", async () => {
     records.push(

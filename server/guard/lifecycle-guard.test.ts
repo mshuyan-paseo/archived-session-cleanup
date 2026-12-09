@@ -706,6 +706,47 @@ describe("deletion observation never hard-deletes in the background (P3)", () =>
     expect(harness.ledger.get("agent-1")?.deletedAt).toBeTruthy();
     expect(harness.ledger.get("external-vscode-session")).toBeUndefined();
   });
+
+  test("a shared native session is only marked deleted, never pending_retry (layer 1)", async () => {
+    const dsh = makeAdapter("dsh");
+    harness = await buildHarness({
+      records: [
+        diskRecord("agent-gone"),
+        diskRecord("agent-sharer", { persistence: { provider: "dsh", sessionId: "native-agent-gone" } }),
+      ],
+      adapters: [dsh],
+    });
+    harness.updateObserver.current!({
+      type: "agent_update",
+      payload: { kind: "remove", agentId: "agent-gone" },
+    });
+    await flush(150);
+    const entry = harness.ledger.get("agent-gone");
+    expect(entry?.deletedAt).toEqual(expect.any(String));
+    // The shared native session must not enter the pending-cleanup list.
+    expect(entry?.nativeSyncState).toBe("active");
+    expect(entry?.lastError).toBeNull();
+    expect(dsh.deleteNative).not.toHaveBeenCalled();
+    // The live sharer keeps its own state untouched.
+    expect(harness.ledger.get("agent-sharer")).toMatchObject({
+      deletedAt: null,
+      nativeSyncState: "active",
+    });
+  });
+
+  test("an unshared native session still becomes pending_retry on deletion", async () => {
+    const dsh = makeAdapter("dsh");
+    harness = await buildHarness({ records: [diskRecord("agent-solo")], adapters: [dsh] });
+    harness.updateObserver.current!({
+      type: "agent_update",
+      payload: { kind: "remove", agentId: "agent-solo" },
+    });
+    await flush(150);
+    expect(harness.ledger.get("agent-solo")).toMatchObject({
+      nativeSyncState: "pending_retry",
+      deletedAt: expect.any(String),
+    });
+  });
 });
 
 describe("low-frequency reconciliation only calibrates the ledger (P3)", () => {
