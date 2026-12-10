@@ -2,12 +2,15 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { ReactNode } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+
 import { ArchivedCleanupScreen } from "./cleanup-screen";
 import { PLUGIN_VERSION } from "../shared/version";
 import type {
   AuditCategory,
   ConsistencyRepairReport,
   RepairResult,
+  UnarchiveResult,
 } from "../shared/contracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
@@ -23,22 +26,33 @@ const harness = vi.hoisted(() => {
       archivedAt: string;
     }>;
     listCalls: number;
+    listCallsAtOpen: number | null;
     emitUpdate: (() => void) | null;
     auditWarnings: string[];
     hardTargets: string[];
+    unarchiveResults: UnarchiveResult[];
   } = {
     items: [],
     listCalls: 0,
+    listCallsAtOpen: null,
     emitUpdate: null,
     auditWarnings: [],
     hardTargets: ["shell-1", "shell-2"],
+    unarchiveResults: [],
   };
   const listRpc = async () => {
     state.listCalls += 1;
     return { items: state.items };
   };
   const cleanupRpc = async () => ({ results: [] });
-  const unarchiveRpc = async () => ({ results: [] });
+  const unarchiveRpc = vi.fn(async () => ({ results: state.unarchiveResults }));
+  // Records how many list refreshes had completed when the host navigated,
+  // so tests can prove the list is reloaded before the session is opened.
+  const openAgent = vi.fn((_input: { agentId: string; serverId?: string }) => {
+    state.listCallsAtOpen = state.listCalls;
+  });
+  const toastShow = vi.fn();
+  const toastError = vi.fn();
   const auditRpc = vi.fn(async () => ({
     generatedAt: "2026-11-07T00:00:00.000Z",
     counts: {
@@ -133,7 +147,18 @@ const harness = vi.hoisted(() => {
       list: async () => ({ entries: [], subscription }),
     },
   };
-  return { auditRpc, cleanupRpc, listRpc, paseo, repairRpc, state, unarchiveRpc };
+  return {
+    auditRpc,
+    cleanupRpc,
+    listRpc,
+    openAgent,
+    paseo,
+    repairRpc,
+    state,
+    toastError,
+    toastShow,
+    unarchiveRpc,
+  };
 });
 
 vi.mock("@getpaseo/plugin/client", () => {
@@ -151,7 +176,8 @@ vi.mock("@getpaseo/plugin/client", () => {
 
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const React = await import("react");
-  const toast = { show: () => {}, error: () => {} };
+  // One stable object: the screen keeps `toast` in callback dependencies.
+  const toast = { show: harness.toastShow, error: harness.toastError };
   return {
     Icon: "Icon",
     ScrollView: "ScrollView",
@@ -178,8 +204,14 @@ beforeEach(() => {
   harness.state.emitUpdate = null;
   harness.state.auditWarnings = [];
   harness.state.hardTargets = ["shell-1", "shell-2"];
+  harness.state.listCallsAtOpen = null;
+  harness.state.unarchiveResults = [];
   harness.auditRpc.mockClear();
   harness.repairRpc.mockClear();
+  harness.openAgent.mockClear();
+  harness.unarchiveRpc.mockClear();
+  harness.toastShow.mockReset();
+  harness.toastError.mockReset();
 });
 
 test.each([
@@ -301,7 +333,7 @@ const auditTheme = {
   },
 };
 
-async function renderScreen() {
+async function renderScreen(navigation?: PluginSurfaceProps["navigation"]) {
   let renderer: ReactTestRenderer;
   await act(async () => {
     renderer = create(
@@ -309,6 +341,7 @@ async function renderScreen() {
         theme={auditTheme}
         host={{ id: "host", label: "Host" }}
         layout={{ compact: false, platform: "web" }}
+        navigation={navigation}
       />,
     );
   });
@@ -641,6 +674,115 @@ test("auto re-audit after a real repair keeps the summary; a manual audit clears
     "共 2 项",
   );
   expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("已修复");
+
+  await act(async () => renderer.unmount());
+});
+
+const archivedSession = {
+  agentId: "archived-agent",
+  provider: "codex",
+  title: "Archived elsewhere",
+  cwd: "C:\\workspace",
+  archivedAt: "2026-11-05T00:00:00.000Z",
+};
+
+function navigationWithOpenAgent() {
+  return { openAgent: harness.openAgent, openWorkspace: () => {} };
+}
+
+async function pressButton(renderer: ReactTestRenderer, accessibilityLabel: string) {
+  const button = renderer.root.findByProps({ accessibilityLabel });
+  await act(async () => {
+    button.props.onPress();
+  });
+}
+
+test("the restore button refreshes the list, then opens the restored session in this client", async () => {
+  harness.state.items = [archivedSession];
+  harness.state.unarchiveResults = [
+    { agentId: "archived-agent", status: "unarchived", error: null },
+  ];
+  const renderer = await renderScreen(navigationWithOpenAgent());
+  expect(harness.state.listCalls).toBe(1);
+
+  // A host that supports navigation gets the combined action label.
+  await pressButton(renderer, "恢复并打开 Archived elsewhere");
+
+  expect(harness.unarchiveRpc).toHaveBeenCalledWith({ agentIds: ["archived-agent"] });
+  // The list is reloaded before the host navigates to the session.
+  expect(harness.state.listCallsAtOpen).toBe(2);
+  expect(harness.openAgent).toHaveBeenCalledTimes(1);
+  expect(harness.openAgent).toHaveBeenCalledWith({ agentId: "archived-agent", serverId: "host" });
+  // focusHost is never sent: it would clear the user's multi-host sidebar filters.
+  expect(harness.openAgent.mock.calls[0]![0]).not.toHaveProperty("focusHost");
+  expect(harness.toastShow).toHaveBeenCalledWith("会话已恢复并打开", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+
+  await act(async () => renderer.unmount());
+});
+
+test.each(["failed", "not_found"] as const)(
+  "does not open the session when the server reports %s",
+  async (status) => {
+    harness.state.items = [archivedSession];
+    harness.state.unarchiveResults = [
+      { agentId: "archived-agent", status, error: `restore ${status}` },
+    ];
+    const renderer = await renderScreen(navigationWithOpenAgent());
+
+    await pressButton(renderer, "恢复并打开 Archived elsewhere");
+
+    expect(harness.unarchiveRpc).toHaveBeenCalledWith({ agentIds: ["archived-agent"] });
+    expect(harness.openAgent).not.toHaveBeenCalled();
+    expect(harness.state.listCallsAtOpen).toBeNull();
+    expect(harness.toastError).toHaveBeenCalledWith(`restore ${status}`);
+    expect(harness.toastShow).not.toHaveBeenCalled();
+
+    await act(async () => renderer.unmount());
+  },
+);
+
+test("older hosts without navigation still restore the session with a plain success toast", async () => {
+  harness.state.items = [archivedSession];
+  harness.state.unarchiveResults = [
+    { agentId: "archived-agent", status: "unarchived", error: null },
+  ];
+  const renderer = await renderScreen();
+
+  // Without navigation the button keeps the plain restore label.
+  await pressButton(renderer, "恢复 Archived elsewhere");
+
+  expect(harness.unarchiveRpc).toHaveBeenCalledWith({ agentIds: ["archived-agent"] });
+  expect(harness.state.listCalls).toBe(2);
+  expect(harness.toastShow).toHaveBeenCalledWith("会话已恢复", { variant: "success" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("会话已恢复并打开", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+
+  await act(async () => renderer.unmount());
+});
+
+test("a host navigation that throws degrades to the plain success toast without breaking the restore", async () => {
+  harness.state.items = [archivedSession];
+  harness.state.unarchiveResults = [
+    { agentId: "archived-agent", status: "unarchived", error: null },
+  ];
+  harness.openAgent.mockImplementationOnce(() => {
+    throw new Error("host navigation unavailable");
+  });
+  const renderer = await renderScreen(navigationWithOpenAgent());
+
+  await pressButton(renderer, "恢复并打开 Archived elsewhere");
+
+  expect(harness.openAgent).toHaveBeenCalledTimes(1);
+  // The list was still refreshed and no failure is surfaced.
+  expect(harness.state.listCalls).toBe(2);
+  expect(harness.toastShow).toHaveBeenCalledWith("会话已恢复", { variant: "success" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("会话已恢复并打开", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+  // The screen remains interactive after the swallowed failure.
+  expect(
+    renderer.root.findAllByProps({ accessibilityLabel: "恢复并打开 Archived elsewhere" }),
+  ).toHaveLength(1);
 
   await act(async () => renderer.unmount());
 });

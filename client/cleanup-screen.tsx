@@ -80,7 +80,12 @@ const REPAIR_STATUS_LABELS: Record<RepairResult["status"], string> = {
 /** Non-failed repair results shown before the user expands the full list. */
 const REPAIR_RESULT_PREVIEW_LIMIT = 5;
 
-export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProps) {
+export function ArchivedCleanupScreen({
+  theme,
+  layout,
+  host,
+  navigation,
+}: PluginSurfaceProps) {
   const list = useRpc(listArchivedSessions);
   const cleanup = useRpc(cleanupArchivedSessions);
   const unarchive = useRpc(unarchiveArchivedSessions);
@@ -284,7 +289,7 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
   );
 
   const runUnarchive = useCallback(
-    async (agentIds: string[]) => {
+    async (agentIds: string[], options?: { openAfter?: boolean }) => {
       if (agentIds.length === 0) return;
       setBusy(true);
       try {
@@ -292,18 +297,34 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
         setUnarchiveResults(response.results);
         const failure = response.results.find((result) => result.status !== "unarchived");
         if (failure) {
+          // A partial restore must never navigate away from the failure.
           toast.error(failure.error ?? "恢复归档会话失败");
-        } else {
-          toast.show("会话已恢复", { variant: "success" });
+          await load();
+          return;
         }
         await load();
+        let opened = false;
+        if (
+          options?.openAfter &&
+          agentIds.length === 1 &&
+          typeof navigation?.openAgent === "function"
+        ) {
+          try {
+            // Never pass focusHost: keep the user's multi-host sidebar filters.
+            navigation.openAgent({ agentId: agentIds[0]!, serverId: host.id });
+            opened = true;
+          } catch {
+            // Opening is best-effort; the restore itself already succeeded.
+          }
+        }
+        toast.show(opened ? "会话已恢复并打开" : "会话已恢复", { variant: "success" });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
         setBusy(false);
       }
     },
-    [load, toast, unarchive],
+    [host.id, load, navigation, toast, unarchive],
   );
 
   const runAudit = useCallback(
@@ -528,10 +549,14 @@ export function ArchivedCleanupScreen({ theme, layout, host }: PluginSurfaceProp
                   <View style={styles.controls}>
                     <Pressable
                       accessibilityRole="button"
-                      accessibilityLabel={`恢复 ${item.title?.trim() || item.agentId}`}
+                      accessibilityLabel={
+                        typeof navigation?.openAgent === "function"
+                          ? `恢复并打开 ${item.title?.trim() || item.agentId}`
+                          : `恢复 ${item.title?.trim() || item.agentId}`
+                      }
                       disabled={busy}
                       hitSlop={8}
-                      onPress={() => void runUnarchive([item.agentId])}
+                      onPress={() => void runUnarchive([item.agentId], { openAfter: true })}
                       style={({ pressed }) => [
                         styles.iconButton,
                         pressed && styles.iconButtonPressed,
