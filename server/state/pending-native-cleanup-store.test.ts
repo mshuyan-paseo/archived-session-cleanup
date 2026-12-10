@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -396,15 +396,67 @@ describe("one-time legacy migration", () => {
 });
 
 describe("corrupt queue file", () => {
-  test("a corrupt queue starts empty with a warning", async () => {
+  test("a corrupt queue is isolated to a timestamped backup, then starts empty (P2-B)", async () => {
     const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
     await mkdir(queueDir, { recursive: true });
-    await writeFile(path.join(queueDir, "pending-native-cleanups.json"), "{corrupt", "utf8");
+    const original = path.join(queueDir, "pending-native-cleanups.json");
+    await writeFile(original, "{corrupt", "utf8");
     const warn = vi.fn();
     const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn } });
     await store.load();
     expect(store.list()).toEqual([]);
     expect(warn).toHaveBeenCalled();
+
+    // The corrupt original is preserved as a timestamped backup, never overwritten.
+    const backups = (await readdir(queueDir)).filter((name) => /\.corrupt-.*\.json$/.test(name));
+    expect(backups).toHaveLength(1);
+    expect(await readFile(path.join(queueDir, backups[0]!), "utf8")).toBe("{corrupt");
+    await expect(access(original)).rejects.toThrow();
+
+    // A later mutation writes a fresh queue; the isolated backup stays intact.
+    await store.add(item("newcomer"));
+    const persisted = JSON.parse(await readFile(original, "utf8"));
+    expect(persisted.items.map((entry: { agentId: string }) => entry.agentId)).toEqual(["newcomer"]);
+    expect(await readFile(path.join(queueDir, backups[0]!), "utf8")).toBe("{corrupt");
+  });
+
+  test("an invalid-shape queue is isolated to a backup before starting empty", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    const original = path.join(queueDir, "pending-native-cleanups.json");
+    await writeFile(original, JSON.stringify({ version: 1, items: "not-an-array" }), "utf8");
+    const warn = vi.fn();
+    const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn } });
+    await store.load();
+    expect(store.list()).toEqual([]);
+    expect(warn).toHaveBeenCalled();
+    const backups = (await readdir(queueDir)).filter((name) => /\.corrupt-.*\.json$/.test(name));
+    expect(backups).toHaveLength(1);
+    expect(JSON.parse(await readFile(path.join(queueDir, backups[0]!), "utf8")).items).toBe("not-an-array");
+    await expect(access(original)).rejects.toThrow();
+  });
+
+  test("when isolation fails the corrupt original is never overwritten", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    const original = path.join(queueDir, "pending-native-cleanups.json");
+    await writeFile(original, "{corrupt", "utf8");
+    // Block the rename target: a directory at the exact backup path makes rename fail.
+    const fixedNow = new Date("2026-12-10T00:00:00.000Z");
+    const ts = fixedNow.toISOString().replace(/[:.]/g, "-");
+    await mkdir(path.join(queueDir, `pending-native-cleanups.corrupt-${ts}.json`), { recursive: true });
+    const warn = vi.fn();
+    const store = createPendingNativeCleanupStore({
+      paseoHome: home,
+      logger: { warn },
+      now: () => fixedNow,
+    });
+    await store.load();
+    expect(store.list()).toEqual([]);
+    expect(warn).toHaveBeenCalled();
+    // A mutation must NOT clobber the corrupt original that could not be isolated.
+    await store.add(item("newcomer"));
+    expect(await readFile(original, "utf8")).toBe("{corrupt");
   });
 
   test("invalid items are skipped while valid ones survive", async () => {

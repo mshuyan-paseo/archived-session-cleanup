@@ -157,6 +157,12 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   private loaded = false;
   private lastPersistedSignature: string | null = null;
   private tmpSeq = 0;
+  /**
+   * Set when a corrupt queue could NOT be renamed aside. The original evidence
+   * must never be overwritten, so persistence is refused until the file is
+   * repaired or isolated by hand (fail-closed, memory-only queue).
+   */
+  private isolationBlocked = false;
 
   constructor(options: PendingNativeCleanupStoreOptions) {
     this.paseoHome = options.paseoHome ?? resolvePaseoHome();
@@ -180,6 +186,8 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   /** Atomic persist, skipped entirely when the collection did not change. */
   private async persistIfDirty(): Promise<void> {
+    // Never overwrite a corrupt original that could not be isolated aside.
+    if (this.isolationBlocked) return;
     const signature = this.signature();
     if (signature === this.lastPersistedSignature) return;
     const dir = path.dirname(this.filePath);
@@ -221,20 +229,15 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
-    } catch (error) {
-      this.log.warn(
-        `[archived-session-cleanup] Corrupt pending cleanup queue ${this.filePath}; starting empty`,
-        error,
-      );
+    } catch {
+      await this.isolateCorruptFile("Corrupt pending cleanup queue");
       this.itemsMap = new Map();
       this.lastPersistedSignature = null;
       return;
     }
     const items = (parsed as { items?: unknown } | null)?.items;
     if (!Array.isArray(items)) {
-      this.log.warn(
-        `[archived-session-cleanup] Invalid pending cleanup queue shape ${this.filePath}; starting empty`,
-      );
+      await this.isolateCorruptFile("Invalid pending cleanup queue shape");
       this.itemsMap = new Map();
       this.lastPersistedSignature = null;
       return;
@@ -246,6 +249,31 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       else this.log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", rawItem);
     }
     this.lastPersistedSignature = this.signature();
+  }
+
+  /**
+   * P2-B: a corrupt queue is renamed aside to a timestamped backup BEFORE the
+   * store starts empty, so the original evidence is preserved and the next
+   * write creates a fresh file instead of clobbering the corrupt original. If
+   * the rename itself fails, persistence is blocked (never overwrite evidence).
+   */
+  private async isolateCorruptFile(reason: string): Promise<void> {
+    const ts = this.now().toISOString().replace(/[:.]/g, "-");
+    const dir = path.dirname(this.filePath);
+    const base = path.basename(this.filePath, ".json");
+    const backupPath = path.join(dir, `${base}.corrupt-${ts}.json`);
+    try {
+      await rename(this.filePath, backupPath);
+      this.log.warn(
+        `[archived-session-cleanup] ${reason} ${this.filePath}; isolated to ${backupPath} and starting empty`,
+      );
+    } catch (error) {
+      this.isolationBlocked = true;
+      this.log.warn(
+        `[archived-session-cleanup] ${reason} ${this.filePath}; could not isolate to ${backupPath}, refusing to overwrite the original`,
+        error,
+      );
+    }
   }
 
   private async migrateFromLegacyLedger(): Promise<void> {
