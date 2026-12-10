@@ -545,6 +545,26 @@ describe("runConsistencyRepair execution", () => {
     expect(devinDeleteNative).not.toHaveBeenCalled();
   });
 
+  test("P2-E: dry-run withholds planned status for ephemeral/residual targets when the live list is unavailable", async () => {
+    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    pendingItems.set("retry-agent", residual("retry-agent"));
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans", "uncleanedNativeResiduals"], dryRun: true },
+      deps,
+    );
+
+    // Both targets are surfaced, but neither may advertise a "planned" delete
+    // the user could confirm while ownership cannot be verified.
+    expect(report.results).toHaveLength(2);
+    expect(report.results.some((result) => result.status === "planned")).toBe(false);
+    expect(report.results.every((result) => result.status === "skipped")).toBe(true);
+    expect(report.results.every((result) => /fail-closed/.test(result.error ?? ""))).toBe(true);
+    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+  });
+
   test("residual repair dequeues on deleted/missing and writes the audit", async () => {
     pendingItems.set("retry-ok", residual("retry-ok"));
     pendingItems.set("retry-missing", residual("retry-missing"));

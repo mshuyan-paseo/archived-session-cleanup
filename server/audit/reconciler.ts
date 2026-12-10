@@ -91,6 +91,15 @@ const HARD_DELETE_CONFIRM_ERROR =
 const LIVE_LIST_UNAVAILABLE_ERROR =
   "Live Paseo agent list unavailable; refusing hard delete (fail-closed)";
 
+/**
+ * P2-E: when the live agent list is unavailable, ownership/sharing cannot be
+ * verified, so a dry-run preview must NOT advertise these targets as "planned"
+ * (which would mislead the user into confirming). They are surfaced as skipped
+ * with the concrete blocker, mirroring the fail-closed execution path.
+ */
+const LIVE_LIST_UNAVAILABLE_PREVIEW =
+  "Live Paseo agent list unavailable; cannot verify ownership, preview withheld (fail-closed)";
+
 /** Layer 2/3 helper: is this native session still owned by another live agent? */
 export function isNativeSessionSharedWithLiveAgents(
   provider: string,
@@ -443,7 +452,13 @@ export async function runConsistencyRepair(
       for (const item of report.ephemeralOrphans) {
         const action = `删除临时空壳孤儿（${item.reason}）`;
         if (input.dryRun) {
-          push(category, item.nativeSessionId, action, "planned");
+          push(
+            category,
+            item.nativeSessionId,
+            action,
+            snapshot.agentsAvailable ? "planned" : "skipped",
+            snapshot.agentsAvailable ? null : LIVE_LIST_UNAVAILABLE_PREVIEW,
+          );
           continue;
         }
         if (!snapshot.agentsAvailable) {
@@ -521,7 +536,13 @@ export async function runConsistencyRepair(
       for (const item of report.uncleanedNativeResiduals) {
         const action = "清理原生会话残余";
         if (input.dryRun) {
-          push(category, item.agentId, action, "planned");
+          push(
+            category,
+            item.agentId,
+            action,
+            snapshot.agentsAvailable ? "planned" : "skipped",
+            snapshot.agentsAvailable ? null : LIVE_LIST_UNAVAILABLE_PREVIEW,
+          );
           continue;
         }
         if (!confirmIds.has(item.agentId)) {
