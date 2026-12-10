@@ -1,11 +1,13 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
 import {
   appendDeletionAuditEntry,
+  AUDIT_ERROR_MAX_LENGTH,
   defaultAuditLogPath,
+  sanitizeAuditError,
   type DeletionAuditEntry,
 } from "./audit-log";
 
@@ -120,5 +122,89 @@ describe("appendDeletionAuditEntry", () => {
     } finally {
       await rm(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("audit log size rotation (P2-A)", () => {
+  test("rotates at the size cap and keeps only the configured number of copies", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-audit-rotate-"));
+    try {
+      const filePath = defaultAuditLogPath(home);
+      const maxBytes = 300;
+      // Each line is ~180 bytes, so successive appends force repeated rotation.
+      for (let i = 0; i < 8; i += 1) {
+        await appendDeletionAuditEntry(entry({ targetId: `t-${i}` }), {
+          paseoHome: home,
+          maxBytes,
+          keepRotated: 2,
+        });
+      }
+      const files = await readdir(path.dirname(filePath));
+      expect(files).toContain("audit-log.jsonl");
+      expect(files).toContain("audit-log.1.jsonl");
+      expect(files).toContain("audit-log.2.jsonl");
+      expect(files).not.toContain("audit-log.3.jsonl");
+      // The live log stays bounded by the cap.
+      expect((await stat(filePath)).size).toBeLessThanOrEqual(maxBytes);
+      // Rotated copies preserve real entries (the trail is not lost).
+      const archived = (await readFile(path.join(path.dirname(filePath), "audit-log.1.jsonl"), "utf8"))
+        .trim()
+        .split("\n");
+      expect(archived.length).toBeGreaterThan(0);
+      expect(JSON.parse(archived[0]!)).toHaveProperty("targetId");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("a small log never rotates", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-audit-norotate-"));
+    try {
+      await appendDeletionAuditEntry(entry(), { paseoHome: home });
+      const files = await readdir(path.dirname(defaultAuditLogPath(home)));
+      expect(files).toEqual(["audit-log.jsonl"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("audit error sanitization (P2-A)", () => {
+  test("redacts emails, credentials and secret-like text before persisting", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-audit-sanitize-"));
+    try {
+      const filePath = defaultAuditLogPath(home);
+      const sensitive =
+        `failed: user@example.com token=abc123secret Bearer eyJhbGciOi.verylongtoken ${"k".repeat(60)}`;
+      await appendDeletionAuditEntry(entry({ status: "failed", error: sensitive }), {
+        paseoHome: home,
+      });
+      const parsed = JSON.parse((await readFile(filePath, "utf8")).trim()) as DeletionAuditEntry;
+      expect(parsed.error).not.toContain("user@example.com");
+      expect(parsed.error).not.toContain("abc123secret");
+      expect(parsed.error).not.toContain("eyJhbGciOi.verylongtoken");
+      expect(parsed.error).toContain("<EMAIL>");
+      expect(parsed.error).toContain("<REDACTED>");
+      // The structured fields are untouched.
+      expect(parsed.status).toBe("failed");
+      expect(parsed.targetId).toBe("shell-1");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("sanitizeAuditError preserves null and short clean messages", () => {
+    expect(sanitizeAuditError(null)).toBeNull();
+    expect(sanitizeAuditError("locked")).toBe("locked");
+    expect(sanitizeAuditError("codex timed out after 30000ms and was terminated")).toBe(
+      "codex timed out after 30000ms and was terminated",
+    );
+  });
+
+  test("caps a very long error so a stderr dump cannot bloat the trail", () => {
+    const long = "word ".repeat(400);
+    const out = sanitizeAuditError(long)!;
+    expect(out).toContain("[truncated]");
+    expect(out.length).toBeLessThanOrEqual(AUDIT_ERROR_MAX_LENGTH + 20);
   });
 });
