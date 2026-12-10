@@ -89,6 +89,15 @@ const PAGE_LIMIT = 200;
 /** Deterministic runaway guard: no legitimate daemon has 200k agents. */
 const MAX_PAGES = 1000;
 
+/**
+ * P2-D: observation init failures (daemon temporarily unreachable at startup,
+ * credential not yet written) retry with bounded exponential backoff instead of
+ * dying permanently until the next plugin reload. Attempts and delay are capped.
+ */
+const OBSERVATION_MAX_INIT_ATTEMPTS = 5;
+const OBSERVATION_INIT_BASE_DELAY_MS = 1_000;
+const OBSERVATION_INIT_MAX_DELAY_MS = 30_000;
+
 export interface GatewayObservationCallbacks {
   /** Full snapshot: initial connect, reconnect restore, or server_info resync. */
   onSnapshot(records: PaseoAgentRecord[]): void;
@@ -124,6 +133,8 @@ export interface PaseoGatewayOptions {
   /** Injectable for unit tests; defaults to createPaseoApi on the same client. */
   createApi?: GatewayApiFactory;
   logger?: { warn: (...args: unknown[]) => void };
+  /** P2-D: override the observation init retry bounds (tests use tiny delays). */
+  observationRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number };
 }
 
 export interface PaseoGateway {
@@ -164,6 +175,9 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     options.createDaemonClient ?? ((address, config) => createHostClient(address, config));
   const apiFactory: GatewayApiFactory =
     options.createApi ?? ((client, signal) => createPaseoApi(client, { signal }));
+  const retryMaxAttempts = options.observationRetry?.maxAttempts ?? OBSERVATION_MAX_INIT_ATTEMPTS;
+  const retryBaseDelayMs = options.observationRetry?.baseDelayMs ?? OBSERVATION_INIT_BASE_DELAY_MS;
+  const retryMaxDelayMs = options.observationRetry?.maxDelayMs ?? OBSERVATION_INIT_MAX_DELAY_MS;
 
   let client: GatewayDaemonClient | null = null;
   let connectPromise: Promise<GatewayDaemonClient> | null = null;
@@ -205,7 +219,12 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           connectPromise = null;
         });
     }
-    return connectPromise;
+    const pending = connectPromise;
+    const instance = await pending;
+    // P2-D: if dispose ran while this connect was in flight, fail closed.
+    // dispose awaits the same pending connect and owns closing the instance.
+    if (disposed) throw new Error("Paseo gateway is disposed");
+    return instance;
   }
 
   async function listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]> {
@@ -285,7 +304,15 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         page: { limit: PAGE_LIMIT, cursor: pageInfo.nextCursor },
       });
       for (const entry of next.entries) into.push(agentRecordFromSnapshot(entry.agent));
-      if (next.pageInfo.nextCursor === pageInfo.nextCursor) return;
+      if (next.pageInfo.nextCursor === pageInfo.nextCursor) {
+        // P2-D: a stalled cursor truncates the snapshot. Surface it (aligned
+        // with listAgents, which throws) instead of silently dropping pages;
+        // layers 2/3 still backstop shared-session safety at delete time.
+        log.warn(
+          "[archived-session-cleanup] observation pagination stalled: repeated nextCursor; snapshot may be incomplete",
+        );
+        return;
+      }
       pageInfo = next.pageInfo;
     }
   }
@@ -296,6 +323,8 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     const releasers: Array<() => void> = [];
     let observationApi: PaseoApi | null = null;
     let resyncInFlight = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let initAttempt = 0;
 
     const emitSnapshot = async (api: PaseoApi, first: PaseoAgentListResult): Promise<void> => {
       const records = first.entries.map((entry) => agentRecordFromSnapshot(entry.agent));
@@ -318,75 +347,125 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       })();
     };
 
-    void (async () => {
-      try {
-        const daemon = await ensureClient();
-        if (stopped) return;
-        const api = apiFactory(daemon, abort.signal);
-        observationApi = api;
-
-        const listed = await api.agents.list({
-          filter: { ...FULL_AGENT_FILTER },
-          subscribe: {},
-        });
-        if (stopped) {
-          await listed.subscription.release().catch(() => {});
-          return;
-        }
-        releasers.push(() => void listed.subscription.release().catch(() => {}));
-        await emitSnapshot(api, listed);
-
-        listed.subscription.subscribe({
-          snapshot: (snapshot) => {
-            // Reconnect restore: a fresh (possibly partial) full snapshot.
-            void emitSnapshot(api, snapshot).catch((error) => {
-              if (!stopped) callbacks.onError?.(error);
-            });
-          },
-          update: (message) => {
-            if (stopped || message.type !== "agent_update") return;
-            if (message.payload.kind === "remove") {
-              callbacks.onDeleted(message.payload.agentId);
-            } else {
-              callbacks.onUpdate(agentRecordFromSnapshot(message.payload.agent));
-            }
-          },
-        });
-
-        // `agent_deleted` is delivered on the driver's normalized event stream.
-        releasers.push(
-          daemon.subscribe((event) => {
-            if (!stopped && event.type === "agent_deleted") callbacks.onDeleted(event.agentId);
-          }),
-        );
-
-        // server_info observation: after a daemon (re)start, resync the full
-        // snapshot so the in-memory index converges even if events were missed.
-        const events = api.observeEvents(["status.server_info"], { signal: abort.signal });
-        releasers.push(() => void events.release().catch(() => {}));
-        events.subscribe({
-          snapshot: () => {},
-          update: (message) => {
-            if (
-              message.type === "status" &&
-              (message.payload as { status?: string }).status === "server_info"
-            ) {
-              resync(api);
-            }
-          },
-        });
-      } catch (error) {
-        if (!stopped) {
-          log.warn("[archived-session-cleanup] gateway observation unavailable", error);
-          callbacks.onError?.(error);
+    // Release any partially-built observation before a retry or give-up so a
+    // failed attempt never leaks an api instance or subscription.
+    const cleanupPartial = (): void => {
+      for (const release of releasers) {
+        try {
+          release();
+        } catch {
+          // already released
         }
       }
-    })();
+      releasers.length = 0;
+      if (observationApi) {
+        void observationApi.dispose().catch(() => {});
+        observationApi = null;
+      }
+    };
+
+    const setup = async (): Promise<void> => {
+      const daemon = await ensureClient();
+      if (stopped) return;
+      const api = apiFactory(daemon, abort.signal);
+      if (stopped) {
+        void api.dispose().catch(() => {});
+        return;
+      }
+      observationApi = api;
+
+      const listed = await api.agents.list({
+        filter: { ...FULL_AGENT_FILTER },
+        subscribe: {},
+      });
+      if (stopped) {
+        await listed.subscription.release().catch(() => {});
+        return;
+      }
+      releasers.push(() => void listed.subscription.release().catch(() => {}));
+      await emitSnapshot(api, listed);
+
+      listed.subscription.subscribe({
+        snapshot: (snapshot) => {
+          // Reconnect restore: a fresh (possibly partial) full snapshot.
+          void emitSnapshot(api, snapshot).catch((error) => {
+            if (!stopped) callbacks.onError?.(error);
+          });
+        },
+        update: (message) => {
+          if (stopped || message.type !== "agent_update") return;
+          if (message.payload.kind === "remove") {
+            callbacks.onDeleted(message.payload.agentId);
+          } else {
+            callbacks.onUpdate(agentRecordFromSnapshot(message.payload.agent));
+          }
+        },
+      });
+
+      // `agent_deleted` is delivered on the driver's normalized event stream.
+      releasers.push(
+        daemon.subscribe((event) => {
+          if (!stopped && event.type === "agent_deleted") callbacks.onDeleted(event.agentId);
+        }),
+      );
+
+      // server_info observation: after a daemon (re)start, resync the full
+      // snapshot so the in-memory index converges even if events were missed.
+      const events = api.observeEvents(["status.server_info"], { signal: abort.signal });
+      releasers.push(() => void events.release().catch(() => {}));
+      events.subscribe({
+        snapshot: () => {},
+        update: (message) => {
+          if (
+            message.type === "status" &&
+            (message.payload as { status?: string }).status === "server_info"
+          ) {
+            resync(api);
+          }
+        },
+      });
+    };
+
+    // P2-D: bounded exponential backoff. A transient startup failure (daemon
+    // not yet listening, credential not yet written) recovers automatically
+    // instead of leaving observation dead until the next plugin reload.
+    const runAttempt = async (): Promise<void> => {
+      initAttempt += 1;
+      try {
+        await setup();
+      } catch (error) {
+        if (stopped) return;
+        cleanupPartial();
+        callbacks.onError?.(error);
+        if (initAttempt >= retryMaxAttempts) {
+          log.warn(
+            `[archived-session-cleanup] gateway observation init failed after ${initAttempt} attempts; giving up until reload`,
+            error,
+          );
+          return;
+        }
+        const delay = Math.min(retryBaseDelayMs * 2 ** (initAttempt - 1), retryMaxDelayMs);
+        log.warn(
+          `[archived-session-cleanup] gateway observation unavailable (attempt ${initAttempt}/${retryMaxAttempts}); retrying in ${delay}ms`,
+          error,
+        );
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          void runAttempt();
+        }, delay);
+      }
+    };
+
+    void runAttempt();
 
     const stop = (): void => {
       if (stopped) return;
       stopped = true;
       abort.abort();
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
       for (const release of releasers) {
         try {
           release();
@@ -426,9 +505,13 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       backgroundAbort = null;
       await api.dispose().catch(() => {});
     }
+    const pending = connectPromise;
     const instance = client;
     client = null;
     connectPromise = null;
+    // P2-D: await any in-flight connect so its resulting instance is closed
+    // here too, instead of leaking a connection that resolves after dispose.
+    if (pending) await pending.catch(() => {});
     if (instance) await instance.close().catch(() => {});
   }
 

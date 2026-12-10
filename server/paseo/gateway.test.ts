@@ -423,6 +423,38 @@ describe("managed local connection", () => {
     await expect(gateway.deleteAgent("agent-2")).rejects.toThrow(/disposed/);
   });
 
+  test("P2-D: dispose during an in-flight connect closes the instance and fails the pending call closed", async () => {
+    const daemon = makeFakeDaemon();
+    let releaseConnect!: () => void;
+    daemon.connect.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseConnect = () => {
+            daemon.isConnected = true;
+            resolve();
+          };
+        }),
+    );
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+    });
+
+    const pendingDelete = gateway.deleteAgent("agent-1");
+    await flush(2);
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+
+    // Dispose while the connect is still in flight, then let it resolve.
+    const disposing = gateway.dispose();
+    releaseConnect();
+    await disposing;
+
+    // The in-flight operation fails closed and the instance is closed exactly once.
+    await expect(pendingDelete).rejects.toThrow(/disposed/);
+    expect(daemon.close).toHaveBeenCalledTimes(1);
+    expect(daemon.deleteAgent).not.toHaveBeenCalled();
+  });
+
   test("refuses a non-loopback daemon address before constructing a client", async () => {
     await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "192.168.1.5:6767" }), "utf8");
     const factory = vi.fn();
@@ -718,6 +750,89 @@ describe("startObservation", () => {
     await flush();
     expect(callbacks.onError).toHaveBeenCalledTimes(1);
     expect(callbacks.onSnapshot).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("P2-D: observation init failure retries with bounded backoff and recovers", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {} },
+      observationRetry: { baseDelayMs: 100, maxDelayMs: 200, maxAttempts: 4 },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn((_records: PaseoAgentRecord[]) => {}),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    gateway.startObservation(callbacks);
+    await flush(2);
+    // First attempt failed and scheduled a retry; no snapshot yet.
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    expect(callbacks.onSnapshot).not.toHaveBeenCalled();
+
+    // Let the backoff elapse; the second attempt connects and emits the snapshot.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await flush(2);
+    expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+    expect(callbacks.onSnapshot.mock.calls[0]![0].map((r) => r.id)).toEqual(["a1"]);
+    expect(daemon.connect).toHaveBeenCalledTimes(2);
+    await gateway.dispose();
+  });
+
+  test("P2-D: observation init gives up after the bounded attempt count", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValue(new Error("daemon offline"));
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      logger: { warn: () => {} },
+      observationRetry: { baseDelayMs: 1, maxDelayMs: 2, maxAttempts: 3 },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    gateway.startObservation(callbacks);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await flush();
+    expect(daemon.connect).toHaveBeenCalledTimes(3);
+    expect(callbacks.onError).toHaveBeenCalledTimes(3);
+    expect(callbacks.onSnapshot).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("P2-D: stop during the backoff window cancels the pending retry", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValue(new Error("daemon offline"));
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      logger: { warn: () => {} },
+      observationRetry: { baseDelayMs: 150, maxDelayMs: 150, maxAttempts: 5 },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    const stop = gateway.startObservation(callbacks);
+    await flush(2);
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    stop();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await flush(2);
+    // The scheduled retry was cancelled: no further connect attempts.
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 });
