@@ -17,6 +17,15 @@
  *    serialized collection against the last persisted bytes, so a no-op
  *    add/remove/setError NEVER writes the disk.
  *  - Writes are atomic: sibling tmp file + rename.
+ *  - Abnormal loads never clobber the original. A queue that PARSES but has
+ *    the wrong shape, or does not parse at all, is provably corrupt and is
+ *    renamed aside to a timestamped backup before the store starts empty. A
+ *    queue that cannot be READ (non-ENOENT error) has unknown content — it may
+ *    be a perfectly valid file that is merely locked — so it is never moved or
+ *    overwritten: the store starts empty in memory, persistence is blocked, and
+ *    the blocker is re-checked on every later load/mutation until the file is
+ *    readable (adopted/merged, or isolated when it proves corrupt) or gone.
+ *    A corrupt file that could not be renamed aside stays blocked the same way.
  *  - One-time lossless migration: when this file does not exist yet, pending
  *    items are migrated from the legacy v0.2.0 ledger (both the historical
  *    `plugin-data/...` location actually written by the old store and the
@@ -144,6 +153,21 @@ export function migrateLegacyLedgerEntries(
   return items;
 }
 
+function errnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
+}
+
+/** Valid items of a parsed queue document, keyed by agent id. */
+function buildItemMap(items: unknown[], log: { warn: (...args: unknown[]) => void }): Map<string, PendingNativeCleanupItem> {
+  const map = new Map<string, PendingNativeCleanupItem>();
+  for (const rawItem of items) {
+    const item = coerceItem(rawItem);
+    if (item) map.set(item.agentId, item);
+    else log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", rawItem);
+  }
+  return map;
+}
+
 class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   readonly filePath: string;
   private readonly paseoHome: string;
@@ -158,11 +182,15 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   private lastPersistedSignature: string | null = null;
   private tmpSeq = 0;
   /**
-   * Set when a corrupt queue could NOT be renamed aside. The original evidence
-   * must never be overwritten, so persistence is refused until the file is
-   * repaired or isolated by hand (fail-closed, memory-only queue).
+   * Why persistence is currently refused (fail-closed, memory-only queue):
+   *  - `unreadable`: the on-disk queue could not be read (non-ENOENT). Its
+   *    content is unknown, so it is neither moved nor overwritten.
+   *  - `isolation-failed`: a provably corrupt queue could not be renamed
+   *    aside; the original evidence must never be overwritten.
+   * Either way `attemptRecoveryLocked()` re-checks on every later
+   * load/mutation and clears the block as soon as the condition is gone.
    */
-  private isolationBlocked = false;
+  private persistBlocked: "unreadable" | "isolation-failed" | null = null;
 
   constructor(options: PendingNativeCleanupStoreOptions) {
     this.paseoHome = options.paseoHome ?? resolvePaseoHome();
@@ -186,8 +214,8 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   /** Atomic persist, skipped entirely when the collection did not change. */
   private async persistIfDirty(): Promise<void> {
-    // Never overwrite a corrupt original that could not be isolated aside.
-    if (this.isolationBlocked) return;
+    // Never write while an unreadable or not-yet-isolated original is in place.
+    if (!(await this.attemptRecoveryLocked())) return;
     const signature = this.signature();
     if (signature === this.lastPersistedSignature) return;
     const dir = path.dirname(this.filePath);
@@ -212,17 +240,20 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     try {
       raw = await readFile(this.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        this.log.warn(
-          `[archived-session-cleanup] Could not read pending cleanup queue ${this.filePath}`,
-          error,
-        );
-        this.itemsMap = new Map();
-        this.lastPersistedSignature = null;
+      if (errnoCode(error) === "ENOENT") {
+        // First run: one-time lossless migration from the legacy ledger.
+        await this.migrateFromLegacyLedger();
         return;
       }
-      // First run: one-time lossless migration from the legacy ledger.
-      await this.migrateFromLegacyLedger();
+      // Non-ENOENT: the content is unknown (possibly a valid queue that is
+      // locked or temporarily unreadable). Never start empty and overwrite it.
+      this.persistBlocked = "unreadable";
+      this.itemsMap = new Map();
+      this.lastPersistedSignature = null;
+      this.log.warn(
+        `[archived-session-cleanup] Could not read pending cleanup queue ${this.filePath}; refusing to overwrite it until it becomes readable`,
+        error,
+      );
       return;
     }
 
@@ -230,32 +261,31 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      await this.isolateCorruptFile("Corrupt pending cleanup queue");
-      this.itemsMap = new Map();
-      this.lastPersistedSignature = null;
+      await this.startEmptyAfterIsolation("Corrupt pending cleanup queue");
       return;
     }
     const items = (parsed as { items?: unknown } | null)?.items;
     if (!Array.isArray(items)) {
-      await this.isolateCorruptFile("Invalid pending cleanup queue shape");
-      this.itemsMap = new Map();
-      this.lastPersistedSignature = null;
+      await this.startEmptyAfterIsolation("Invalid pending cleanup queue shape");
       return;
     }
-    this.itemsMap = new Map();
-    for (const rawItem of items) {
-      const item = coerceItem(rawItem);
-      if (item) this.itemsMap.set(item.agentId, item);
-      else this.log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", rawItem);
-    }
+    this.itemsMap = buildItemMap(items, this.log);
     this.lastPersistedSignature = this.signature();
   }
 
+  /** Isolate a provably corrupt queue, then start empty (blocked if it failed). */
+  private async startEmptyAfterIsolation(reason: string): Promise<void> {
+    await this.isolateCorruptFile(reason);
+    this.itemsMap = new Map();
+    this.lastPersistedSignature = null;
+  }
+
   /**
-   * P2-B: a corrupt queue is renamed aside to a timestamped backup BEFORE the
-   * store starts empty, so the original evidence is preserved and the next
-   * write creates a fresh file instead of clobbering the corrupt original. If
-   * the rename itself fails, persistence is blocked (never overwrite evidence).
+   * P2-B / R2 P2-1: a corrupt queue is renamed aside to a timestamped backup
+   * BEFORE the store starts empty, so the original evidence is preserved and
+   * the next write creates a fresh file instead of clobbering the corrupt
+   * original. If the rename fails, persistence is blocked (never overwrite
+   * evidence) and retried by `attemptRecoveryLocked()` on later mutations.
    */
   private async isolateCorruptFile(reason: string): Promise<void> {
     const ts = this.now().toISOString().replace(/[:.]/g, "-");
@@ -264,16 +294,83 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     const backupPath = path.join(dir, `${base}.corrupt-${ts}.json`);
     try {
       await rename(this.filePath, backupPath);
+      this.persistBlocked = null;
       this.log.warn(
         `[archived-session-cleanup] ${reason} ${this.filePath}; isolated to ${backupPath} and starting empty`,
       );
     } catch (error) {
-      this.isolationBlocked = true;
+      if (errnoCode(error) === "ENOENT") {
+        // Removed or moved by hand in the meantime: nothing left to protect.
+        this.unblock(`${reason} ${this.filePath} is already gone`);
+        return;
+      }
+      this.persistBlocked = "isolation-failed";
       this.log.warn(
         `[archived-session-cleanup] ${reason} ${this.filePath}; could not isolate to ${backupPath}, refusing to overwrite the original`,
         error,
       );
     }
+  }
+
+  private unblock(message: string): void {
+    const was = this.persistBlocked;
+    this.persistBlocked = null;
+    if (was) {
+      this.log.warn(`[archived-session-cleanup] Pending cleanup queue persistence resumed: ${message}`);
+    }
+  }
+
+  /**
+   * Re-check the blocker, one attempt per later load/mutation (no timers, no
+   * background loop). Recovery succeeds when
+   *  - the file is gone (removed/isolated by hand) → fresh start;
+   *  - it reads and parses → its items are merged into memory (items recorded
+   *    while blocked are newer and win per agent id), so nothing is lost;
+   *  - it reads but is corrupt → it is isolated now (still blocked if that fails).
+   * Returns false while still blocked: the caller must not write.
+   */
+  private async attemptRecoveryLocked(): Promise<boolean> {
+    if (!this.persistBlocked) return true;
+    let raw: string;
+    try {
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT") {
+        this.lastPersistedSignature = null;
+        this.unblock(`${this.filePath} was removed by hand`);
+        return true;
+      }
+      this.log.warn(
+        `[archived-session-cleanup] Pending cleanup queue ${this.filePath} is still unreadable; refusing to overwrite it`,
+        error,
+      );
+      return false;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = undefined;
+    }
+    const items = (parsed as { items?: unknown } | null | undefined)?.items;
+    if (Array.isArray(items)) {
+      const diskMap = buildItemMap(items, this.log);
+      // Keep the on-disk order; an item recorded while blocked is newer and
+      // replaces its stale on-disk copy in place. Memory-only items follow.
+      const merged = new Map<string, PendingNativeCleanupItem>();
+      for (const [agentId, item] of diskMap) merged.set(agentId, this.itemsMap.get(agentId) ?? item);
+      for (const [agentId, item] of this.itemsMap) {
+        if (!diskMap.has(agentId)) merged.set(agentId, item);
+      }
+      this.itemsMap = merged;
+      // Dirty check against what is on disk now; memory-only items force a write.
+      this.lastPersistedSignature = JSON.stringify({ version: 1, items: [...diskMap.values()] });
+      this.unblock(`${this.filePath} is readable again; ${diskMap.size} queued item(s) merged`);
+      return true;
+    }
+    await this.isolateCorruptFile("Corrupt pending cleanup queue");
+    return !this.persistBlocked;
   }
 
   private async migrateFromLegacyLedger(): Promise<void> {
@@ -326,7 +423,13 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   }
 
   load(): Promise<void> {
-    if (this.loaded) return this.loadPromise ?? Promise.resolve();
+    if (this.loaded) {
+      if (!this.persistBlocked) return this.loadPromise ?? Promise.resolve();
+      // The first load hit an unreadable/unisolated queue: re-check it now.
+      return this.enqueue(async () => {
+        await this.attemptRecoveryLocked();
+      });
+    }
     if (!this.loadPromise) {
       this.loadPromise = this.enqueue(async () => {
         // A queued mutation may have auto-loaded already; never read twice.

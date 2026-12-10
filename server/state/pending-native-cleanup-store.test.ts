@@ -17,6 +17,8 @@ const harness = vi.hoisted(() => ({
   writes: 0,
   renames: 0,
   reads: [] as string[],
+  /** Scripted readFile failures: each entry fails `remaining` calls on `file`. */
+  readFailures: [] as Array<{ file: string; code: string; remaining: number }>,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -32,11 +34,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       return actual.rename(...args);
     },
     readFile: async (...args: Parameters<typeof actual.readFile>) => {
-      if (typeof args[0] === "string") harness.reads.push(args[0]);
+      if (typeof args[0] === "string") {
+        harness.reads.push(args[0]);
+        const failure = harness.readFailures.find((entry) => entry.file === args[0]);
+        if (failure) {
+          failure.remaining -= 1;
+          if (failure.remaining <= 0) harness.readFailures.splice(harness.readFailures.indexOf(failure), 1);
+          throw Object.assign(new Error(`EACCES: ${args[0]}, permission denied`), { code: failure.code });
+        }
+      }
       return actual.readFile(...args);
     },
   };
 });
+
+/** Make the next `remaining` reads of `file` fail with the given errno code. */
+function failReadsOf(file: string, code: string, remaining: number): void {
+  harness.readFailures.push({ file, code, remaining });
+}
 
 let home: string;
 
@@ -65,6 +80,7 @@ beforeEach(async () => {
   harness.writes = 0;
   harness.renames = 0;
   harness.reads = [];
+  harness.readFailures = [];
 });
 
 afterEach(async () => {
@@ -457,6 +473,146 @@ describe("corrupt queue file", () => {
     // A mutation must NOT clobber the corrupt original that could not be isolated.
     await store.add(item("newcomer"));
     expect(await readFile(original, "utf8")).toBe("{corrupt");
+  });
+
+  /**
+   * P2-1 (R2): the non-ENOENT read failure and the blocked-isolation state are
+   * the same class as corrupt-file handling. An UNREADABLE queue has unknown
+   * content (possibly a perfectly valid queue that is merely locked), so it is
+   * never renamed aside or overwritten: persistence is blocked and re-checked
+   * on every later load/mutation until the file is readable, corrupt (then it
+   * is isolated), or gone. Fixtures: real filesystem; only `readFile` failures
+   * are injected.
+   */
+  describe("unreadable or not-yet-isolated queue (P2-1 recovery)", () => {
+    async function queueFile(content: string): Promise<string> {
+      const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+      await mkdir(queueDir, { recursive: true });
+      const original = path.join(queueDir, "pending-native-cleanups.json");
+      await writeFile(original, content, "utf8");
+      return original;
+    }
+
+    function idsOf(raw: string): string[] {
+      return JSON.parse(raw).items.map((entry: { agentId: string }) => entry.agentId);
+    }
+
+    test("a transient read failure never overwrites the queue; on-disk items are merged back once readable", async () => {
+      const original = await queueFile(JSON.stringify({ version: 1, items: [item("on-disk")] }));
+      failReadsOf(original, "EACCES", 1);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      expect(store.list()).toEqual([]);
+
+      await store.add(item("newcomer"));
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["on-disk", "newcomer"]);
+      expect(store.list().map((entry) => entry.agentId)).toEqual(["on-disk", "newcomer"]);
+    });
+
+    test("an item (re-)enqueued in memory while unreadable wins over a stale on-disk copy of the same id", async () => {
+      const original = await queueFile(JSON.stringify({ version: 1, items: [item("a1")] }));
+      failReadsOf(original, "EBUSY", Number.POSITIVE_INFINITY);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      // The residual is re-detected and enqueued with a newer error while the
+      // file is still unreadable; the on-disk copy still says lastError:null.
+      const newer = { ...item("a1"), lastError: "retry failed" };
+      await store.add(newer);
+      harness.readFailures.length = 0;
+      await store.add(item("a2"));
+      const persisted = JSON.parse(await readFile(original, "utf8"));
+      expect(persisted.items).toEqual([newer, item("a2")]);
+    });
+
+    test("while the file stays unreadable nothing is written over it", async () => {
+      const before = JSON.stringify({ version: 1, items: [item("on-disk")] });
+      const original = await queueFile(before);
+      failReadsOf(original, "EBUSY", Number.POSITIVE_INFINITY);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      await store.add(item("newcomer"));
+      await store.add(item("another"));
+      harness.readFailures.length = 0;
+      expect(await readFile(original, "utf8")).toBe(before);
+      // The items are kept in memory only; a restart re-reads the intact file.
+      expect(store.list().map((entry) => entry.agentId)).toEqual(["newcomer", "another"]);
+    });
+
+    test("a later load() recovers once the file is readable, without any mutation or write", async () => {
+      const original = await queueFile(JSON.stringify({ version: 1, items: [item("on-disk")] }));
+      failReadsOf(original, "EIO", 1);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      expect(store.list()).toEqual([]);
+      harness.renames = 0;
+
+      await store.load();
+      expect(store.list().map((entry) => entry.agentId)).toEqual(["on-disk"]);
+      expect(harness.renames).toBe(0);
+    });
+
+    test("an unreadable file that proves corrupt once readable is isolated, never overwritten", async () => {
+      const original = await queueFile("{corrupt");
+      failReadsOf(original, "EACCES", 1);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      await store.add(item("newcomer"));
+
+      const backups = (await readdir(path.dirname(original))).filter((name) => /\.corrupt-.*\.json$/.test(name));
+      expect(backups).toHaveLength(1);
+      expect(await readFile(path.join(path.dirname(original), backups[0]!), "utf8")).toBe("{corrupt");
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["newcomer"]);
+    });
+
+    /** Park the store in the "corrupt file could not be isolated" state. */
+    async function blockedIsolation(): Promise<{ store: ReturnType<typeof createPendingNativeCleanupStore>; original: string; blocker: string }> {
+      const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+      await mkdir(queueDir, { recursive: true });
+      const original = path.join(queueDir, "pending-native-cleanups.json");
+      await writeFile(original, "{corrupt", "utf8");
+      const fixedNow = new Date("2026-12-10T00:00:00.000Z");
+      const ts = fixedNow.toISOString().replace(/[:.]/g, "-");
+      const blocker = path.join(queueDir, `pending-native-cleanups.corrupt-${ts}.json`);
+      await mkdir(blocker, { recursive: true });
+      const store = createPendingNativeCleanupStore({
+        paseoHome: home,
+        logger: { warn: vi.fn() },
+        now: () => fixedNow,
+      });
+      await store.load();
+      await store.add(item("newcomer"));
+      expect(await readFile(original, "utf8")).toBe("{corrupt");
+      return { store, original, blocker };
+    }
+
+    test("isolation blocked: persistence resumes once the corrupt original is removed by hand", async () => {
+      const { store, original } = await blockedIsolation();
+      await rm(original, { force: true });
+
+      await store.add(item("second"));
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["newcomer", "second"]);
+    });
+
+    test("isolation blocked: the next mutation retries isolation once the blocker is gone", async () => {
+      const { store, original, blocker } = await blockedIsolation();
+      await rm(blocker, { recursive: true, force: true });
+
+      await store.add(item("second"));
+      expect(await readFile(blocker, "utf8")).toBe("{corrupt");
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["newcomer", "second"]);
+    });
+
+    test("isolation blocked: a hand-repaired valid queue is merged, not discarded", async () => {
+      const { store, original, blocker } = await blockedIsolation();
+      await writeFile(original, JSON.stringify({ version: 1, items: [item("hand-repaired")] }), "utf8");
+
+      await store.add(item("second"));
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["hand-repaired", "newcomer", "second"]);
+      // The repaired file was adopted in place: no isolation backup was made
+      // (the only matching entry is the fixture's own blocker directory).
+      const corruptEntries = (await readdir(path.dirname(original))).filter((name) => name.includes(".corrupt-"));
+      expect(corruptEntries).toEqual([path.basename(blocker)]);
+    });
   });
 
   test("invalid items are skipped while valid ones survive", async () => {
