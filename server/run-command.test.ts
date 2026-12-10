@@ -120,6 +120,31 @@ describe("createRunCommand bounded execution (injected primitives)", () => {
     await expect(promise).resolves.toEqual({ stdout: "out", stderr: "err" });
   });
 
+  test("decodes a multi-byte UTF-8 character split across data chunks (P2-2)", async () => {
+    const child = fakeChild(21);
+    const run = createRunCommand({ spawn: () => child as never, kill: () => {}, platform: "linux" });
+    const promise = run("codex", ["delete", "t-1"], { timeoutMs: 1_000 });
+    // "删除会话 abc ✓": every multi-byte character is cut at a byte boundary.
+    const bytes = Buffer.from("删除会话 abc ✓", "utf8");
+    child.stdout.emit("data", bytes.subarray(0, 1)); // first byte of 删
+    child.stdout.emit("data", bytes.subarray(1, 3)); // rest of 删
+    child.stderr.emit("data", bytes.subarray(3, 5)); // first two bytes of 除
+    child.stderr.emit("data", bytes.subarray(5)); // rest of the stream
+    child.emit("close", 0, null);
+    await expect(promise).resolves.toEqual({ stdout: "删", stderr: "除会话 abc ✓" });
+  });
+
+  test("a non-zero exit reports stderr that was split inside a multi-byte character intact", async () => {
+    const child = fakeChild(22);
+    const run = createRunCommand({ spawn: () => child as never, kill: () => {}, platform: "linux" });
+    const promise = run("codex", ["delete", "t-1"], { timeoutMs: 1_000 });
+    const bytes = Buffer.from("找不到会话", "utf8");
+    child.stderr.emit("data", bytes.subarray(0, 2));
+    child.stderr.emit("data", bytes.subarray(2));
+    child.emit("close", 1, null);
+    await expect(promise).rejects.toThrow(/failed: 找不到会话/);
+  });
+
   test("a non-zero exit rejects with the stderr detail", async () => {
     const child = fakeChild(12);
     const run = createRunCommand({ spawn: () => child as never, kill: () => {}, platform: "linux" });
@@ -206,6 +231,21 @@ describe("createRunCommand bounded execution (injected primitives)", () => {
     });
     expect(Date.now() - started).toBeLessThan(1_000);
     expect(killCalls).toContainEqual([-777, "SIGKILL"]);
+  });
+});
+
+/**
+ * P2-2 real-process regression on every platform: a child that writes one
+ * multi-byte character in separate writes must arrive intact, exactly like the
+ * former execFile whole-buffer decoding.
+ */
+describe("createRunCommand real UTF-8 output", () => {
+  test("a character written byte-by-byte from a real child decodes intact", async () => {
+    const script =
+      'process.stdout.write(Buffer.from([0xe5]));' +
+      'setTimeout(() => { process.stdout.write(Buffer.from([0x88, 0xa0])); process.stdout.write("\\n"); }, 30);';
+    const run: RunCommand = createRunCommand();
+    await expect(run(process.execPath, ["-e", script])).resolves.toEqual({ stdout: "删\n", stderr: "" });
   });
 });
 

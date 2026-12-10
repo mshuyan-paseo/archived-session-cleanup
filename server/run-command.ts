@@ -1,5 +1,6 @@
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export interface CommandResult {
   stdout: string;
@@ -131,6 +132,12 @@ export function createRunCommand(primitives: RunCommandPrimitives = {}): RunComm
       let stderr = "";
       let stdoutBytes = 0;
       let stderrBytes = 0;
+      // A pipe chunk may end in the middle of a multi-byte UTF-8 character.
+      // Each stream keeps its own decoder so the pending bytes are joined with
+      // the next chunk instead of becoming U+FFFD (the former execFile decoded
+      // one whole buffer, so per-chunk toString would be a regression).
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
       let settled = false;
       let timedOut = false;
       let bufferExceeded = false;
@@ -180,10 +187,12 @@ export function createRunCommand(primitives: RunCommandPrimitives = {}): RunComm
         }
       };
 
-      const collect = (which: "stdout" | "stderr") => (chunk: Buffer | string) => {
+      const collect = (which: "stdout" | "stderr", decoder: StringDecoder) => (chunk: Buffer | string) => {
         if (settled) return;
+        // Count raw bytes (never decoded characters) against the cap: a byte
+        // held back by the decoder was already counted when its chunk arrived.
         const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk, "utf8") : chunk.length;
-        const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        const text = decoder.write(chunk);
         if (which === "stdout") {
           stdout += text;
           stdoutBytes += bytes;
@@ -203,8 +212,8 @@ export function createRunCommand(primitives: RunCommandPrimitives = {}): RunComm
         }
       };
 
-      child.stdout?.on("data", collect("stdout"));
-      child.stderr?.on("data", collect("stderr"));
+      child.stdout?.on("data", collect("stdout", stdoutDecoder));
+      child.stderr?.on("data", collect("stderr", stderrDecoder));
 
       child.on("error", (error) => {
         // Spawn failure (e.g. ENOENT): preserve the original code so adapters
@@ -219,6 +228,9 @@ export function createRunCommand(primitives: RunCommandPrimitives = {}): RunComm
       });
 
       child.on("close", (code, signal) => {
+        // Flush bytes the decoders still hold so the final text is complete.
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         if (timedOut) {
           settle(codedError("TIMEOUT", `${command} timed out after ${timeoutMs}ms and was terminated`));
           return;
