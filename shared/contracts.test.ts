@@ -2,9 +2,12 @@ import { describe, expect, test } from "vitest";
 
 import {
   auditCategorySchema,
+  cleanupArchivedSessions,
   cleanupResultSchema,
   consistencyRepairRpc,
   crossHostOrphanChildSchema,
+  MAX_BATCH_SIZE,
+  unarchiveArchivedSessions,
   uncleanedNativeResidualSchema,
 } from "./contracts";
 
@@ -147,5 +150,25 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   test("defaults dryRun to true", () => {
     const parsed = input.parse({ categories: ["orphanWorkspaceAgents"] });
     expect(parsed.dryRun).toBe(true);
+  });
+});
+
+describe("cleanup/unarchive single-batch cap (P2-C)", () => {
+  const ids = (count: number): string[] =>
+    Array.from({ length: count }, (_, index) => `agent-${index}`);
+
+  test("cleanup accepts exactly MAX_BATCH_SIZE ids and rejects one more", () => {
+    expect(cleanupArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE) }).success).toBe(true);
+    expect(cleanupArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE + 1) }).success).toBe(false);
+  });
+
+  test("unarchive accepts exactly MAX_BATCH_SIZE ids and rejects one more", () => {
+    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE) }).success).toBe(true);
+    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE + 1) }).success).toBe(false);
+  });
+
+  test("an empty batch is still rejected by both RPCs", () => {
+    expect(cleanupArchivedSessions.input.safeParse({ agentIds: [] }).success).toBe(false);
+    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: [] }).success).toBe(false);
   });
 });

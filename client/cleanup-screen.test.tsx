@@ -6,11 +6,13 @@ import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 
 import { ArchivedCleanupScreen } from "./cleanup-screen";
 import { PLUGIN_VERSION } from "../shared/version";
-import type {
-  AuditCategory,
-  ConsistencyRepairReport,
-  RepairResult,
-  UnarchiveResult,
+import {
+  MAX_BATCH_SIZE,
+  type AuditCategory,
+  type CleanupResult,
+  type ConsistencyRepairReport,
+  type RepairResult,
+  type UnarchiveResult,
 } from "../shared/contracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
@@ -44,7 +46,9 @@ const harness = vi.hoisted(() => {
     state.listCalls += 1;
     return { items: state.items };
   };
-  const cleanupRpc = async () => ({ results: [] });
+  const cleanupRpc = vi.fn(async (_input: { agentIds: string[] }) => ({
+    results: [] as CleanupResult[],
+  }));
   const unarchiveRpc = vi.fn(async () => ({ results: state.unarchiveResults }));
   // Records how many list refreshes had completed when the host navigated,
   // so tests can prove the list is reloaded before the session is opened.
@@ -208,6 +212,7 @@ beforeEach(() => {
   harness.state.unarchiveResults = [];
   harness.auditRpc.mockClear();
   harness.repairRpc.mockClear();
+  harness.cleanupRpc.mockClear();
   harness.openAgent.mockClear();
   harness.unarchiveRpc.mockClear();
   harness.toastShow.mockReset();
@@ -786,3 +791,43 @@ test("a host navigation that throws degrades to the plain success toast without 
 
   await act(async () => renderer.unmount());
 });
+
+test("P2-C: a selection larger than the batch cap is submitted in bounded batches", async () => {
+  const total = MAX_BATCH_SIZE + 5;
+  harness.state.items = Array.from({ length: total }, (_, index) => ({
+    agentId: `agent-${index}`,
+    provider: "codex",
+    title: `Title ${index}`,
+    cwd: "C:\\workspace",
+    archivedAt: "2026-11-05T00:00:00.000Z",
+  }));
+  harness.cleanupRpc.mockImplementation(async ({ agentIds }: { agentIds: string[] }) => ({
+    results: agentIds.map((agentId) => ({
+      agentId,
+      status: "deleted" as const,
+      providerDeleted: true,
+      paseoDeleted: true,
+      error: null,
+      provider: "codex",
+      nativeSessionId: `native-${agentId}`,
+    })),
+  }));
+  const renderer = await renderScreen();
+
+  // Select all, open the batch confirmation, then confirm the permanent delete.
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  const batches = harness.cleanupRpc.mock.calls.map(([input]) => input.agentIds);
+  expect(batches).toHaveLength(2);
+  expect(batches.every((ids) => ids.length > 0 && ids.length <= MAX_BATCH_SIZE)).toBe(true);
+  // Every selected id is submitted exactly once, in selection order.
+  expect(batches.flat()).toEqual(harness.state.items.map((item) => item.agentId));
+  expect(harness.toastError).not.toHaveBeenCalled();
+
+  await act(async () => renderer.unmount());
+}, 20_000);

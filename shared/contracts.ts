@@ -1,6 +1,14 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
+/**
+ * P2-C: one cleanup/unarchive RPC carries at most this many agent ids. A large
+ * selection is split into batches by the client so a single request can never
+ * become an unbounded, timeout-prone mega-call. The server contract rejects an
+ * over-limit batch outright.
+ */
+export const MAX_BATCH_SIZE = 200;
+
 export const archivedSessionItemSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
@@ -39,7 +47,7 @@ export const listArchivedSessions = defineRpc({
 export const cleanupArchivedSessions = defineRpc({
   name: "archived-cleanup.cleanup",
   input: z.object({
-    agentIds: z.array(z.string()).min(1),
+    agentIds: z.array(z.string()).min(1).max(MAX_BATCH_SIZE),
   }),
   output: z.object({
     results: z.array(cleanupResultSchema),
@@ -55,7 +63,7 @@ export const unarchiveResultSchema = z.object({
 export const unarchiveArchivedSessions = defineRpc({
   name: "archived-cleanup.unarchive",
   input: z.object({
-    agentIds: z.array(z.string()).min(1),
+    agentIds: z.array(z.string()).min(1).max(MAX_BATCH_SIZE),
   }),
   output: z.object({
     results: z.array(unarchiveResultSchema),

@@ -20,6 +20,7 @@ import {
   consistencyAuditRpc,
   consistencyRepairRpc,
   listArchivedSessions,
+  MAX_BATCH_SIZE,
   type ArchivedSessionItem,
   type AuditCategory,
   type CleanupResult,
@@ -29,6 +30,25 @@ import {
   type UnarchiveResult,
 } from "../shared/contracts";
 import { PLUGIN_VERSION } from "../shared/version";
+
+/**
+ * P2-C: submit a long selection as successive bounded batches so no single RPC
+ * exceeds the server's per-call cap. Results are aggregated in selection order.
+ * A batch failure propagates to the caller's error handling (the daemon already
+ * applied earlier batches; the subsequent reload reflects the real state).
+ */
+async function callInBatches<TResult>(
+  rpc: (input: { agentIds: string[] }) => Promise<{ results: TResult[] }>,
+  agentIds: string[],
+): Promise<TResult[]> {
+  const results: TResult[] = [];
+  for (let start = 0; start < agentIds.length; start += MAX_BATCH_SIZE) {
+    const batch = agentIds.slice(start, start + MAX_BATCH_SIZE);
+    const response = await rpc({ agentIds: batch });
+    results.push(...response.results);
+  }
+  return results;
+}
 
 const AUDIT_CATEGORIES: readonly AuditCategory[] = [
   "orphanWorkspaceAgents",
@@ -258,9 +278,9 @@ export function ArchivedCleanupScreen({
       if (agentIds.length === 0) return;
       setBusy(true);
       try {
-        const response = await cleanup({ agentIds });
-        setResults(response.results);
-        const failures = response.results.filter((result) => result.status !== "deleted");
+        const results = await callInBatches(cleanup, agentIds);
+        setResults(results);
+        const failures = results.filter((result) => result.status !== "deleted");
         if (failures.length > 0) {
           toast.error(failures[0]?.error ?? "部分会话删除失败");
         } else {
@@ -293,9 +313,9 @@ export function ArchivedCleanupScreen({
       if (agentIds.length === 0) return;
       setBusy(true);
       try {
-        const response = await unarchive({ agentIds });
-        setUnarchiveResults(response.results);
-        const failure = response.results.find((result) => result.status !== "unarchived");
+        const results = await callInBatches(unarchive, agentIds);
+        setUnarchiveResults(results);
+        const failure = results.find((result) => result.status !== "unarchived");
         if (failure) {
           // A partial restore must never navigate away from the failure.
           toast.error(failure.error ?? "恢复归档会话失败");
