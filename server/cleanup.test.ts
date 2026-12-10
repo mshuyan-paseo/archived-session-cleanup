@@ -75,6 +75,32 @@ describe("cleanupArchivedAgent", () => {
     expect(paseoDeleteCalled).toBe(false);
   });
 
+  test("a provider CLI TIMEOUT is a failure that keeps the Paseo record (P1-A)", async () => {
+    let paseoDeleteCalled = false;
+    const timeout = Object.assign(
+      new Error("codex timed out after 30000ms and was terminated"),
+      { code: "TIMEOUT" },
+    );
+    const result = await cleanupArchivedAgent({
+      record: record(),
+      allRecords: [record()],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          throw timeout;
+        },
+        deletePaseoAgent: async () => {
+          paseoDeleteCalled = true;
+        },
+      }),
+    });
+
+    expect(result).toMatchObject({
+      status: "provider_failed",
+      error: "codex timed out after 30000ms and was terminated",
+    });
+    expect(paseoDeleteCalled).toBe(false);
+  });
+
   test("refuses a provider session shared by another Paseo record", async () => {
     let providerDeleteCalled = false;
     const result = await cleanupArchivedAgent({

@@ -213,3 +213,39 @@ describe("deleteProviderSession", () => {
     }
   });
 });
+
+/**
+ * P1-A: a bounded-timeout failure from the provider CLI must travel up as a
+ * classifiable failure (code TIMEOUT). No adapter may swallow it as "missing"
+ * or "deleted", which would dequeue a residual that was never cleaned.
+ */
+describe("provider CLI timeout classification (P1-A)", () => {
+  const timeoutError = () =>
+    Object.assign(new Error("provider CLI timed out after 30000ms and was terminated"), {
+      code: "TIMEOUT",
+    });
+
+  test.each(["codex", "opencode", "devin", "antigravity"])(
+    "%s surfaces a TIMEOUT as a failure, never missing or deleted",
+    async (provider) => {
+      const sessionId =
+        provider === "antigravity" ? "4f3c1a2e-9b7d-4c1e-8f00-123456789abc" : "ses_123";
+      await expect(
+        deleteProviderSession(
+          {
+            id: "agent-1",
+            provider,
+            cwd: "/workspace/project",
+            archivedAt: "2026-10-22T00:00:00.000Z",
+            persistence: { provider, sessionId },
+          },
+          {
+            runCommand: async () => {
+              throw timeoutError();
+            },
+          },
+        ),
+      ).rejects.toMatchObject({ code: "TIMEOUT" });
+    },
+  );
+});
