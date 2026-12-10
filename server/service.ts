@@ -13,8 +13,9 @@ import type { PaseoApi } from "@getpaseo/client";
 
 import type { CleanupResult } from "../shared/contracts";
 import { extractNativeSessionId } from "./adapters/registry";
+import type { DeletionAuditStatus } from "./audit/audit-log";
 import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
-import type { PaseoGateway } from "./paseo/gateway";
+import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
 import { deleteProviderSession } from "./provider-delete";
 import type { ProviderLaunchResolver } from "./provider-launch";
 
@@ -117,9 +118,31 @@ export async function cleanupArchivedSessions(
   return results;
 }
 
+/**
+ * P2-F: one durable audit record per unarchive outcome, mirroring the cleanup
+ * trail. The service owns the record metadata (provider/native id/workspace),
+ * so the sink receives a complete entry; the handler stamps timestamp/source.
+ */
+export interface UnarchiveAuditRecord {
+  targetId: string;
+  provider: string | null;
+  nativeSessionId: string | null;
+  workspaceId: string | null;
+  status: DeletionAuditStatus;
+  error: string | null;
+}
+
 export interface UnarchiveSessionsDependencies {
   paseo: PaseoApi;
   gateway: PaseoGateway;
+  /** Optional durable audit sink; a write failure never breaks the restore. */
+  appendAudit?: (entry: UnarchiveAuditRecord) => Promise<void>;
+}
+
+function unarchiveAuditStatus(status: "unarchived" | "not_found" | "failed"): DeletionAuditStatus {
+  if (status === "unarchived") return "repaired";
+  if (status === "not_found") return "missing";
+  return "failed";
 }
 
 export async function unarchiveArchivedSessions(
@@ -128,12 +151,33 @@ export async function unarchiveArchivedSessions(
 ) {
   const { paseo, gateway } = dependencies;
   const records = await gateway.listAgents(paseo);
-  const results = [];
+  const results: Array<{ agentId: string; status: "unarchived" | "not_found" | "failed"; error: string | null }> = [];
+
+  const emit = async (
+    result: { agentId: string; status: "unarchived" | "not_found" | "failed"; error: string | null },
+    record: PaseoAgentRecord | undefined,
+  ): Promise<void> => {
+    results.push(result);
+    if (!dependencies.appendAudit) return;
+    try {
+      await dependencies.appendAudit({
+        targetId: result.agentId,
+        provider: record?.provider ?? null,
+        nativeSessionId: record ? extractNativeSessionId(record) : null,
+        workspaceId: record?.workspaceId ?? null,
+        status: unarchiveAuditStatus(result.status),
+        error: result.error,
+      });
+    } catch (error) {
+      // An audit write failure must never poison the restore batch.
+      console.warn("[archived-session-cleanup] unarchive audit log write failed", error);
+    }
+  };
 
   for (const agentId of agentIds) {
     const record = records.find((candidate) => candidate.id === agentId);
     if (!record) {
-      results.push({ agentId, status: "not_found" as const, error: null });
+      await emit({ agentId, status: "not_found", error: null }, undefined);
       continue;
     }
 
@@ -150,13 +194,16 @@ export async function unarchiveArchivedSessions(
       if (refreshed.archivedAt) {
         throw new Error("Paseo returned the session as archived");
       }
-      results.push({ agentId, status: "unarchived" as const, error: null });
+      await emit({ agentId, status: "unarchived", error: null }, record);
     } catch (error) {
-      results.push({
-        agentId,
-        status: "failed" as const,
-        error: error instanceof Error && error.message.trim() ? error.message : String(error),
-      });
+      await emit(
+        {
+          agentId,
+          status: "failed",
+          error: error instanceof Error && error.message.trim() ? error.message : String(error),
+        },
+        record,
+      );
     }
   }
 

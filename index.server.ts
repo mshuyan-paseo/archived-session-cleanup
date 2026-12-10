@@ -141,12 +141,33 @@ export default function contribute(server: PluginServerContext) {
     return { results };
   });
 
-  server.handle(unarchiveArchivedSessions, async ({ agentIds }, context) => ({
-    results: await unarchiveArchivedSessionsService(agentIds, {
+  server.handle(unarchiveArchivedSessions, async ({ agentIds }, context) => {
+    const results = await unarchiveArchivedSessionsService(agentIds, {
       paseo: context.paseo,
       gateway,
-    }),
-  }));
+      // P2-F: every unarchive outcome lands in the same durable audit trail as
+      // cleanup/repair, including the workspace it restored.
+      appendAudit: async (entry) => {
+        await appendDeletionAuditEntry(
+          {
+            timestamp: new Date().toISOString(),
+            source: "unarchive_rpc",
+            category: "archivedSessions",
+            targetId: entry.targetId,
+            provider: entry.provider,
+            nativeSessionId: entry.nativeSessionId,
+            workspaceId: entry.workspaceId,
+            status: entry.status,
+            error: entry.error,
+          },
+          {},
+        ).catch((error) =>
+          console.warn("[archived-session-cleanup] unarchive audit log write failed", error),
+        );
+      },
+    });
+    return { results };
+  });
 
   server.handle(consistencyAuditRpc, async (_input, context) =>
     runConsistencyAudit({ paseo: context.paseo, gateway, pendingStore }),

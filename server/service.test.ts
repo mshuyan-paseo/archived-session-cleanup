@@ -16,6 +16,7 @@ import {
   cleanupArchivedSessions,
   listArchivedSessions,
   unarchiveArchivedSessions,
+  type UnarchiveAuditRecord,
 } from "./service";
 import type {
   PendingNativeCleanupItem,
@@ -299,6 +300,67 @@ describe("unarchiveArchivedSessions", () => {
     const results = await unarchiveArchivedSessions(["missing"], { paseo, gateway });
     expect(results).toEqual([{ agentId: "missing", status: "not_found", error: null }]);
     expect(order).toEqual([]);
+  });
+});
+
+describe("unarchive audit trail (P2-F)", () => {
+  test("every outcome is audited with provider/native id/workspace, aligned with cleanup", async () => {
+    records = [record("agent-1"), record("agent-2", { workspaceId: null })];
+    (gateway.restoreWorkspace as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error("restore denied"),
+    );
+    const audited: UnarchiveAuditRecord[] = [];
+    const results = await unarchiveArchivedSessions(["agent-1", "agent-2", "missing"], {
+      paseo,
+      gateway,
+      appendAudit: async (entry) => {
+        audited.push(entry);
+      },
+    });
+
+    expect(results.map((result) => result.status)).toEqual(["failed", "unarchived", "not_found"]);
+    expect(audited).toEqual([
+      {
+        targetId: "agent-1",
+        provider: "codex",
+        nativeSessionId: "thread-agent-1",
+        workspaceId: "workspace-1",
+        status: "failed",
+        error: "restore denied",
+      },
+      {
+        targetId: "agent-2",
+        provider: "codex",
+        nativeSessionId: "thread-agent-2",
+        workspaceId: null,
+        status: "repaired",
+        error: null,
+      },
+      {
+        targetId: "missing",
+        provider: null,
+        nativeSessionId: null,
+        workspaceId: null,
+        status: "missing",
+        error: null,
+      },
+    ]);
+  });
+
+  test("an audit sink failure never breaks the restore batch", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const results = await unarchiveArchivedSessions(["agent-1"], {
+        paseo,
+        gateway,
+        appendAudit: async () => {
+          throw new Error("disk full");
+        },
+      });
+      expect(results).toEqual([{ agentId: "agent-1", status: "unarchived", error: null }]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
