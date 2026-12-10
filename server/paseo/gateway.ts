@@ -136,7 +136,14 @@ export interface PaseoGateway {
   reloadAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
   /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
   deleteAgent(agentId: string): Promise<void>;
-  /** Managed-connection workspace restore (explicit unarchive flow only). */
+  /**
+   * Managed-connection workspace restore (explicit unarchive flow only).
+   * Inspects the daemon's recovery state first: an already-active workspace
+   * (`workspace_not_archived`) is a no-op success, any other unavailable
+   * reason throws its daemon message, and only a `recoverable` workspace is
+   * actually restored. A restore rejected because another caller restored the
+   * same workspace concurrently is also treated as success.
+   */
   restoreWorkspace(workspaceId: string): Promise<void>;
   /** Long-lived observation on the same managed connection; returns stop(). */
   startObservation(callbacks: GatewayObservationCallbacks): () => void;
@@ -239,7 +246,29 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   async function restoreWorkspace(workspaceId: string): Promise<void> {
     const id = assertSafeId(workspaceId, "Paseo workspace");
     const daemon = await ensureClient();
-    await daemon.restoreWorkspace(id);
+    // Inspect BEFORE restoring: the daemon's `restoreWorkspace` throws for
+    // every `unavailable` state, including a workspace that is already active
+    // (restored by an earlier item of the same batch, or never archived at
+    // all). An active workspace needs no restore, so that one state is a
+    // no-op success; every other unavailable reason stays fail-closed.
+    const state = await daemon.inspectWorkspaceRecovery(id);
+    if (state.kind === "unavailable") {
+      if (state.reason === "workspace_not_archived") return;
+      throw new Error(state.message || `Workspace ${id} is unavailable (${state.reason})`);
+    }
+    if (state.kind === "recoverable") {
+      try {
+        await daemon.restoreWorkspace(id);
+      } catch (error) {
+        // Concurrent-restore race: another caller may have restored this very
+        // workspace between the inspect and the restore. Re-inspect and treat
+        // ONLY the confirmed not-archived state as success; a re-inspect that
+        // fails or reports anything else rethrows the original error untouched.
+        const after = await daemon.inspectWorkspaceRecovery(id).catch(() => null);
+        if (after?.kind === "unavailable" && after.reason === "workspace_not_archived") return;
+        throw error;
+      }
+    }
   }
 
   /** Merge the remaining pages after a (possibly partial) first page. */
