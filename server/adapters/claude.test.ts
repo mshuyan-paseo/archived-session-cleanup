@@ -4,8 +4,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import type { PaseoApi } from "@getpaseo/client";
+
 import type { ArchivedAgentRecord } from "../cleanup";
-import { claudeAdapter } from "./claude";
+import type { PaseoGateway } from "../paseo/gateway";
+import { cleanupArchivedSessions } from "../service";
+import { claudeAdapter, createClaudeProjectsIndex } from "./claude";
 
 /**
  * P1-B regression: Claude deletion must locate the transcript by its globally
@@ -15,12 +19,26 @@ import { claudeAdapter } from "./claude";
  *
  * Only `rm` is mocked so the "deletion did not take effect" path can be exercised
  * deterministically; readdir/stat and all fixture writes use the real filesystem.
+ * `readdir`/`stat` are wrapped to COUNT calls (P2-3: scanning cost), never to
+ * alter their behaviour.
  */
 const rmMock = vi.hoisted(() => vi.fn());
+const harness = vi.hoisted(() => ({ readdirs: [] as string[], stats: [] as string[] }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, rm: rmMock };
+  const counted =
+    <Args extends unknown[]>(name: "readdirs" | "stats", call: (...args: Args) => unknown) =>
+    async (...args: Args) => {
+      harness[name].push(String(args[0]));
+      return call(...args);
+    };
+  return {
+    ...actual,
+    rm: rmMock,
+    readdir: counted("readdirs", actual.readdir as (...args: unknown[]) => unknown) as typeof actual.readdir,
+    stat: counted("stats", actual.stat as (...args: unknown[]) => unknown) as typeof actual.stat,
+  };
 });
 
 let configDir: string;
@@ -65,6 +83,8 @@ beforeEach(async () => {
   const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
   rmMock.mockImplementation(actual.rm);
   rmMock.mockClear();
+  harness.readdirs.length = 0;
+  harness.stats.length = 0;
 });
 
 afterEach(() => {
@@ -116,7 +136,7 @@ describe("claude deleteNative (P1-B)", () => {
     const second = await makeTranscript("project-two", "session-dup");
 
     await expect(deleteNative("session-dup")).rejects.toThrow(
-      /Refusing to delete Claude session session-dup: 2 transcripts found/,
+      /Refusing to delete Claude session session-dup: multiple transcripts \(at least 2\) found/,
     );
     // Neither copy may be removed when the target is ambiguous.
     await expect(access(first.transcript)).resolves.toBeUndefined();
@@ -149,5 +169,109 @@ describe("claude deleteNative (P1-B)", () => {
     await writeFile(path.join(configDir, "session-stray.jsonl"), "{}\n", "utf8");
     expect(await deleteNative("session-stray")).toBe("missing");
     await expect(access(path.join(configDir, "session-stray.jsonl"))).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * P2-3 (R2): locating a transcript by session id must not scale with
+ * (batch size x project directories). Ambiguity is decided by the SECOND copy,
+ * and a cleanup batch walks the projects tree once, sharing the resulting
+ * session-id → location index across all of its items. Every located candidate
+ * is still verified with a real stat before anything is deleted.
+ */
+describe("claude transcript lookup cost (P2-3)", () => {
+  const PROJECT_DIRS = 40;
+  const SESSIONS = 20;
+
+  async function makeProjectDir(name: string): Promise<string> {
+    const dir = path.join(configDir, "projects", name);
+    await mkdir(dir, { recursive: true });
+    return dir;
+  }
+
+  function archivedRecord(agentId: string, sessionId: string): ArchivedAgentRecord {
+    return {
+      id: agentId,
+      provider: "claude",
+      cwd: "/tmp/paseo-plugin-project",
+      archivedAt: "2026-10-22T00:00:00.000Z",
+      persistence: { provider: "claude", sessionId },
+    };
+  }
+
+  test("stops scanning as soon as a second transcript makes the target ambiguous", async () => {
+    // Filler directories sort first and hold no match; three more each hold a copy.
+    for (let i = 0; i < 20; i++) await makeProjectDir(`filler-${String(i).padStart(2, "0")}`);
+    for (const name of ["zzz-one", "zzz-two", "zzz-three"]) await makeTranscript(name, "session-dup");
+
+    await expect(deleteNative("session-dup")).rejects.toThrow(/multiple transcripts \(at least 2\)/);
+    // Whichever copy is found last, its directory is never stat'ed: fewer stats
+    // than project directories, instead of one stat per directory.
+    expect(harness.stats.length).toBeLessThan(23);
+    for (const name of ["zzz-one", "zzz-two", "zzz-three"]) {
+      await expect(access(path.join(configDir, "projects", name, "session-dup.jsonl"))).resolves.toBeUndefined();
+    }
+  });
+
+  test("a cleanup batch walks the projects tree once instead of once per session", async () => {
+    for (let d = 0; d < PROJECT_DIRS; d++) await makeProjectDir(`project-${String(d).padStart(2, "0")}`);
+    const records: ArchivedAgentRecord[] = [];
+    for (let s = 0; s < SESSIONS; s++) {
+      await makeTranscript(`project-${String(s).padStart(2, "0")}`, `session-${s}`);
+      records.push(archivedRecord(`agent-${s}`, `session-${s}`));
+    }
+    const projectsRoot = path.join(configDir, "projects");
+    harness.readdirs.length = 0;
+    harness.stats.length = 0;
+
+    // Real service → real registry → real adapter → real filesystem. The service
+    // has no env injection point, so point the adapter at the FIXTURE directory
+    // (never the real home) through the documented CLAUDE_CONFIG_DIR override.
+    const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    let results: Awaited<ReturnType<typeof cleanupArchivedSessions>>;
+    try {
+      const gateway = {
+        listAgents: async () => records,
+        deleteAgent: async () => {},
+      } as unknown as PaseoGateway;
+      results = await cleanupArchivedSessions(
+        records.map((entry) => entry.id),
+        { paseo: {} as PaseoApi, gateway },
+      );
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+    }
+
+    expect(results.map((result) => result.status)).toEqual(Array(SESSIONS).fill("deleted"));
+    // Every filesystem probe stayed inside the fixture.
+    for (const probed of [...harness.readdirs, ...harness.stats]) {
+      expect(probed.startsWith(configDir)).toBe(true);
+    }
+    expect(harness.readdirs.filter((dir) => dir === projectsRoot)).toHaveLength(1);
+    // The root plus every project directory, each listed exactly once.
+    expect(harness.readdirs).toHaveLength(PROJECT_DIRS + 1);
+    // Per session: one stat on the located transcript + two deletion checks.
+    // (One stat per project directory per session would be 20 x 40.)
+    expect(harness.stats.length).toBeLessThanOrEqual(SESSIONS * 3);
+  });
+
+  test("an index entry is re-verified with stat before use: a transcript removed after indexing is missing, never deleted", async () => {
+    const { transcript } = await makeTranscript("project-one", "session-gone");
+    const projectsRoot = path.join(configDir, "projects");
+    const index = createClaudeProjectsIndex();
+    const deleteWithIndex = (sessionId: string) =>
+      claudeAdapter.deleteNative(
+        { record: archivedRecord(`agent-${sessionId}`, sessionId), nativeSessionId: sessionId },
+        { env: { CLAUDE_CONFIG_DIR: configDir }, claudeProjects: index },
+      );
+
+    // Prime the index while the transcript still exists, then remove it externally.
+    expect(await index.transcriptsFor(projectsRoot, "session-gone")).toEqual([transcript]);
+    rmSync(transcript, { force: true });
+
+    expect(await deleteWithIndex("session-gone")).toBe("missing");
+    expect(rmMock).not.toHaveBeenCalled();
   });
 });

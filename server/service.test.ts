@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vi
 import type { PaseoApi } from "@getpaseo/client";
 
 import type { ArchivedAgentRecord } from "./cleanup";
+import type { AdapterDependencies } from "./adapters/types";
 import {
   createPaseoGateway,
   type GatewayDaemonClient,
@@ -154,7 +155,7 @@ describe("cleanupArchivedSessions", () => {
     const facade = facadeMock as unknown as Mock;
     expect(facade).toHaveBeenCalledTimes(1);
     expect(facade.mock.calls[0]![0]).toMatchObject({ id: "agent-1" });
-    expect(facade.mock.calls[0]![1]).toEqual({ launchResolver });
+    expect(facade.mock.calls[0]![1]).toMatchObject({ launchResolver });
   });
 
   test("results carry pre-extracted provider/native ids even after the record is gone", async () => {
@@ -572,5 +573,25 @@ describe("suppression rollback on failed delete", () => {
       provider: "codex",
       nativeSessionId: "thread-agent-1",
     });
+  });
+});
+
+describe("per-batch directory index hand-off (P2-3)", () => {
+  test("the default provider-delete path shares one directory index across the batch", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    const facade = facadeMock as unknown as Mock;
+    facade.mockClear();
+
+    const results = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], { paseo, gateway });
+
+    expect(results.map((result) => result.status)).toEqual(["deleted", "deleted", "deleted"]);
+    const indexes = facade.mock.calls.map(
+      (call) => (call[1] as AdapterDependencies | undefined)?.claudeProjects,
+    );
+    expect(indexes).toHaveLength(3);
+    expect(indexes[0]).toBeDefined();
+    // One enumeration shared by every item of the batch, never one per item.
+    expect(indexes[1]).toBe(indexes[0]);
+    expect(indexes[2]).toBe(indexes[0]);
   });
 });

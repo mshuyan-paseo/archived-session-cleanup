@@ -37,6 +37,7 @@ import {
   getAdapter as registryGetAdapter,
   resolveProviderFamily,
 } from "../adapters/registry";
+import { createClaudeProjectsIndex } from "../adapters/claude";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
@@ -311,6 +312,8 @@ export async function runConsistencyRepair(
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
   const now = dependencies.now ?? (() => new Date());
   const results: RepairResult[] = [];
+  // One directory walk per repair run for adapters that scan opaque directories.
+  const claudeProjects = createClaudeProjectsIndex();
 
   const confirmIds = new Set(input.confirmTargetIds ?? []);
   const appendAudit =
@@ -486,7 +489,7 @@ export async function runConsistencyRepair(
               },
               nativeSessionId: item.nativeSessionId,
             },
-            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver },
+            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects },
           );
           if (result === "missing") {
             push(category, item.nativeSessionId, action, "skipped", "Already gone");
@@ -610,7 +613,7 @@ export async function runConsistencyRepair(
               },
               nativeSessionId: entry.nativeSessionId,
             },
-            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver },
+            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects },
           );
           if (result === "unsupported") {
             await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");

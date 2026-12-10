@@ -12,6 +12,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import type { CleanupResult } from "../shared/contracts";
+import { createClaudeProjectsIndex } from "./adapters/claude";
 import { extractNativeSessionId } from "./adapters/registry";
 import type { DeletionAuditStatus } from "./audit/audit-log";
 import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
@@ -59,10 +60,12 @@ export async function cleanupArchivedSessions(
   dependencies: CleanupSessionsDependencies,
 ): Promise<CleanupResult[]> {
   const { paseo, gateway } = dependencies;
+  // One directory walk per batch for adapters that scan opaque directories.
+  const claudeProjects = createClaudeProjectsIndex();
   const deleteProvider =
     dependencies.deleteProviderSession ??
     ((record: ArchivedAgentRecord) =>
-      deleteProviderSession(record, { launchResolver: dependencies.launchResolver }));
+      deleteProviderSession(record, { launchResolver: dependencies.launchResolver, claudeProjects }));
   const records = await gateway.listAgents(paseo);
   const results: CleanupResult[] = [];
 

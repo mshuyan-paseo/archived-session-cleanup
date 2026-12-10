@@ -877,3 +877,26 @@ describe("launchResolver passthrough (task K)", () => {
     expect(dshDeleteNative.mock.calls[0]![1]?.launchResolver).toBe(launchResolver);
   });
 });
+
+describe("per-batch directory index (P2-3)", () => {
+  test("every deletion in one repair run shares one index; a later run gets a fresh one", async () => {
+    pendingItems.set("retry-a", residual("retry-a"));
+    pendingItems.set("retry-b", residual("retry-b"));
+    pendingItems.set("retry-c", residual("retry-c"));
+    await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-a", "retry-b"] },
+      deps,
+    );
+    const [first, second] = dshDeleteNative.mock.calls.map((call) => call[1]?.claudeProjects);
+    expect(first).toBeDefined();
+    expect(second).toBe(first);
+
+    await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-c"] },
+      deps,
+    );
+    const third = dshDeleteNative.mock.calls[2]![1]?.claudeProjects;
+    expect(third).toBeDefined();
+    expect(third).not.toBe(first);
+  });
+});

@@ -60,6 +60,21 @@ export interface NativeTarget {
   nativeSessionId: string | null;
 }
 
+/**
+ * Per-batch cache for adapters that locate sessions by enumerating opaque
+ * directories (Claude transcripts). The caller (cleanup service / consistency
+ * repair) creates ONE per RPC batch so the directory tree is walked once for
+ * the whole batch instead of once per item. Lookups are a snapshot: every
+ * located candidate is re-verified with a real stat before it is used.
+ */
+export interface DirectoryIndex {
+  /**
+   * Candidate transcript paths for one session id under `projectsRoot`.
+   * Resolves to an empty list when nothing is indexed for the id.
+   */
+  transcriptsFor(projectsRoot: string, sessionId: string): Promise<readonly string[]>;
+}
+
 export interface AdapterDependencies {
   runCommand?: RunCommand;
   env?: NodeJS.ProcessEnv;
@@ -71,6 +86,8 @@ export interface AdapterDependencies {
    * (legacy unit fixtures), the former bare-name PATH search is kept.
    */
   launchResolver?: ProviderLaunchResolver;
+  /** Shared per-batch directory index (see `DirectoryIndex`); optional. */
+  claudeProjects?: DirectoryIndex;
 }
 
 export interface ProviderLifecycleAdapter {
