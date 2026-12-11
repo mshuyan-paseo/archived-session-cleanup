@@ -77,6 +77,8 @@ function makeFixture(options: {
   hostCacheTtlMs?: number;
   scheduler?: { setTimeout: (callback: () => void, delayMs: number) => unknown; clearTimeout: (handle: unknown) => void };
   nowFn?: () => Date;
+  /** P4-8: override getLocalApi (e.g. a deferred) to drive the dispose window. */
+  getLocalApiOverride?: () => Promise<PaseoApi>;
 }) {
   const stubs = new Map<string, RemoteStub>();
   for (const [serverId, remote] of Object.entries(options.remotes)) {
@@ -124,10 +126,12 @@ function makeFixture(options: {
   const auditEntries: DeletionAuditEntry[] = [];
   const warnings: unknown[][] = [];
   const reclaimer = createCrossHostReclaimer({
-    getLocalApi: async () => {
-      if (options.localApiError) throw options.localApiError;
-      return localApi;
-    },
+    getLocalApi:
+      options.getLocalApiOverride ??
+      (async () => {
+        if (options.localApiError) throw options.localApiError;
+        return localApi;
+      }),
     gateway,
     guard: createArchiveGuard({ logger: { warn: () => {} } }),
     appendAudit: async (entry) => {
@@ -139,7 +143,7 @@ function makeFixture(options: {
     hostCacheTtlMs: options.hostCacheTtlMs,
     scheduler: options.scheduler,
   });
-  return { reclaimer, stubs, clientSpy, hostsListSpy, auditEntries, warnings, gateway };
+  return { reclaimer, stubs, clientSpy, hostsListSpy, auditEntries, warnings, gateway, localApi };
 }
 
 describe("reclaim hits and guard outcomes", () => {
@@ -695,5 +699,219 @@ describe("A2-4.3 dispose leaves zero timers and zero late RPCs", () => {
     expect(stub.dispose).toHaveBeenCalledTimes(1); // remote api still released
     expect(result.children.map((child) => child.agentId)).toEqual(["child-a"]);
     expect(result.warnings.join(" ")).toContain("disposed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// P4 rework (R2-1 / R2-3 / R2-4): child-granularity failure isolation in the
+// merged batch, the dispose window before hosts.list, and availability-aware
+// directory caching. Deterministic: fake clock / fake scheduler / deferred.
+// ---------------------------------------------------------------------------
+
+describe("P4-7 merged-batch failure isolation (R2-1)", () => {
+  test("a guard exception for one parent's child does not skip another parent's child in the same batch", async () => {
+    const clock = makeFakeClock();
+    const agents = [remoteChild("child-a", SELF, PARENT), remoteChild("child-b", SELF, PARENT_2)];
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    const listAgents = fixture.gateway.listAgents as ReturnType<typeof vi.fn>;
+    // Call 1 = merged directory scan; call 2 = the REAL guard's real-time
+    // descendant list for child-a (transient RPC failure makes the guard
+    // throw); call 3+ = the guard's live list for child-b.
+    listAgents
+      .mockImplementationOnce(async () => agents)
+      .mockImplementationOnce(async () => {
+        throw new Error("transient live-list failure");
+      })
+      .mockImplementation(async () => agents);
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    await fixture.reclaimer.flush();
+    const [resultA, resultB] = await Promise.all([first, second]);
+
+    // B is fully isolated from A's guard failure (pre-merge semantics restored:
+    // mirrors scratch-R2/repro-old-code-comparison.test.ts expectations).
+    expect(resultB.children).toEqual([
+      { serverId: "srv_home", hostLabel: null, agentId: "child-b", outcome: { status: "archived" } },
+    ]);
+    expect(resultB.warnings).toEqual([]);
+    expect(fixture.stubs.get("srv_home")!.archive).toHaveBeenCalledTimes(1);
+    // A's failing child is contained at CHILD granularity: a synthesized
+    // skipped outcome plus a parent-scoped warning, never a host-wide abort.
+    expect(resultA.children).toHaveLength(1);
+    expect(resultA.children[0]!.agentId).toBe("child-a");
+    expect(resultA.children[0]!.outcome.status).toBe("skipped");
+    expect(
+      resultA.children[0]!.outcome.status === "skipped" && resultA.children[0]!.outcome.reason,
+    ).toContain("transient live-list failure");
+    expect(resultA.warnings.join(" ")).toContain("child-a");
+    expect(resultA.warnings.join(" ")).toContain("transient live-list failure");
+    // One scan per host is preserved: scan(1) + guard live-lists(2) = 3.
+    expect(listAgents).toHaveBeenCalledTimes(3);
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.auditEntries.map((entry) => [entry.targetId, entry.status])).toEqual([
+      ["child-a", "skipped"],
+      ["child-b", "repaired"],
+    ]);
+  });
+
+  test("a guard exception for one child does not skip the next child of the same parent", async () => {
+    const clock = makeFakeClock();
+    const agents = [remoteChild("child-a1", SELF, PARENT), remoteChild("child-a2", SELF, PARENT)];
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    const listAgents = fixture.gateway.listAgents as ReturnType<typeof vi.fn>;
+    listAgents
+      .mockImplementationOnce(async () => agents)
+      .mockImplementationOnce(async () => {
+        throw new Error("transient live-list failure");
+      })
+      .mockImplementation(async () => agents);
+
+    const pending = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    const result = await pending;
+
+    expect(result.children.map((child) => [child.agentId, child.outcome.status])).toEqual([
+      ["child-a1", "skipped"],
+      ["child-a2", "archived"],
+    ]);
+    expect(fixture.stubs.get("srv_home")!.archive).toHaveBeenCalledTimes(1);
+    expect(fixture.auditEntries.map((entry) => entry.status)).toEqual(["skipped", "repaired"]);
+  });
+
+  test("a host-level scan failure still warns every parent and archives nothing", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: {
+        srv_home: { agents: [remoteChild("child-a", SELF, PARENT), remoteChild("child-b", SELF, PARENT_2)] },
+      },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    (fixture.gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("route closed"));
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    await fixture.reclaimer.flush();
+    const [resultA, resultB] = await Promise.all([first, second]);
+
+    expect(resultA.warnings[0]).toContain("child scan failed");
+    expect(resultB.warnings[0]).toContain("child scan failed");
+    expect(resultA.children).toEqual([]);
+    expect(resultB.children).toEqual([]);
+    expect(fixture.stubs.get("srv_home")!.archive).not.toHaveBeenCalled();
+    expect(fixture.stubs.get("srv_home")!.dispose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("P4-8 dispose window before hosts.list (R2-3)", () => {
+  test("dispose during getLocalApi starts no hosts.list and settles waiters", async () => {
+    const clock = makeFakeClock();
+    const gate = deferred<PaseoApi>();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [remoteChild("child-a", SELF, PARENT)] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+      getLocalApiOverride: () => gate.promise,
+    });
+
+    const pending = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const flushed = fixture.reclaimer.flush();
+    await drainMicrotasks();
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+
+    // dispose lands while getLocalApi() is still pending.
+    fixture.reclaimer.dispose();
+    gate.resolve(fixture.localApi);
+    await flushed;
+    const result = await pending;
+
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+    expect(fixture.clientSpy).not.toHaveBeenCalled();
+    expect(fixture.gateway.listAgents).not.toHaveBeenCalled();
+    expect(result.warnings.join(" ")).toContain("disposed");
+    expect(clock.timerCount()).toBe(0);
+  });
+});
+
+describe("P4-9 availability-aware directory caching (R2-4)", () => {
+  test("an offline host is not cached: recovery within the TTL is re-probed and reclaimed", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home", status: "offline" }],
+      remotes: { srv_home: { agents: [remoteChild("child-a", SELF, PARENT)] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const offline = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    const offlineResult = await offline;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+    expect(offlineResult.hostsSkipped).toEqual([
+      { serverId: "srv_home", label: null, reason: 'host status "offline"' },
+    ]);
+    expect(fixture.clientSpy).not.toHaveBeenCalled();
+
+    // t0+1s: the host recovered online. The offline directory must NOT have
+    // been cached, so this trigger re-queries hosts.list and reclaims.
+    fixture.hostsListSpy.mockImplementation(async () => ({
+      self: { serverId: SELF, label: "local" },
+      hosts: [
+        {
+          registrationId: "hst_0",
+          serverId: "srv_home",
+          label: null,
+          source: { id: "s", key: "k" },
+          metadata: {},
+          enabled: true,
+          status: "online",
+          targetDescription: "",
+          lastOnlineAt: null,
+          nextRetryAt: null,
+          error: null,
+        },
+      ],
+    }));
+    clock.setNow(1_000);
+    const recovered = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    const recoveredResult = await recovered;
+
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(2);
+    expect(recoveredResult.children.map((child) => child.agentId)).toEqual(["child-a"]);
+    expect(fixture.stubs.get("srv_home")!.archive).toHaveBeenCalledTimes(1);
+  });
+
+  test("a disabled host also prevents caching the directory", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home", enabled: false }],
+      remotes: { srv_home: { agents: [] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await first;
+    clock.setNow(1_000);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await second;
+
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(2);
   });
 });

@@ -37,6 +37,17 @@
  * every pending timer, settles waiters, and guarantees no NEW remote call is
  * started afterwards (in-flight RPCs finish, then the pass stops at the next
  * await boundary).
+ *
+ * P4 rework (R2 cross-review findings):
+ *  - R2-1: failure isolation is at CHILD granularity — a guard exception
+ *    synthesizes a skipped outcome for that child only (audited as skipped)
+ *    and never aborts the host scan, sibling children, or other parents of
+ *    the merged batch; host-level scan failures keep the shared-warning path;
+ *  - R2-3: `disposed` is checked right after getLocalApi resolves and again
+ *    before any new hosts.list, closing the in-flight-API dispose window;
+ *  - R2-4: a directory containing disabled/non-online hosts is never cached,
+ *    so a host recovering within the TTL is re-probed on the next trigger
+ *    (all-online directories keep the normal 30s reuse).
  */
 
 import type { HostDirectory, PaseoApi } from "@getpaseo/client";
@@ -160,12 +171,26 @@ export function createCrossHostReclaimer(
     }
   }
 
-  async function loadHostsDirectory(api: PaseoApi): Promise<HostDirectory> {
+  async function loadHostsDirectory(api: PaseoApi): Promise<HostDirectory | null> {
     const nowMs = now().getTime();
     if (hostsCache && nowMs < hostsCache.expiresAt) return hostsCache.directory;
+    // P4-8 (R2-3): never start a NEW hosts.list after dispose.
+    if (disposed) return null;
     const directory = await api.hosts.list();
     // A failed lookup never reaches this line, so failures are never cached.
-    if (!disposed) hostsCache = { directory, expiresAt: nowMs + hostCacheTtlMs };
+    // P4-9 (R2-4): online status is volatile — a directory containing hosts
+    // skipped for availability (disabled or not online) is never cached, so
+    // the next trigger re-probes instead of reusing a stale offline snapshot
+    // for up to the full TTL. All-online directories keep the normal TTL.
+    const hasUnavailableHost = directory.hosts.some(
+      (host) =>
+        host.serverId &&
+        host.serverId !== directory.self.serverId &&
+        (!host.enabled || host.status !== "online"),
+    );
+    if (!disposed && !hasUnavailableHost) {
+      hostsCache = { directory, expiresAt: nowMs + hostCacheTtlMs };
+    }
     return directory;
   }
 
@@ -178,7 +203,12 @@ export function createCrossHostReclaimer(
     let directory: HostDirectory;
     try {
       api = await dependencies.getLocalApi();
-      directory = await loadHostsDirectory(api);
+      // P4-8 (R2-3): dispose may have landed while getLocalApi was in flight;
+      // never continue into a new hosts.list afterwards.
+      if (disposed) return;
+      const loaded = await loadHostsDirectory(api);
+      if (!loaded) return;
+      directory = loaded;
     } catch (error) {
       // Local API/directory unavailable: record and stop this pass. The
       // consistency audit's crossHostOrphanChildren category is the fallback.
@@ -244,11 +274,25 @@ export function createCrossHostReclaimer(
             if (disposed) break;
             // Same fail-closed guard as manual repair, against the REMOTE API:
             // live refresh, idle/closed only, real-time descendant protection.
-            const outcome = await dependencies.guard.archiveAgentSafely({
-              paseo: remoteApi,
-              gateway: dependencies.gateway,
-              agentId: child.id,
-            });
+            // P4-7 (R2-1): the failure boundary is the CHILD — a guard
+            // exception (remote archive failure, live-list RPC failure) is
+            // contained here as a synthesized skipped outcome plus a
+            // parent-scoped warning, and never aborts the host scan, the
+            // remaining children, or the other parents of the merged batch.
+            let outcome: SafeArchiveOutcome;
+            try {
+              outcome = await dependencies.guard.archiveAgentSafely({
+                paseo: remoteApi,
+                gateway: dependencies.gateway,
+                agentId: child.id,
+              });
+            } catch (error) {
+              const message = errorMessage(error, "unknown error");
+              outcome = { status: "skipped", reason: `archive guard failed: ${message}` };
+              result.warnings.push(
+                `host ${host.label ?? host.serverId} child ${child.id} archive guard failed: ${message}`,
+              );
+            }
             result.children.push({
               serverId: host.serverId,
               hostLabel: host.label ?? null,
