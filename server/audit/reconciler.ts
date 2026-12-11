@@ -18,8 +18,10 @@
  * Shared-native protection keeps its full 3-layer defense:
  *   layer 1 — session-observer refuses to enqueue shared sessions;
  *   layer 2 — the audit filters queued items still shared with live agents;
- *   layer 3 — repair re-fetches the LIVE agent list right before every
- *             irreversible deleteNative call and skips shared sessions.
+ *   layer 3 — repair re-fetches the LIVE agent list right before EVERY
+ *             irreversible deleteNative call (ephemeralOrphans and
+ *             uncleanedNativeResiduals share one guard) and skips shared
+ *             sessions, failing closed when the live list is unavailable.
  */
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -115,6 +117,51 @@ export function isNativeSessionSharedWithLiveAgents(
       resolveProviderFamily(agent.provider) === family &&
       extractNativeSessionId(agent) === nativeSessionId,
   );
+}
+
+/** Outcome of the pre-delete live re-check shared by EVERY irreversible delete. */
+type HardDeleteLiveGuard =
+  | { ok: true }
+  | { ok: false; status: "failed" | "skipped"; error: string };
+
+/**
+ * Shared-native protection layer 3 (defense in depth), the ONE guard every
+ * irreversible `deleteNative` path goes through — `ephemeralOrphans` and
+ * `uncleanedNativeResiduals` alike, so the protection is symmetric. Re-fetch the
+ * LIVE agent list right before the delete in case a sharer appeared after the
+ * audit snapshot: fail closed when the list is unavailable, skip when another
+ * live agent still owns the native session. The caller settles (push + audit)
+ * with its own targetId semantics; the guard never deletes.
+ */
+async function verifyLiveBeforeHardDelete(
+  dependencies: AuditDependencies,
+  target: { provider: string; nativeSessionId: string; excludeAgentId: string },
+): Promise<HardDeleteLiveGuard> {
+  let liveAgents: PaseoAgentRecord[];
+  try {
+    liveAgents = await dependencies.gateway.listAgents(dependencies.paseo);
+  } catch (error) {
+    return {
+      ok: false,
+      status: "failed",
+      error: `${LIVE_LIST_UNAVAILABLE_ERROR}: ${errorMessage(error, "unknown error")}`,
+    };
+  }
+  if (
+    isNativeSessionSharedWithLiveAgents(
+      target.provider,
+      target.nativeSessionId,
+      target.excludeAgentId,
+      liveAgents,
+    )
+  ) {
+    return {
+      ok: false,
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    };
+  }
+  return { ok: true };
 }
 
 interface ConsistencySnapshot {
@@ -477,6 +524,26 @@ export async function runConsistencyRepair(
           push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
+        // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
+        // The synthetic exclude id matches no real agent, so any live holder of this
+        // native session counts as a sharer.
+        const guard = await verifyLiveBeforeHardDelete(dependencies, {
+          provider: item.provider,
+          nativeSessionId: item.nativeSessionId,
+          excludeAgentId: `ephemeral-${item.nativeSessionId}`,
+        });
+        if (!guard.ok) {
+          push(category, item.nativeSessionId, action, guard.status, guard.error);
+          await audit({
+            category,
+            targetId: item.nativeSessionId,
+            provider: item.provider,
+            nativeSessionId: item.nativeSessionId,
+            status: guard.status,
+            error: guard.error,
+          });
+          continue;
+        }
         try {
           const result = await adapter.deleteNative(
             {
@@ -562,42 +629,21 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
-        // Shared-native protection layer 3 (defense in depth): re-fetch the
-        // LIVE list right before the irreversible call in case a sharer
-        // appeared after the audit snapshot. Fail closed when unavailable.
-        let liveAgents: PaseoAgentRecord[];
-        try {
-          liveAgents = await dependencies.gateway.listAgents(dependencies.paseo);
-        } catch (error) {
-          const message = `${LIVE_LIST_UNAVAILABLE_ERROR}: ${errorMessage(error, "unknown error")}`;
-          push(category, item.agentId, action, "failed", message);
+        // Layer 3: the shared pre-delete live re-check (same guard as ephemeral).
+        const guard = await verifyLiveBeforeHardDelete(dependencies, {
+          provider: entry.provider,
+          nativeSessionId: entry.nativeSessionId,
+          excludeAgentId: entry.agentId,
+        });
+        if (!guard.ok) {
+          push(category, item.agentId, action, guard.status, guard.error);
           await audit({
             category,
             targetId: item.agentId,
             provider: item.provider,
             nativeSessionId: entry.nativeSessionId,
-            status: "failed",
-            error: message,
-          });
-          continue;
-        }
-        if (
-          isNativeSessionSharedWithLiveAgents(
-            entry.provider,
-            entry.nativeSessionId,
-            entry.agentId,
-            liveAgents,
-          )
-        ) {
-          const reason = "Native session is shared with another active Paseo agent";
-          push(category, item.agentId, action, "skipped", reason);
-          await audit({
-            category,
-            targetId: item.agentId,
-            provider: item.provider,
-            nativeSessionId: entry.nativeSessionId,
-            status: "skipped",
-            error: reason,
+            status: guard.status,
+            error: guard.error,
           });
           continue;
         }

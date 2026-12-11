@@ -900,3 +900,100 @@ describe("per-batch directory index (P2-3)", () => {
     expect(third).not.toBe(first);
   });
 });
+
+describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R4 repro4 / C4)", () => {
+  const shell: EphemeralOrphanItem = {
+    provider: "dsh",
+    nativeSessionId: "header-shell",
+    reason: "header_only_session",
+    detail: "120 bytes",
+  };
+
+  test("a sharer appearing after the snapshot skips the ephemeral delete and audits skipped", async () => {
+    ephemeralItems.push(shell);
+    // Snapshot sees no owner; the pre-delete live re-check sees a new live holder.
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([record("live-sharer", { persistence: { provider: "dsh", sessionId: "header-shell" } })]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results).toEqual([
+      {
+        category: "ephemeralOrphans",
+        targetId: "header-shell",
+        action: "删除临时空壳孤儿（header_only_session）",
+        status: "skipped",
+        error: "Native session is shared with another active Paseo agent",
+      },
+    ]);
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    // Symmetric with residuals: snapshot + one pre-delete live re-check.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({
+      category: "ephemeralOrphans",
+      targetId: "header-shell",
+      nativeSessionId: "header-shell",
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    });
+  });
+
+  test("an unavailable pre-delete live re-check fails the ephemeral delete closed", async () => {
+    ephemeralItems.push(shell);
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockRejectedValue(new Error("daemon offline"));
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "header-shell",
+      status: "failed",
+      error: expect.stringContaining("fail-closed"),
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "failed", targetId: "header-shell" });
+  });
+
+  test("alias families (dsh-managed) count as sharers for the ephemeral guard", async () => {
+    ephemeralItems.push(shell);
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record("live-sharer", {
+          provider: "dsh-managed",
+          persistence: { provider: "dsh-managed", sessionId: "header-shell" },
+        }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({ status: "skipped", error: expect.stringContaining("shared") });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+  });
+
+  test("the guard passes an unowned shell: snapshot + re-check, then one audited delete", async () => {
+    ephemeralItems.push(shell);
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+    expect(report.results[0]).toMatchObject({ targetId: "header-shell", status: "repaired" });
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
+    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "deleted", targetId: "header-shell" });
+  });
+});
