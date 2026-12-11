@@ -1,14 +1,11 @@
 /**
- * COMMON-R6 §3.2.4 + §5.4 unit coverage for the canonical host-settings UI
- * layout contract gate (revision 2 with U5, reused byte-exact from
- * fix-r6-20261211/canonical-v2). Adapted to this repository's vitest runner:
- * ① real plugin client source is U1-U5 clean; ② one violating fixture per
- * rule U1-U4 plus the four §5.4 U5 cases is caught with the exact line;
- * ③ compliant compositions per §5.4 (single-element Fragment, per-row
- * conditionals, keyed arrays, .map directly in SettingsCard, component
- * root-returning one SettingsAction or a whole SettingsCard, SidebarRow
- * trailing) produce no false positives. The revoked "component returning
- * <>{items.map(...)}</>" example is now a U5 violation fixture instead.
+ * canonical-v3 static UI-contract gate tests (COMMON-R6 §6, ADOPTION).
+ * v3 keeps ONLY U1/U3/U4/U5a as a static fast hint; U2 and U5b are enforced
+ * by the runtime structure checks (scripts/ui-structure, exercised by
+ * tests/ui-structure scenarios), so their static fixtures are removed here.
+ * Scenarios: ① real plugin client source is clean; ② one violating fixture
+ * per remaining rule with the exact line; ③ compliant compositions produce
+ * no false positives; local-module reachability / server-only exclusion.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,7 +38,7 @@ afterEach(() => {
   for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-test("ui-contract: ① real archived-session-cleanup client source is U1-U5 clean", () => {
+test("ui-contract: ① real archived-session-cleanup client source is U1/U3/U4/U5a clean", () => {
   const result = checkUiContract();
   expect(result.violations).toEqual([]);
   expect(result.scanned.length).toBeGreaterThanOrEqual(3);
@@ -69,34 +66,6 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   expect(violation.rule).toBe("U1");
   expect(violation.line).toBe(lineOf(source, "trailing="));
   expect(violation.file.endsWith("index.client.tsx")).toBe(true);
-});
-
-test("ui-contract: ② U2 — row components embedded in View/Pressable are caught with exact lines", () => {
-  const source = [
-    'import { Pressable, View } from "react-native";',
-    'import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";',
-    "export default function Fixture() {",
-    "  return (",
-    "    <SettingsCard>",
-    "      <View>",
-    '        <SettingsSwitch label="inline" value={true} onValueChange={() => {}} />',
-    "      </View>",
-    "      <Pressable onPress={() => {}}>",
-    '        <SettingsSwitch label="pressable" value={false} onValueChange={() => {}} />',
-    "      </Pressable>",
-    "    </SettingsCard>",
-    "  );",
-    "}",
-    "",
-  ].join("\n");
-  const dir = makeFixture({ "index.client.tsx": source });
-  const result = checkUiContract(dir);
-  expect(result.violations).toHaveLength(2);
-  expect(result.violations.every((v) => v.rule === "U2")).toBe(true);
-  expect(result.violations.map((v) => v.line)).toEqual([
-    lineOf(source, 'label="inline"'),
-    lineOf(source, 'label="pressable"'),
-  ]);
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", () => {
@@ -144,8 +113,7 @@ test("ui-contract: ② U4 — nested SettingsCard is caught at any JSX depth", (
   ].join("\n");
   const dir = makeFixture({ "index.client.tsx": source });
   const result = checkUiContract(dir);
-  // The inner card nests (U4). The inner SettingsRow sits in a SettingsCard, so U2 stays quiet;
-  // the outer card's direct View child is not a row component, so only one violation is expected.
+  // The inner card nests (U4). v3 static no longer reports U2 (runtime-only).
   expect(result.violations).toHaveLength(1);
   expect(result.violations[0]!.rule).toBe("U4");
   const innerCardLine = source
@@ -207,60 +175,7 @@ test("ui-contract: ② U5a — a .map callback returning a Fragment with two row
   expect(result.violations[0]!.message).toMatch(/Fragment in a SettingsCard child slot/);
 });
 
-test("ui-contract: ② U5b — a component root-returning a Fragment with two settings rows is caught with its exact line", () => {
-  const source = [
-    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
-    "function MultiRows() {",
-    "  return (",
-    "    <>",
-    '      <SettingsRow label="root-a" />',
-    '      <SettingsRow label="root-b" />',
-    "    </>",
-    "  );",
-    "}",
-    "export default function Fixture() {",
-    "  return (",
-    "    <SettingsCard>",
-    "      <MultiRows />",
-    "    </SettingsCard>",
-    "  );",
-    "}",
-    "",
-  ].join("\n");
-  const dir = makeFixture({ "index.client.tsx": source });
-  const result = checkUiContract(dir);
-  expect(result.violations).toHaveLength(1);
-  expect(result.violations[0]!.rule).toBe("U5");
-  expect(result.violations[0]!.line).toBe(lineOf(source, "<>"));
-  expect(result.violations[0]!.message).toMatch(/MultiRows returns several elements/);
-});
-
-test("ui-contract: ② U5b — a concise-arrow component returning <>{items.map(...)}</> is caught with its exact line", () => {
-  const source = [
-    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
-    "const ConditionalRows = ({ items }: { items: string[] }) => (",
-    "  <>",
-    '    {items.map((item) => <SettingsRow key={item} label={item} />)}',
-    "  </>",
-    ");",
-    "export default function Fixture({ items }: { items: string[] }) {",
-    "  return (",
-    "    <SettingsCard>",
-    "      <ConditionalRows items={items} />",
-    "    </SettingsCard>",
-    "  );",
-    "}",
-    "",
-  ].join("\n");
-  const dir = makeFixture({ "index.client.tsx": source });
-  const result = checkUiContract(dir);
-  expect(result.violations).toHaveLength(1);
-  expect(result.violations[0]!.rule).toBe("U5");
-  expect(result.violations[0]!.line).toBe(lineOf(source, "<>"));
-  expect(result.violations[0]!.message).toMatch(/ConditionalRows returns several elements/);
-});
-
-test("ui-contract: ③ compliant compositions produce no false positives (U1-U5)", () => {
+test("ui-contract: ③ compliant compositions produce no false positives (U1/U3/U4/U5a)", () => {
   const source = [
     'import { Fragment } from "react";',
     'import { Icon, SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSwitch, SidebarRow } from "@getpaseo/plugin/client/ui";',
@@ -300,15 +215,19 @@ test("ui-contract: ③ compliant compositions produce no false positives (U1-U5)
   expect(checkUiContract(dir).violations).toEqual([]);
 });
 
-test("ui-contract: rows reachable through local modules are scanned; server-only files are not", () => {
+test("ui-contract: violations reachable through local modules are scanned; server-only files are not", () => {
   const screen = [
-    'import { View } from "react-native";',
-    'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
-    "export function Screen() {",
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export function Screen({ cond }: { cond: boolean }) {",
     "  return (",
-    "    <View>",
-    '      <SettingsRow label="nested" />',
-    "    </View>",
+    "    <SettingsCard>",
+    "      {cond && (",
+    "        <>",
+    '          <SettingsRow label="frag-a" />',
+    '          <SettingsRow label="frag-b" />',
+    "        </>",
+    "      )}",
+    "    </SettingsCard>",
     "  );",
     "}",
     "",
@@ -321,8 +240,8 @@ test("ui-contract: rows reachable through local modules are scanned; server-only
   });
   const result = checkUiContract(dir);
   expect(result.violations).toHaveLength(1);
-  expect(result.violations[0]!.rule).toBe("U2");
+  expect(result.violations[0]!.rule).toBe("U5");
   expect(result.violations[0]!.file.endsWith("screen.tsx")).toBe(true);
-  expect(result.violations[0]!.line).toBe(lineOf(screen, 'label="nested"'));
+  expect(result.violations[0]!.line).toBe(lineOf(screen, "<>"));
   expect(result.scanned.some((file) => file.endsWith("index.server.ts"))).toBe(false);
 });
