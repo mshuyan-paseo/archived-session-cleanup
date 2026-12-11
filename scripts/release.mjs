@@ -134,6 +134,19 @@ function createTree(base, edits) {
   }
 }
 
+// COMMON-R6 §1.3: the AST import-boundary gate is a hard pre-release check.
+// Synthetic fixture repositories (release-selftest) may not carry the script;
+// when it exists it MUST pass before any release metadata/tag is prepared.
+function requireImportBoundary() {
+  const script = resolve(cwd, 'scripts', 'check-import-boundary.mjs');
+  if (!existsSync(script)) return;
+  const result = spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', windowsHide: true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error('Import boundary check failed:\n' + (result.stderr || result.stdout || 'unknown failure').trim());
+  }
+}
+
 function requireCleanDev() {
   if (git(['branch', '--show-current']) !== 'dev') throw new Error('Run from branch dev');
   for (const state of ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-apply', 'rebase-merge', 'sequencer']) {
@@ -174,6 +187,7 @@ function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
+  requireImportBoundary();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;

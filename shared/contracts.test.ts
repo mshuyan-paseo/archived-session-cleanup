@@ -153,6 +153,28 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   });
 });
 
+describe("cleanup batch truncation output (A2-4.2)", () => {
+  test("a legacy output without truncation fields parses as a complete batch", () => {
+    const parsed = cleanupArchivedSessions.output.parse({ results: [] });
+    expect(parsed).toEqual({ results: [], truncated: false, remainingIds: [] });
+  });
+
+  test("a truncated output carries the unprocessed ids in order", () => {
+    const parsed = cleanupArchivedSessions.output.parse({
+      results: [],
+      truncated: true,
+      remainingIds: ["agent-9", "agent-10"],
+    });
+    expect(parsed.truncated).toBe(true);
+    expect(parsed.remainingIds).toEqual(["agent-9", "agent-10"]);
+  });
+
+  test("the unarchive output keeps its existing shape (no truncation fields)", () => {
+    const parsed = unarchiveArchivedSessions.output.parse({ results: [] });
+    expect(parsed).toEqual({ results: [] });
+  });
+});
+
 describe("cleanup/unarchive single-batch cap (P2-C)", () => {
   const ids = (count: number): string[] =>
     Array.from({ length: count }, (_, index) => `agent-${index}`);

@@ -244,7 +244,9 @@ describe("claude transcript lookup cost (P2-3)", () => {
       else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
     }
 
-    expect(results.map((result) => result.status)).toEqual(Array(SESSIONS).fill("deleted"));
+    expect(results.results.map((result) => result.status)).toEqual(Array(SESSIONS).fill("deleted"));
+    expect(results.truncated).toBe(false);
+    expect(results.remainingIds).toEqual([]);
     // Every filesystem probe stayed inside the fixture.
     for (const probed of [...harness.readdirs, ...harness.stats]) {
       expect(probed.startsWith(configDir)).toBe(true);

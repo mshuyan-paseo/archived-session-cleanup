@@ -4,7 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 
-import { ArchivedCleanupScreen } from "./cleanup-screen";
+import { ArchivedCleanupScreen, CLIENT_BATCH_SIZE } from "./cleanup-screen";
 import { PLUGIN_VERSION } from "../shared/version";
 import {
   MAX_BATCH_SIZE,
@@ -793,6 +793,8 @@ test("a host navigation that throws degrades to the plain success toast without 
 });
 
 test("P2-C: a selection larger than the batch cap is submitted in bounded batches", async () => {
+  // A2-4.2: the client batch is now the safe small CLIENT_BATCH_SIZE (25);
+  // the server's MAX_BATCH_SIZE (200) stays the hard input cap.
   const total = MAX_BATCH_SIZE + 5;
   harness.state.items = Array.from({ length: total }, (_, index) => ({
     agentId: `agent-${index}`,
@@ -823,11 +825,224 @@ test("P2-C: a selection larger than the batch cap is submitted in bounded batche
   });
 
   const batches = harness.cleanupRpc.mock.calls.map(([input]) => input.agentIds);
-  expect(batches).toHaveLength(2);
-  expect(batches.every((ids) => ids.length > 0 && ids.length <= MAX_BATCH_SIZE)).toBe(true);
+  expect(batches).toHaveLength(Math.ceil(total / CLIENT_BATCH_SIZE));
+  expect(batches.every((ids) => ids.length > 0 && ids.length <= CLIENT_BATCH_SIZE)).toBe(true);
   // Every selected id is submitted exactly once, in selection order.
   expect(batches.flat()).toEqual(harness.state.items.map((item) => item.agentId));
   expect(harness.toastError).not.toHaveBeenCalled();
 
   await act(async () => renderer.unmount());
 }, 20_000);
+
+// ---------------------------------------------------------------------------
+// A2-4.2 / L7 / L8: small client batches with progress, budget truncation
+// continuation, idempotent not_found, and refresh after a failed restore.
+// ---------------------------------------------------------------------------
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeItems(count: number) {
+  return Array.from({ length: count }, (_, index) => ({
+    agentId: `agent-${index}`,
+    provider: "codex",
+    title: `Title ${index}`,
+    cwd: "C:\\workspace",
+    archivedAt: "2026-11-05T00:00:00.000Z",
+  }));
+}
+
+function deletedResult(agentId: string): CleanupResult {
+  return {
+    agentId,
+    status: "deleted",
+    providerDeleted: true,
+    paseoDeleted: true,
+    error: null,
+    provider: "codex",
+    nativeSessionId: `native-${agentId}`,
+  };
+}
+
+test("A2-4.2: cleanup submits 25-id batches with visible progress", async () => {
+  harness.state.items = makeItems(60);
+  const ids = harness.state.items.map((item) => item.agentId);
+  const gates = [
+    deferred<{ results: CleanupResult[] }>(),
+    deferred<{ results: CleanupResult[] }>(),
+    deferred<{ results: CleanupResult[] }>(),
+  ];
+  let callIndex = 0;
+  harness.cleanupRpc.mockImplementation(async () => gates[callIndex++]!.promise);
+  const renderer = await renderScreen();
+
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  expect(harness.cleanupRpc).toHaveBeenCalledTimes(1);
+  expect(harness.cleanupRpc.mock.calls[0]![0].agentIds).toEqual(ids.slice(0, 25));
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
+    "正在清理 0 / 60…",
+  );
+
+  await act(async () => {
+    gates[0]!.resolve({ results: ids.slice(0, 25).map(deletedResult) });
+  });
+  expect(harness.cleanupRpc).toHaveBeenCalledTimes(2);
+  expect(harness.cleanupRpc.mock.calls[1]![0].agentIds).toEqual(ids.slice(25, 50));
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
+    "正在清理 25 / 60…",
+  );
+
+  await act(async () => {
+    gates[1]!.resolve({ results: ids.slice(25, 50).map(deletedResult) });
+  });
+  expect(harness.cleanupRpc).toHaveBeenCalledTimes(3);
+  expect(harness.cleanupRpc.mock.calls[2]![0].agentIds).toEqual(ids.slice(50));
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
+    "正在清理 50 / 60…",
+  );
+
+  await act(async () => {
+    gates[2]!.resolve({ results: ids.slice(50).map(deletedResult) });
+  });
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+
+  await act(async () => renderer.unmount());
+}, 20_000);
+
+test("A2-4.2: a truncated batch stops, keeps the remainder and offers continuation", async () => {
+  harness.state.items = makeItems(60);
+  const ids = harness.state.items.map((item) => item.agentId);
+  harness.cleanupRpc.mockImplementation(async ({ agentIds }: { agentIds: string[] }) => ({
+    results: agentIds.map(deletedResult),
+  }));
+  harness.cleanupRpc.mockImplementationOnce(async () => ({
+    results: ids.slice(0, 10).map(deletedResult),
+    truncated: true,
+    remainingIds: ids.slice(10, 25),
+  }));
+  const renderer = await renderScreen();
+
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  // The client must NOT start further batches after a budget truncation, and
+  // must not report the whole selection as failed.
+  expect(harness.cleanupRpc).toHaveBeenCalledTimes(1);
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.toastShow).toHaveBeenCalledWith(
+    "已清理 10 项，剩余 50 项未处理，可继续清理",
+    { variant: "info" },
+  );
+  const banner = renderer.root.findByProps({ testID: "cleanup-remaining" });
+  expect(banner.props.label).toContain("50");
+
+  // Continue: server remainder (15) + never-sent ids (35) = 50, in order,
+  // re-submitted in safe 25-id batches.
+  await act(async () => {
+    banner.props.onPress();
+  });
+  const calls = harness.cleanupRpc.mock.calls.map(([input]) => input.agentIds);
+  expect(calls).toHaveLength(3);
+  expect(calls[1]).toEqual(ids.slice(10, 35));
+  expect(calls[2]).toEqual(ids.slice(35));
+  expect(renderer.root.findAllByProps({ testID: "cleanup-remaining" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
+
+  await act(async () => renderer.unmount());
+}, 20_000);
+
+test("L7: not_found is an idempotent success, not a deletion failure", async () => {
+  harness.state.items = [archivedSession];
+  harness.cleanupRpc.mockImplementationOnce(async () => ({
+    results: [
+      {
+        agentId: "archived-agent",
+        status: "not_found" as const,
+        providerDeleted: false,
+        paseoDeleted: false,
+        error: null,
+        provider: null,
+        nativeSessionId: null,
+      },
+    ],
+  }));
+  const renderer = await renderScreen();
+
+  await pressButton(renderer, "永久删除 Archived elsewhere");
+  const confirm = renderer.root.findByProps({ label: "确认永久删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.toastShow).toHaveBeenCalledWith(
+    "已删除已归档会话（1 项此前已被清理）",
+    { variant: "success" },
+  );
+
+  await act(async () => renderer.unmount());
+});
+
+test("L7: a real deletion failure still surfaces as an error toast", async () => {
+  harness.state.items = [archivedSession];
+  harness.cleanupRpc.mockImplementationOnce(async () => ({
+    results: [
+      {
+        agentId: "archived-agent",
+        status: "paseo_failed" as const,
+        providerDeleted: true,
+        paseoDeleted: false,
+        error: "daemon denied",
+        provider: "codex",
+        nativeSessionId: "native-1",
+      },
+    ],
+  }));
+  const renderer = await renderScreen();
+
+  await pressButton(renderer, "永久删除 Archived elsewhere");
+  const confirm = renderer.root.findByProps({ label: "确认永久删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  expect(harness.toastError).toHaveBeenCalledWith("daemon denied");
+
+  await act(async () => renderer.unmount());
+});
+
+test("L8: a restore RPC failure still refreshes the archived list", async () => {
+  harness.state.items = [archivedSession];
+  harness.unarchiveRpc.mockRejectedValueOnce(new Error("rpc down"));
+  const renderer = await renderScreen(navigationWithOpenAgent());
+  expect(harness.state.listCalls).toBe(1);
+
+  await pressButton(renderer, "恢复并打开 Archived elsewhere");
+
+  expect(harness.toastError).toHaveBeenCalledWith("rpc down");
+  expect(harness.openAgent).not.toHaveBeenCalled();
+  // Earlier batches may already be restored server-side: the list must refresh
+  // so restored sessions never linger in the archived list.
+  expect(harness.state.listCalls).toBe(2);
+
+  await act(async () => renderer.unmount());
+});

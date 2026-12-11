@@ -20,7 +20,6 @@ import {
   consistencyAuditRpc,
   consistencyRepairRpc,
   listArchivedSessions,
-  MAX_BATCH_SIZE,
   type ArchivedSessionItem,
   type AuditCategory,
   type CleanupResult,
@@ -32,22 +31,47 @@ import {
 import { PLUGIN_VERSION } from "../shared/version";
 
 /**
- * P2-C: submit a long selection as successive bounded batches so no single RPC
- * exceeds the server's per-call cap. Results are aggregated in selection order.
- * A batch failure propagates to the caller's error handling (the daemon already
+ * A2-4.2: the client submits safe SMALL batches (the server keeps its hard
+ * MAX_BATCH_SIZE=200 input cap). Each RPC is additionally bounded by the
+ * server's total time budget; a truncated response stops the run and hands
+ * the never-started ids back to the user as a continuable remainder.
+ */
+export const CLIENT_BATCH_SIZE = 25;
+
+/**
+ * P2-C + A2-4.2: submit a long selection as successive bounded batches so no
+ * single RPC exceeds the server's per-call cap or its time budget. Results are
+ * aggregated in selection order. When a batch reports `truncated`, no further
+ * batches are started: the server's remainingIds plus every never-sent id
+ * become the remainder (order preserved, disjoint by construction). A batch
+ * failure propagates to the caller's error handling (the daemon already
  * applied earlier batches; the subsequent reload reflects the real state).
  */
 async function callInBatches<TResult>(
-  rpc: (input: { agentIds: string[] }) => Promise<{ results: TResult[] }>,
+  rpc: (input: { agentIds: string[] }) => Promise<{
+    results: TResult[];
+    truncated?: boolean;
+    remainingIds?: string[];
+  }>,
   agentIds: string[],
-): Promise<TResult[]> {
+  onProgress?: (processed: number, total: number) => void,
+): Promise<{ results: TResult[]; remainingIds: string[] }> {
   const results: TResult[] = [];
-  for (let start = 0; start < agentIds.length; start += MAX_BATCH_SIZE) {
-    const batch = agentIds.slice(start, start + MAX_BATCH_SIZE);
+  const total = agentIds.length;
+  for (let start = 0; start < total; start += CLIENT_BATCH_SIZE) {
+    const batch = agentIds.slice(start, start + CLIENT_BATCH_SIZE);
     const response = await rpc({ agentIds: batch });
     results.push(...response.results);
+    onProgress?.(results.length, total);
+    if (response.truncated) {
+      const remainingIds = [
+        ...(response.remainingIds ?? []),
+        ...agentIds.slice(start + CLIENT_BATCH_SIZE),
+      ];
+      return { results, remainingIds };
+    }
   }
-  return results;
+  return { results, remainingIds: [] };
 }
 
 const AUDIT_CATEGORIES: readonly AuditCategory[] = [
@@ -129,6 +153,14 @@ export function ArchivedCleanupScreen({
     category: AuditCategory;
     targets: string[];
   } | null>(null);
+  /** A2-4.2: live batch progress ("正在清理 25 / 120…") while a run is busy. */
+  const [batchProgress, setBatchProgress] = useState<{
+    action: "cleanup" | "unarchive";
+    processed: number;
+    total: number;
+  } | null>(null);
+  /** A2-4.2: ids left unprocessed by a server budget truncation (continuable). */
+  const [remainingCleanupIds, setRemainingCleanupIds] = useState<string[]>([]);
   const loadGeneration = useRef(0);
 
   const load = useCallback(async (showLoading = true) => {
@@ -277,22 +309,49 @@ export function ArchivedCleanupScreen({
     async (agentIds: string[]) => {
       if (agentIds.length === 0) return;
       setBusy(true);
+      setRemainingCleanupIds([]);
+      setBatchProgress({ action: "cleanup", processed: 0, total: agentIds.length });
       try {
-        const results = await callInBatches(cleanup, agentIds);
+        const { results, remainingIds } = await callInBatches(cleanup, agentIds, (processed, total) =>
+          setBatchProgress({ action: "cleanup", processed, total }),
+        );
         setResults(results);
-        const failures = results.filter((result) => result.status !== "deleted");
+        // L7: not_found is the idempotent "already cleaned by another client"
+        // outcome, NOT a deletion failure — never toast it as one.
+        const failures = results.filter(
+          (result) => result.status !== "deleted" && result.status !== "not_found",
+        );
+        const notFoundCount = results.filter((result) => result.status === "not_found").length;
         if (failures.length > 0) {
           toast.error(failures[0]?.error ?? "部分会话删除失败");
+        } else if (remainingIds.length > 0) {
+          // A2-4.2: a budget truncation is a partial success, not a failure.
+          toast.show(
+            `已清理 ${results.length} 项，剩余 ${remainingIds.length} 项未处理，可继续清理`,
+            { variant: "info" },
+          );
         } else {
-          toast.show("已删除已归档会话", { variant: "success" });
+          toast.show(
+            notFoundCount > 0
+              ? `已删除已归档会话（${notFoundCount} 项此前已被清理）`
+              : "已删除已归档会话",
+            { variant: "success" },
+          );
         }
-        setSelected(new Set());
+        if (remainingIds.length > 0) {
+          // Keep the unprocessed remainder selected and offer a continue.
+          setRemainingCleanupIds(remainingIds);
+          setSelected(new Set(remainingIds));
+        } else {
+          setSelected(new Set());
+        }
         setConfirming(null);
         await load();
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
         setBusy(false);
+        setBatchProgress(null);
       }
     },
     [cleanup, load, toast],
@@ -312,8 +371,11 @@ export function ArchivedCleanupScreen({
     async (agentIds: string[], options?: { openAfter?: boolean }) => {
       if (agentIds.length === 0) return;
       setBusy(true);
+      setBatchProgress({ action: "unarchive", processed: 0, total: agentIds.length });
       try {
-        const results = await callInBatches(unarchive, agentIds);
+        const { results } = await callInBatches(unarchive, agentIds, (processed, total) =>
+          setBatchProgress({ action: "unarchive", processed, total }),
+        );
         setUnarchiveResults(results);
         const failure = results.find((result) => result.status !== "unarchived");
         if (failure) {
@@ -340,8 +402,13 @@ export function ArchivedCleanupScreen({
         toast.show(opened ? "会话已恢复并打开" : "会话已恢复", { variant: "success" });
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
+        // L8: earlier batches may already be restored server-side when a later
+        // RPC fails mid-run; refresh so restored sessions never linger in the
+        // archived list. load() catches its own errors and never rethrows.
+        await load();
       } finally {
         setBusy(false);
+        setBatchProgress(null);
       }
     },
     [host.id, load, navigation, toast, unarchive],
@@ -558,7 +625,7 @@ export function ArchivedCleanupScreen({
                   label={item.title?.trim() || item.agentId}
                   hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
                   error={
-                    result && result.status !== "deleted"
+                    result && result.status !== "deleted" && result.status !== "not_found"
                       ? result.error ?? CLEANUP_STATUS_LABELS[result.status]
                       : unarchiveResult?.status === "failed"
                         ? unarchiveResult.error ?? "恢复失败"
@@ -881,6 +948,31 @@ export function ArchivedCleanupScreen({
           </View>
         }
       >
+        {batchProgress ? (
+          <SettingsCard>
+            <SettingsRow
+              testID="batch-progress"
+              label={`${batchProgress.action === "cleanup" ? "正在清理" : "正在恢复"} ${batchProgress.processed} / ${batchProgress.total}…`}
+              hint="小批次串行提交，服务端单批有总时长预算保护"
+            >
+              <ActivityIndicator color={theme.colors.accent} />
+            </SettingsRow>
+          </SettingsCard>
+        ) : null}
+
+        {remainingCleanupIds.length > 0 ? (
+          <SettingsCard>
+            <SettingsAction
+              testID="cleanup-remaining"
+              label={`继续清理剩余 ${remainingCleanupIds.length} 项`}
+              hint="服务端单次清理时间预算已用尽，这些会话尚未处理（已保持选中）；结果列表仅包含已完成部分，可继续清理。"
+              actionLabel="继续清理"
+              onPress={() => void runCleanup(remainingCleanupIds)}
+              disabled={busy}
+            />
+          </SettingsCard>
+        ) : null}
+
         {confirming === "batch" ? (
           <SettingsCard>
             <SettingsAction

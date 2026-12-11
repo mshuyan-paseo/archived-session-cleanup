@@ -106,7 +106,7 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   server.handle(cleanupArchivedSessions, async ({ agentIds }, context) => {
-    const results = await cleanupArchivedSessionsService(agentIds, {
+    const { results, truncated, remainingIds } = await cleanupArchivedSessionsService(agentIds, {
       paseo: context.paseo,
       gateway,
       // Registered before gateway.deleteAgent so the observer never enqueues
@@ -138,7 +138,9 @@ export default function contribute(server: PluginServerContext) {
         console.warn("[archived-session-cleanup] audit log write failed", error),
       );
     }
-    return { results };
+    // A2-4.2: truncated/remainingIds travel with the completed part so the
+    // client can queue the never-started ids for a user-visible continue.
+    return { results, truncated, remainingIds };
   });
 
   server.handle(unarchiveArchivedSessions, async ({ agentIds }, context) => {
@@ -201,6 +203,9 @@ export default function contribute(server: PluginServerContext) {
         // already released
       }
     }
+    // A2-4.3: cancel every pending reclaim debounce timer BEFORE the gateway
+    // goes away, so no late cross-host RPC can fire against a disposed gateway.
+    reclaimer.dispose();
     await gateway.dispose();
   };
 }

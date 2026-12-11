@@ -121,13 +121,16 @@ describe("listArchivedSessions", () => {
 describe("cleanupArchivedSessions", () => {
   test("deletes provider first, suppresses the echo, then gateway.deleteAgent (no polling)", async () => {
     const suppressAgentDeletion = vi.fn((id: string) => order.push(`suppress:${id}`));
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results, truncated, remainingIds } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
       suppressAgentDeletion,
     });
 
+    // A2-4.2: a batch completed within budget reports the full outcome shape.
+    expect(truncated).toBe(false);
+    expect(remainingIds).toEqual([]);
     expect(results).toEqual([
       {
         agentId: "agent-1",
@@ -146,7 +149,7 @@ describe("cleanupArchivedSessions", () => {
 
   test("the default provider-delete path forwards the launch resolver (task K)", async () => {
     const launchResolver = { resolve: vi.fn() };
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       launchResolver,
@@ -159,7 +162,7 @@ describe("cleanupArchivedSessions", () => {
   });
 
   test("results carry pre-extracted provider/native ids even after the record is gone", async () => {
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -169,7 +172,7 @@ describe("cleanupArchivedSessions", () => {
   });
 
   test("missing sessions report not_found with null audit fields", async () => {
-    const results = await cleanupArchivedSessions(["ghost"], {
+    const { results } = await cleanupArchivedSessions(["ghost"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -191,7 +194,7 @@ describe("cleanupArchivedSessions", () => {
 
   test("active sessions are refused but still carry their identity for the audit", async () => {
     records = [record("agent-1", { archivedAt: null })];
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -207,7 +210,7 @@ describe("cleanupArchivedSessions", () => {
   test("provider failure keeps the Paseo record and never suppresses", async () => {
     deleteProviderSession.mockRejectedValue(new Error("provider failed"));
     const suppressAgentDeletion = vi.fn();
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -228,7 +231,7 @@ describe("cleanupArchivedSessions", () => {
         persistence: { provider: "antigravity-forms", sessionId: "shared" },
       }),
     ];
-    const results = await cleanupArchivedSessions(["archived-ag"], {
+    const { results } = await cleanupArchivedSessions(["archived-ag"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -240,7 +243,7 @@ describe("cleanupArchivedSessions", () => {
 
   test("gateway.deleteAgent failure reports paseo_failed after provider deletion", async () => {
     (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -516,7 +519,7 @@ describe("unarchiveArchivedSessions through the real gateway (recovery contract)
 describe("suppression rollback on failed delete", () => {
   test("gateway.deleteAgent failure rolls back the suppression marker", async () => {
     (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -556,7 +559,7 @@ describe("suppression rollback on failed delete", () => {
     observer.applySnapshot([record("agent-1")]);
     (gateway.deleteAgent as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon denied"));
 
-    const results = await cleanupArchivedSessions(["agent-1"], {
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
       paseo,
       gateway,
       deleteProviderSession,
@@ -582,7 +585,7 @@ describe("per-batch directory index hand-off (P2-3)", () => {
     const facade = facadeMock as unknown as Mock;
     facade.mockClear();
 
-    const results = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], { paseo, gateway });
+    const { results } = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], { paseo, gateway });
 
     expect(results.map((result) => result.status)).toEqual(["deleted", "deleted", "deleted"]);
     const indexes = facade.mock.calls.map(
@@ -596,17 +599,163 @@ describe("per-batch directory index hand-off (P2-3)", () => {
   });
 });
 
+describe("cleanup batch time budget (A2-4.2)", () => {
+  /** Deterministic fake clock: each provider delete consumes a fixed step. */
+  function fakeClock(stepMs: number) {
+    let current = 0;
+    return {
+      now: () => current,
+      advance: () => {
+        current += stepMs;
+      },
+    };
+  }
+
+  function deletedResult(agentId: string) {
+    return {
+      agentId,
+      status: "deleted" as const,
+      providerDeleted: true,
+      paseoDeleted: true,
+      error: null,
+      provider: "codex",
+      nativeSessionId: `thread-${agentId}`,
+    };
+  }
+
+  test("stops before the next item once the budget is exhausted and reports the remainder", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
+    const clock = fakeClock(40_000);
+    deleteProviderSession.mockImplementation(async () => {
+      clock.advance();
+      return "deleted" as const;
+    });
+
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3", "agent-4"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      budgetMs: 90_000,
+      now: clock.now,
+    });
+
+    // t=0 start; item1 -> 40k; item2 pre-check 40k<90k -> 80k;
+    // item3 pre-check 80k<90k -> 120k; item4 pre-check 120k>=90k -> stop.
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-4"]);
+    expect(outcome.results).toEqual([
+      deletedResult("agent-1"),
+      deletedResult("agent-2"),
+      deletedResult("agent-3"),
+    ]);
+    expect(deleteProviderSession).toHaveBeenCalledTimes(3);
+    expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
+  });
+
+  test("the default budget is 90s when budgetMs is not injected", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
+    const clock = fakeClock(40_000);
+    deleteProviderSession.mockImplementation(async () => {
+      clock.advance();
+      return "deleted" as const;
+    });
+
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3", "agent-4"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      now: clock.now,
+    });
+
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-4"]);
+    expect(outcome.results).toHaveLength(3);
+  });
+
+  test("the first item is always attempted even with a zero budget", async () => {
+    records = [record("agent-1"), record("agent-2")];
+    const clock = fakeClock(10);
+    deleteProviderSession.mockImplementation(async () => {
+      clock.advance();
+      return "deleted" as const;
+    });
+
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      budgetMs: 0,
+      now: clock.now,
+    });
+
+    expect(outcome.results).toEqual([deletedResult("agent-1")]);
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-2"]);
+  });
+
+  test("a batch finishing within budget reports truncated=false and no remainder", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    const clock = fakeClock(10_000);
+    deleteProviderSession.mockImplementation(async () => {
+      clock.advance();
+      return "deleted" as const;
+    });
+
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      budgetMs: 90_000,
+      now: clock.now,
+    });
+
+    expect(outcome.truncated).toBe(false);
+    expect(outcome.remainingIds).toEqual([]);
+    expect(outcome.results).toEqual([
+      deletedResult("agent-1"),
+      deletedResult("agent-2"),
+      deletedResult("agent-3"),
+    ]);
+  });
+
+  test("cheap not_found items still consume the budget check before the next item", async () => {
+    records = [record("agent-2")];
+    const clock = fakeClock(0);
+    let calls = 0;
+    const now = () => {
+      // The snapshot read and each processed item advance time deterministically.
+      calls += 1;
+      return calls * 50_000;
+    };
+
+    const outcome = await cleanupArchivedSessions(["ghost-1", "agent-2", "ghost-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      budgetMs: 90_000,
+      now,
+    });
+
+    // now() call 1 (startedAt) = 50k; item ghost-1 -> not_found;
+    // pre-check item2: now()=100k, 100k-50k=50k < 90k -> processed;
+    // pre-check ghost-3: now()=150k, 150k-50k=100k >= 90k -> truncated.
+    expect(outcome.results.map((result) => result.status)).toEqual(["not_found", "deleted"]);
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["ghost-3"]);
+  });
+});
+
 describe("DSH_HOME env hand-off (F2 / G2-C)", () => {
   test("the default provider-delete path forwards an injected env", async () => {
     const env = { DSH_HOME: path.join(tmpdir(), "paseo-service-custom-dsh") };
-    const results = await cleanupArchivedSessions(["agent-1"], { paseo, gateway, env });
+    const { results } = await cleanupArchivedSessions(["agent-1"], { paseo, gateway, env });
     expect(results[0]!.status).toBe("deleted");
     const facade = facadeMock as unknown as Mock;
     expect(facade.mock.calls.at(-1)![1]).toMatchObject({ env });
   });
 
   test("the default provider-delete path falls back to process.env", async () => {
-    const results = await cleanupArchivedSessions(["agent-1"], { paseo, gateway });
+    const { results } = await cleanupArchivedSessions(["agent-1"], { paseo, gateway });
     expect(results[0]!.status).toBe("deleted");
     const facade = facadeMock as unknown as Mock;
     expect((facade.mock.calls.at(-1)![1] as AdapterDependencies).env).toBe(process.env);

@@ -14,7 +14,8 @@
   ],
   "scripts": {
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:check": "node scripts/check-import-boundary.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",

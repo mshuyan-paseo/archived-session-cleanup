@@ -51,6 +51,14 @@ export const cleanupArchivedSessions = defineRpc({
   }),
   output: z.object({
     results: z.array(cleanupResultSchema),
+    /**
+     * A2-4.2: the server stops starting new items once the batch time budget
+     * is exhausted. `truncated` marks that early stop and `remainingIds` lists
+     * the never-started ids in input order so the client can offer a continue.
+     * Defaults keep responses from older servers (without these fields) valid.
+     */
+    truncated: z.boolean().default(false),
+    remainingIds: z.array(z.string()).default([]),
   }),
 });
 

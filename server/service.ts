@@ -34,9 +34,29 @@ export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGatewa
     }));
 }
 
+/**
+ * A2-4.2: total wall-clock budget of ONE cleanup batch. The serial loop stops
+ * starting new items once the budget is exhausted so a single RPC can never
+ * become an unbounded mega-call (200 items x 30s provider CLI worst case).
+ */
+export const DEFAULT_CLEANUP_BUDGET_MS = 90_000;
+
+export interface CleanupBatchOutcome {
+  /** Completed part of the batch (including instant not_found/not_archived). */
+  results: CleanupResult[];
+  /** True when the time budget stopped the loop before the last item. */
+  truncated: boolean;
+  /** Never-started ids, in input order; empty when the batch completed. */
+  remainingIds: string[];
+}
+
 export interface CleanupSessionsDependencies {
   paseo: PaseoApi;
   gateway: PaseoGateway;
+  /** A2-4.2: injectable batch time budget; defaults to 90s. */
+  budgetMs?: number;
+  /** A2-4.2: injectable millisecond clock for deterministic budget tests. */
+  now?: () => number;
   /** Injectable for tests; defaults to the adapter registry facade. */
   deleteProviderSession?: (
     record: ArchivedAgentRecord,
@@ -64,8 +84,10 @@ export interface CleanupSessionsDependencies {
 export async function cleanupArchivedSessions(
   agentIds: string[],
   dependencies: CleanupSessionsDependencies,
-): Promise<CleanupResult[]> {
+): Promise<CleanupBatchOutcome> {
   const { paseo, gateway } = dependencies;
+  const budgetMs = dependencies.budgetMs ?? DEFAULT_CLEANUP_BUDGET_MS;
+  const now = dependencies.now ?? (() => Date.now());
   // One directory walk per batch for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
   const deleteProvider =
@@ -78,8 +100,16 @@ export async function cleanupArchivedSessions(
       }));
   const records = await gateway.listAgents(paseo);
   const results: CleanupResult[] = [];
+  const startedAt = now();
 
-  for (const agentId of agentIds) {
+  for (let index = 0; index < agentIds.length; index += 1) {
+    // A2-4.2: budget gate BEFORE starting each next item. The first item is
+    // always attempted (never swallowed), even with a zero budget. The serial
+    // order and the single batch snapshot for provider_shared stay unchanged.
+    if (index > 0 && now() - startedAt >= budgetMs) {
+      return { results, truncated: true, remainingIds: agentIds.slice(index) };
+    }
+    const agentId = agentIds[index]!;
     const record = records.find((candidate) => candidate.id === agentId);
     if (!record) {
       results.push({
@@ -128,7 +158,7 @@ export async function cleanupArchivedSessions(
     results.push(result);
   }
 
-  return results;
+  return { results, truncated: false, remainingIds: [] };
 }
 
 /**

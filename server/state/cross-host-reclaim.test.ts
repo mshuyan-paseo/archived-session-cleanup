@@ -72,6 +72,11 @@ function makeFixture(options: {
   clientError?: (serverId: string) => Error | null;
   localApiError?: Error;
   hostsListError?: Error;
+  /** A2-4.3: deterministic debounce/cache driving (ignored by the old code). */
+  debounceMs?: number;
+  hostCacheTtlMs?: number;
+  scheduler?: { setTimeout: (callback: () => void, delayMs: number) => unknown; clearTimeout: (handle: unknown) => void };
+  nowFn?: () => Date;
 }) {
   const stubs = new Map<string, RemoteStub>();
   for (const [serverId, remote] of Object.entries(options.remotes)) {
@@ -84,27 +89,28 @@ function makeFixture(options: {
     if (!stub) throw new Error(`no stub for ${serverId}`);
     return stub.api;
   });
+  const hostsListSpy = vi.fn(async () => {
+    if (options.hostsListError) throw options.hostsListError;
+    return {
+      self: { serverId: SELF, label: "local" },
+      hosts: options.hosts.map((host, index) => ({
+        registrationId: `hst_${index}`,
+        serverId: host.serverId,
+        label: host.label ?? null,
+        source: { id: "s", key: "k" },
+        metadata: {},
+        enabled: host.enabled ?? true,
+        status: host.status ?? "online",
+        targetDescription: "",
+        lastOnlineAt: null,
+        nextRetryAt: null,
+        error: null,
+      })),
+    };
+  });
   const localApi = {
     hosts: {
-      list: vi.fn(async () => {
-        if (options.hostsListError) throw options.hostsListError;
-        return {
-          self: { serverId: SELF, label: "local" },
-          hosts: options.hosts.map((host, index) => ({
-            registrationId: `hst_${index}`,
-            serverId: host.serverId,
-            label: host.label ?? null,
-            source: { id: "s", key: "k" },
-            metadata: {},
-            enabled: host.enabled ?? true,
-            status: host.status ?? "online",
-            targetDescription: "",
-            lastOnlineAt: null,
-            nextRetryAt: null,
-            error: null,
-          })),
-        };
-      }),
+      list: hostsListSpy,
       client: clientSpy,
     },
   } as unknown as PaseoApi;
@@ -127,10 +133,13 @@ function makeFixture(options: {
     appendAudit: async (entry) => {
       auditEntries.push(entry);
     },
-    now: () => new Date("2026-12-09T12:00:00.000Z"),
+    now: options.nowFn ?? (() => new Date("2026-12-09T12:00:00.000Z")),
     logger: { warn: (...args: unknown[]) => warnings.push(args) },
+    debounceMs: options.debounceMs,
+    hostCacheTtlMs: options.hostCacheTtlMs,
+    scheduler: options.scheduler,
   });
-  return { reclaimer, stubs, clientSpy, auditEntries, warnings, gateway };
+  return { reclaimer, stubs, clientSpy, hostsListSpy, auditEntries, warnings, gateway };
 }
 
 describe("reclaim hits and guard outcomes", () => {
@@ -350,5 +359,341 @@ describe("host availability and failure containment", () => {
     expect(result.children[0]!.outcome).toEqual({ status: "archived" });
     expect(archive).toHaveBeenCalledTimes(1);
     expect(warnings.some((args) => String(args[0]).includes("audit log write failed"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A2-4.3: hosts.list TTL cache + debounce batch merging, driven by a fake
+// clock / fake scheduler / deferred promises — never real-timer races.
+// ---------------------------------------------------------------------------
+
+const PARENT_2 = "646dda37-cf97-4674-a1b8-cf7f02f93388";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function drainMicrotasks(): Promise<void> {
+  for (let index = 0; index < 50; index += 1) await Promise.resolve();
+}
+
+function makeFakeClock(startMs = 0) {
+  let currentMs = startMs;
+  let nextHandle = 1;
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const scheduler = {
+    setTimeout: (callback: () => void, delayMs: number) => {
+      const handle = nextHandle++;
+      timers.set(handle, { at: currentMs + delayMs, callback });
+      return handle;
+    },
+    clearTimeout: (handle: unknown) => {
+      timers.delete(handle as number);
+    },
+  };
+  return {
+    scheduler,
+    now: () => new Date(currentMs),
+    setNow: (ms: number) => {
+      currentMs = ms;
+    },
+    timerCount: () => timers.size,
+    /** Advance the fake clock, firing due timers in chronological order. */
+    advance: async (ms: number) => {
+      const target = currentMs + ms;
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, timer]) => timer.at <= target)
+          .sort((left, right) => left[1].at - right[1].at)[0];
+        if (!due) break;
+        const [handle, timer] = due;
+        timers.delete(handle);
+        currentMs = Math.max(currentMs, timer.at);
+        timer.callback();
+        await drainMicrotasks();
+      }
+      currentMs = target;
+      await drainMicrotasks();
+    },
+  };
+}
+
+describe("A2-4.3 debounce batch merging", () => {
+  test("parents triggered within one window merge into a single pass: one hosts.list, one client + one scan per host", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [
+        { serverId: "srv_home", label: "home" },
+        { serverId: "srv_office", label: "office" },
+      ],
+      remotes: {
+        srv_home: {
+          agents: [remoteChild("child-a", SELF, PARENT), remoteChild("child-b", SELF, PARENT_2)],
+        },
+        srv_office: { agents: [remoteChild("child-c", SELF, PARENT)] },
+      },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    const duplicate = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    expect(clock.timerCount()).toBe(1);
+
+    await fixture.reclaimer.flush();
+    const [resultA, resultB, resultDup] = await Promise.all([first, second, duplicate]);
+
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.clientSpy).toHaveBeenCalledTimes(2);
+    expect(fixture.clientSpy).toHaveBeenCalledWith("srv_home");
+    expect(fixture.clientSpy).toHaveBeenCalledWith("srv_office");
+    // One paginated scan per host for the whole merged batch; the guard's
+    // real-time descendant list adds one per archived child (3) — that third
+    // protection layer must never be optimized away.
+    expect(fixture.gateway.listAgents).toHaveBeenCalledTimes(2 + 3);
+    expect(resultA.children.map((child) => child.agentId)).toEqual(["child-a", "child-c"]);
+    expect(resultB.children.map((child) => child.agentId)).toEqual(["child-b"]);
+    expect(resultDup).toEqual(resultA);
+    expect(fixture.stubs.get("srv_home")!.archive).toHaveBeenCalledTimes(2);
+    expect(fixture.stubs.get("srv_office")!.archive).toHaveBeenCalledTimes(1);
+    expect(fixture.auditEntries).toHaveLength(3);
+    expect(clock.timerCount()).toBe(0);
+  });
+
+  test("the window fires from the fake scheduler without flush and is not reset by later triggers", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: {
+        srv_home: {
+          agents: [remoteChild("child-a", SELF, PARENT), remoteChild("child-b", SELF, PARENT_2)],
+        },
+      },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await clock.advance(100);
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    expect(clock.timerCount()).toBe(1); // the original window is NOT reset
+    await clock.advance(100); // t=200: the original window expires
+    const [resultA, resultB] = await Promise.all([first, second]);
+
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+    expect(resultA.children.map((child) => child.agentId)).toEqual(["child-a"]);
+    expect(resultB.children.map((child) => child.agentId)).toEqual(["child-b"]);
+    expect(clock.timerCount()).toBe(0);
+  });
+
+  test("flush with an empty window performs no RPC", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    await fixture.reclaimer.flush();
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+    expect(clock.timerCount()).toBe(0);
+  });
+});
+
+describe("A2-4.3 hosts.list TTL cache", () => {
+  test("a successful directory is reused within the TTL and refetched exactly at expiry", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await first;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+
+    clock.setNow(29_999);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    await fixture.reclaimer.flush();
+    await second;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1); // cache hit
+
+    clock.setNow(30_000);
+    const third = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await third;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(2); // expired exactly at the TTL
+  });
+
+  test("a failed hosts.list is never cached: the next pass queries again", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    fixture.hostsListSpy.mockRejectedValueOnce(new Error("daemon busy"));
+
+    const failing = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    const failResult = await failing;
+    expect(failResult.warnings[0]).toContain("daemon busy");
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+
+    const retry = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    const retryResult = await retry;
+    expect(retryResult.warnings).toEqual([]);
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(2);
+  });
+
+  test("an injected hostCacheTtlMs shortens the reuse window", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+      hostCacheTtlMs: 1_000,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await first;
+    clock.setNow(999);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await second;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+    clock.setNow(1_000);
+    const third = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    await fixture.reclaimer.flush();
+    await third;
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("A2-4.3 dispose leaves zero timers and zero late RPCs", () => {
+  test("dispose during the debounce window cancels the timer and settles waiters without any RPC", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [remoteChild("child-a", SELF, PARENT)] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    expect(clock.timerCount()).toBe(1);
+
+    fixture.reclaimer.dispose();
+    expect(clock.timerCount()).toBe(0);
+
+    const [resultA, resultB] = await Promise.all([first, second]);
+    expect(resultA.warnings.join(" ")).toContain("disposed");
+    expect(resultB.warnings.join(" ")).toContain("disposed");
+    expect(resultA.children).toEqual([]);
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+    expect(fixture.clientSpy).not.toHaveBeenCalled();
+    expect(fixture.gateway.listAgents).not.toHaveBeenCalled();
+
+    // After dispose: no new timers, no RPCs, flush is a no-op.
+    const late = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const lateResult = await late;
+    expect(lateResult.warnings.join(" ")).toContain("disposed");
+    expect(clock.timerCount()).toBe(0);
+    await fixture.reclaimer.flush();
+    await clock.advance(1_000);
+    expect(fixture.hostsListSpy).not.toHaveBeenCalled();
+  });
+
+  test("dispose while hosts.list is in flight stops the pass before any remote host call", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: { srv_home: { agents: [remoteChild("child-a", SELF, PARENT)] } },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    const gate = deferred<Awaited<ReturnType<typeof fixture.hostsListSpy>>>();
+    fixture.hostsListSpy.mockImplementationOnce(() => gate.promise);
+
+    const pending = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const flushed = fixture.reclaimer.flush();
+    await drainMicrotasks();
+    expect(fixture.hostsListSpy).toHaveBeenCalledTimes(1);
+
+    fixture.reclaimer.dispose();
+    gate.resolve({
+      self: { serverId: SELF, label: "local" },
+      hosts: [
+        {
+          registrationId: "hst_0",
+          serverId: "srv_home",
+          label: null,
+          source: { id: "s", key: "k" },
+          metadata: {},
+          enabled: true,
+          status: "online",
+          targetDescription: "",
+          lastOnlineAt: null,
+          nextRetryAt: null,
+          error: null,
+        },
+      ],
+    });
+    await flushed;
+    const result = await pending;
+
+    expect(fixture.clientSpy).not.toHaveBeenCalled();
+    expect(fixture.gateway.listAgents).not.toHaveBeenCalled();
+    expect(fixture.stubs.get("srv_home")!.archive).not.toHaveBeenCalled();
+    expect(result.warnings.join(" ")).toContain("disposed");
+    expect(clock.timerCount()).toBe(0);
+  });
+
+  test("dispose between guarded archives stops further children and still releases the remote api", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_home" }],
+      remotes: {
+        srv_home: {
+          agents: [remoteChild("child-a", SELF, PARENT), remoteChild("child-b", SELF, PARENT)],
+        },
+      },
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    const stub = fixture.stubs.get("srv_home")!;
+    const gate = deferred<void>();
+    stub.archive.mockImplementationOnce(() => gate.promise);
+
+    const pending = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const flushed = fixture.reclaimer.flush();
+    await drainMicrotasks();
+    expect(stub.archive).toHaveBeenCalledTimes(1); // child-a archive in flight
+
+    fixture.reclaimer.dispose();
+    gate.resolve();
+    await flushed;
+    const result = await pending;
+
+    expect(stub.archive).toHaveBeenCalledTimes(1); // child-b never started
+    expect(stub.dispose).toHaveBeenCalledTimes(1); // remote api still released
+    expect(result.children.map((child) => child.agentId)).toEqual(["child-a"]);
+    expect(result.warnings.join(" ")).toContain("disposed");
   });
 });

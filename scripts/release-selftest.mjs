@@ -190,3 +190,38 @@ test('repositories without shared/version.ts keep the original release behavior'
   assert.equal(read('package.json').version, '0.2.4');
   assert.doesNotMatch(git('ls-tree', '--name-only', 'HEAD'), /shared\/version\.ts/);
 });
+
+test('release aborts without tagging when the import boundary gate fails', (t) => {
+  const { cwd, git, read, run } = fixture(t);
+  mkdirSync(join(cwd, 'scripts'), { recursive: true });
+  writeFileSync(
+    join(cwd, 'scripts', 'check-import-boundary.mjs'),
+    'console.error("import boundary violation: node:fs reachable from client");\nprocess.exitCode = 1;\n',
+    'utf8',
+  );
+  git('add', '.');
+  git('commit', '-qm', 'Add failing boundary gate');
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /boundary/i);
+  assert.equal(git('tag', '--list'), '');
+  assert.equal(read('package.json').version, '0.2.3');
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('release proceeds normally when the import boundary gate passes', (t) => {
+  const { cwd, git, read, run } = fixture(t);
+  mkdirSync(join(cwd, 'scripts'), { recursive: true });
+  writeFileSync(
+    join(cwd, 'scripts', 'check-import-boundary.mjs'),
+    'console.log("import-boundary: OK");\n',
+    'utf8',
+  );
+  git('add', '.');
+  git('commit', '-qm', 'Add passing boundary gate');
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(read('package.json').version, '0.2.4');
+  assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+  assert.equal(git('status', '--porcelain'), '');
+});
