@@ -240,6 +240,7 @@ export function ArchivedCleanupScreen({
       iconButton: {
         width: layout.compact ? 44 : 36,
         height: layout.compact ? 44 : 36,
+        flexShrink: 0,
         alignItems: "center" as const,
         justifyContent: "center" as const,
         borderRadius: 8,
@@ -248,29 +249,19 @@ export function ArchivedCleanupScreen({
       iconButtonPressed: {
         opacity: 0.7,
       },
-      selectionRow: {
+      // U1/§3.1: body action row — wraps on narrow screens, buttons never shrink.
+      actionRow: {
         flexDirection: "row" as const,
-        alignItems: "stretch" as const,
-        backgroundColor: theme.colors.surface1,
-      },
-      checkboxColumn: {
-        width: layout.compact ? 44 : 40,
+        flexWrap: "wrap" as const,
         alignItems: "center" as const,
-        paddingTop: layout.compact ? 16 : 14,
-        paddingLeft: 8,
-      },
-      settingsContent: {
-        flex: 1,
-        minWidth: 0,
-      },
-      headerActions: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
+        justifyContent: "flex-end" as const,
         gap: 6,
+        padding: 8,
       },
       headerIconButton: {
         width: layout.compact ? 36 : 32,
         height: layout.compact ? 36 : 32,
+        flexShrink: 0,
         alignItems: "center" as const,
         justifyContent: "center" as const,
         borderRadius: 8,
@@ -284,7 +275,7 @@ export function ArchivedCleanupScreen({
         flexGrow: 1,
       },
     }),
-    [layout.compact, theme.colors.surface1, theme.colors.surface2],
+    [layout.compact, theme.colors.surface2],
   );
 
   const toggle = useCallback((agentId: string) => {
@@ -560,7 +551,13 @@ export function ArchivedCleanupScreen({
   } else {
     sessionContent = (
       <SettingsCard>
-        <View style={styles.selectionRow}>
+        {/* U2: the select-all control is a FULL SettingsRow directly inside the
+            card; the checkbox lives in the row's controls slot (host-native
+            label wrapping on compact screens), never in a custom View row. */}
+        <SettingsRow
+          label={allSelected ? "取消全选" : "全选"}
+          hint={`已选择 ${selected.size} / ${items.length} 项`}
+        >
           <Pressable
             accessibilityRole="checkbox"
             accessibilityState={{
@@ -571,7 +568,7 @@ export function ArchivedCleanupScreen({
             hitSlop={8}
             onPress={toggleAll}
             style={({ pressed }) => [
-              styles.checkboxColumn,
+              styles.iconButton,
               pressed && styles.iconButtonPressed,
             ]}
           >
@@ -585,97 +582,90 @@ export function ArchivedCleanupScreen({
               }
             />
           </Pressable>
-          <View style={styles.settingsContent}>
-            <SettingsRow
-              label={allSelected ? "取消全选" : "全选"}
-              hint={`已选择 ${selected.size} / ${items.length} 项`}
-            />
-          </View>
-        </View>
+        </SettingsRow>
         {items.flatMap((item) => {
           const result = resultByAgentId.get(item.agentId);
           const unarchiveResult = unarchiveResultByAgentId.get(item.agentId);
           const isConfirming = confirming === item.agentId;
           const rows = [
-            <View key={`session-${item.agentId}`} style={styles.selectionRow}>
-              <Pressable
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: selected.has(item.agentId) }}
-                accessibilityLabel={`选择 ${item.title?.trim() || item.agentId} 以清理`}
-                disabled={busy}
-                hitSlop={8}
-                onPress={() => toggle(item.agentId)}
-                style={({ pressed }) => [
-                  styles.checkboxColumn,
-                  pressed && styles.iconButtonPressed,
-                ]}
-              >
-                <Icon
-                  name={selected.has(item.agentId) ? "CheckSquare2" : "Square"}
-                  size={layout.compact ? 22 : 20}
-                  color={
-                    selected.has(item.agentId)
-                      ? theme.colors.accent
-                      : theme.colors.foregroundMuted
-                  }
-                />
-              </Pressable>
-              <View style={styles.settingsContent}>
-                <SettingsRow
-                  label={item.title?.trim() || item.agentId}
-                  hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
-                  error={
-                    result && result.status !== "deleted" && result.status !== "not_found"
-                      ? result.error ?? CLEANUP_STATUS_LABELS[result.status]
-                      : unarchiveResult?.status === "failed"
-                        ? unarchiveResult.error ?? "恢复失败"
-                        : null
-                  }
-                  testID={`archived-session-${item.agentId}`}
+            // U2: each session is a FULL SettingsRow directly inside the card;
+            // checkbox + restore + delete share the row's controls slot.
+            <SettingsRow
+              key={`session-${item.agentId}`}
+              label={item.title?.trim() || item.agentId}
+              hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
+              error={
+                result && result.status !== "deleted" && result.status !== "not_found"
+                  ? result.error ?? CLEANUP_STATUS_LABELS[result.status]
+                  : unarchiveResult?.status === "failed"
+                    ? unarchiveResult.error ?? "恢复失败"
+                    : null
+              }
+              testID={`archived-session-${item.agentId}`}
+            >
+              <View style={styles.controls}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: selected.has(item.agentId) }}
+                  accessibilityLabel={`选择 ${item.title?.trim() || item.agentId} 以清理`}
+                  disabled={busy}
+                  hitSlop={8}
+                  onPress={() => toggle(item.agentId)}
+                  style={({ pressed }) => [
+                    styles.iconButton,
+                    pressed && styles.iconButtonPressed,
+                  ]}
                 >
-                  <View style={styles.controls}>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={
-                        typeof navigation?.openAgent === "function"
-                          ? `恢复并打开 ${item.title?.trim() || item.agentId}`
-                          : `恢复 ${item.title?.trim() || item.agentId}`
-                      }
-                      disabled={busy}
-                      hitSlop={8}
-                      onPress={() => void runUnarchive([item.agentId], { openAfter: true })}
-                      style={({ pressed }) => [
-                        styles.iconButton,
-                        pressed && styles.iconButtonPressed,
-                      ]}
-                    >
-                      <Icon
-                        name="ArchiveRestore"
-                        size={layout.compact ? 20 : 18}
-                        color={theme.colors.foregroundMuted}
-                      />
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`永久删除 ${item.title?.trim() || item.agentId}`}
-                      disabled={busy}
-                      hitSlop={8}
-                      onPress={() => setConfirming(item.agentId)}
-                      style={({ pressed }) => [
-                        styles.iconButton,
-                        pressed && styles.iconButtonPressed,
-                      ]}
-                    >
-                      <Icon
-                        name="Trash2"
-                        size={layout.compact ? 20 : 18}
-                        color={theme.colors.foregroundMuted}
-                      />
-                    </Pressable>
-                  </View>
-                </SettingsRow>
+                  <Icon
+                    name={selected.has(item.agentId) ? "CheckSquare2" : "Square"}
+                    size={layout.compact ? 22 : 20}
+                    color={
+                      selected.has(item.agentId)
+                        ? theme.colors.accent
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    typeof navigation?.openAgent === "function"
+                      ? `恢复并打开 ${item.title?.trim() || item.agentId}`
+                      : `恢复 ${item.title?.trim() || item.agentId}`
+                  }
+                  disabled={busy}
+                  hitSlop={8}
+                  onPress={() => void runUnarchive([item.agentId], { openAfter: true })}
+                  style={({ pressed }) => [
+                    styles.iconButton,
+                    pressed && styles.iconButtonPressed,
+                  ]}
+                >
+                  <Icon
+                    name="ArchiveRestore"
+                    size={layout.compact ? 20 : 18}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`永久删除 ${item.title?.trim() || item.agentId}`}
+                  disabled={busy}
+                  hitSlop={8}
+                  onPress={() => setConfirming(item.agentId)}
+                  style={({ pressed }) => [
+                    styles.iconButton,
+                    pressed && styles.iconButtonPressed,
+                  ]}
+                >
+                  <Icon
+                    name="Trash2"
+                    size={layout.compact ? 20 : 18}
+                    color={theme.colors.foregroundMuted}
+                  />
+                </Pressable>
               </View>
-            </View>,
+            </SettingsRow>,
           ];
           if (isConfirming) {
             rows.push(
@@ -721,8 +711,11 @@ export function ArchivedCleanupScreen({
       <SettingsSection
         title="一致性体检"
         info="实时检查 Paseo 会话与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
-        trailing={
-          <View style={styles.headerActions}>
+      >
+        <SettingsCard>
+          {/* U1: the audit action lives in the card body's FIRST action row,
+              never in SettingsSection.trailing (heading-only slot). */}
+          <View style={styles.actionRow}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="运行一致性体检"
@@ -741,14 +734,11 @@ export function ArchivedCleanupScreen({
               />
             </Pressable>
           </View>
-        }
-      >
-        <SettingsCard>
           {audit === null ? (
             <SettingsRow
               testID="audit-empty"
               label={auditBusy ? "体检中…" : "尚未体检"}
-              hint="点击右上角体检按钮扫描四类一致性问题"
+              hint="点击上方体检按钮扫描四类一致性问题"
             >
               {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
             </SettingsRow>
@@ -905,8 +895,11 @@ export function ArchivedCleanupScreen({
       <SettingsSection
         title="已归档会话"
         info="先删除 Provider 的原始会话数据；Provider 删除失败时保留 Paseo 记录。工作目录永远不会被删除。"
-        trailing={
-          <View style={styles.headerActions}>
+      >
+        {/* U1: refresh / batch-delete actions live in the section body's FIRST
+            card action row, never in SettingsSection.trailing. */}
+        <SettingsCard>
+          <View style={styles.actionRow}>
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="刷新已归档会话"
@@ -946,8 +939,8 @@ export function ArchivedCleanupScreen({
               />
             </Pressable>
           </View>
-        }
-      >
+        </SettingsCard>
+
         {batchProgress ? (
           <SettingsCard>
             <SettingsRow

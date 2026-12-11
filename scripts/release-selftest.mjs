@@ -30,7 +30,11 @@ function fixture(t, options = {}) {
   git('config', 'user.email', 'release-test@example.invalid');
   git('config', 'core.autocrlf', 'false');
   git('config', 'core.hooksPath', join(cwd, '.git', 'hooks'));
-  write('package.json', { name: 'test-plugin', ...(options.noVersion ? {} : { version: '0.2.3' }) });
+  write('package.json', {
+    name: 'test-plugin',
+    ...(options.noVersion ? {} : { version: '0.2.3' }),
+    ...(options.scripts ? { scripts: options.scripts } : {}),
+  });
   if (!options.noLock) {
     write('package-lock.json', {
       name: 'test-plugin', version: '0.2.3', lockfileVersion: 3,
@@ -191,37 +195,24 @@ test('repositories without shared/version.ts keep the original release behavior'
   assert.doesNotMatch(git('ls-tree', '--name-only', 'HEAD'), /shared\/version\.ts/);
 });
 
-test('release aborts without tagging when the import boundary gate fails', (t) => {
-  const { cwd, git, read, run } = fixture(t);
-  mkdirSync(join(cwd, 'scripts'), { recursive: true });
-  writeFileSync(
-    join(cwd, 'scripts', 'check-import-boundary.mjs'),
-    'console.error("import boundary violation: node:fs reachable from client");\nprocess.exitCode = 1;\n',
-    'utf8',
-  );
-  git('add', '.');
-  git('commit', '-qm', 'Add failing boundary gate');
+test('blocks release when build:check fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: { 'build:check': 'node -e "process.exit(1)"' },
+  });
   const result = run('patch');
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /boundary/i);
-  assert.equal(git('tag', '--list'), '');
+  assert.match(result.stderr, /build:check failed/);
+  unchanged();
   assert.equal(read('package.json').version, '0.2.3');
-  assert.equal(git('status', '--porcelain'), '');
 });
 
-test('release proceeds normally when the import boundary gate passes', (t) => {
-  const { cwd, git, read, run } = fixture(t);
-  mkdirSync(join(cwd, 'scripts'), { recursive: true });
-  writeFileSync(
-    join(cwd, 'scripts', 'check-import-boundary.mjs'),
-    'console.log("import-boundary: OK");\n',
-    'utf8',
-  );
-  git('add', '.');
-  git('commit', '-qm', 'Add passing boundary gate');
+test('completes release when the build:check script passes', (t) => {
+  const { read, run, git } = fixture(t, {
+    scripts: { 'build:check': 'node -e "process.exit(0)"' },
+  });
   const result = run('patch');
   assert.equal(result.status, 0, result.stderr);
   assert.equal(read('package.json').version, '0.2.4');
-  assert.equal(git('cat-file', '-t', 'v0.2.4'), 'tag');
+  assert.equal(git('tag', '--list'), 'v0.2.4');
   assert.equal(git('status', '--porcelain'), '');
 });

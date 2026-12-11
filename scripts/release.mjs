@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -134,17 +134,54 @@ function createTree(base, edits) {
   }
 }
 
-// COMMON-R6 §1.3: the AST import-boundary gate is a hard pre-release check.
-// Synthetic fixture repositories (release-selftest) may not carry the script;
-// when it exists it MUST pass before any release metadata/tag is prepared.
-function requireImportBoundary() {
-  const script = resolve(cwd, 'scripts', 'check-import-boundary.mjs');
-  if (!existsSync(script)) return;
-  const result = spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', windowsHide: true });
-  if (result.error) throw result.error;
-  if (result.status !== 0) {
-    throw new Error('Import boundary check failed:\n' + (result.stderr || result.stdout || 'unknown failure').trim());
+// COMMON-R6 §4.1: the release gate runs `npm run build:check` (the canonical
+// import-boundary + UI-contract gates). Pattern follows dsh-orchestrator@acd8102.
+// Synthetic fixture repositories (release-selftest) may declare no scripts;
+// when build:check exists it MUST pass before any release metadata/tag is prepared.
+function runNpmScript(scriptName) {
+  const npmExecPath = process.env.npm_execpath;
+  let result;
+  if (npmExecPath && /\.(?:c|m)?js$/i.test(npmExecPath)) {
+    result = spawnSync(process.execPath, [npmExecPath, 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else if (process.platform === 'win32') {
+    result = spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', 'run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+  } else {
+    result = spawnSync('npm', ['run', scriptName], {
+      cwd,
+      shell: false,
+      stdio: 'pipe',
+      encoding: 'utf8',
+      windowsHide: true,
+    });
   }
+  if (result.stdout) console.log(result.stdout);
+  if (result.stderr) console.error(result.stderr);
+  if (result.status !== 0) {
+    throw new Error(scriptName + ' failed with status ' + result.status);
+  }
+}
+
+function requireBuildCheck() {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
+  } catch (error) {
+    throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
+  }
+  const scripts = pkg.scripts ?? {};
+  if (scripts['build:check']) runNpmScript('build:check');
 }
 
 function requireCleanDev() {
@@ -187,7 +224,7 @@ function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
-  requireImportBoundary();
+  requireBuildCheck();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
