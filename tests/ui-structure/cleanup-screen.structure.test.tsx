@@ -1,5 +1,8 @@
 /**
- * G2 runtime structure scenarios — canonical-v3 (COMMON-R6 §6, ADOPTION §6).
+ * G2 runtime structure scenarios — canonical-v3 v3-r2 (COMMON-R6 §6, ADOPTION §6).
+ * v3-r2: unmount via unmountStructure (act-wrapped, zero spurious act warnings);
+ * PaseoApi wire list results injected via harness.paseoListResults (fail-closed
+ * standard mock never fabricates them).
  *
  * Renders the REAL client surfaces against the faithful host doubles
  * (scripts/ui-structure). SettingsCard reproduces the host v0.20.3
@@ -20,6 +23,7 @@ import { beforeEach, expect, test } from "vitest";
 import {
   assertCleanStructure,
   renderStructure,
+  unmountStructure,
 } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { ArchivedCleanupScreen } from "../../client/cleanup-screen";
@@ -142,6 +146,16 @@ function deferred<T>() {
 
 beforeEach(() => {
   resetHarness();
+  // v3-r2: the standard PaseoApi mock never fabricates protocol wire list
+  // results — inject the full result (including the subscription handle) that
+  // the screen's observation effect consumes (ADOPTION §6 injection surface).
+  harness.paseoListResults.agents = {
+    requestId: "req-structure",
+    subscriptionId: "sub-structure",
+    entries: [],
+    pageInfo: { prevCursor: null, hasMore: false, nextCursor: null },
+    subscription: { release: async () => {}, subscribe: () => {} },
+  };
 });
 
 test("loading: structure clean while the list RPC is pending", async () => {
@@ -154,7 +168,7 @@ test("loading: structure clean while the list RPC is pending", async () => {
     gate.resolve(listArchivedSessions.output.parse({ items: [] }));
   });
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("empty: structure clean with no archived sessions", async () => {
@@ -164,7 +178,7 @@ test("empty: structure clean with no archived sessions", async () => {
   expect(result.stats.cards).toBeGreaterThan(0);
   expect(result.stats.sections).toBe(2);
   expect(hostAll(renderer, (props) => props.label === "没有已归档会话")).toHaveLength(1);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("full data: audit, warnings and repair preview collapse/expand stay structure clean", async () => {
@@ -204,7 +218,7 @@ test("full data: audit, warnings and repair preview collapse/expand stay structu
   });
   assertCleanStructure(renderer.toJSON());
   expect(detailRowCount(renderer)).toBe(7);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("error: list and audit RPC failures keep structure clean", async () => {
@@ -223,7 +237,7 @@ test("error: list and audit RPC failures keep structure clean", async () => {
   });
   assertCleanStructure(renderer.toJSON());
   expect(harness.toastCalls.some((call) => call.kind === "error" && call.message === "audit rpc down")).toBe(true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("busy/disabled: cleanup in flight keeps structure clean and controls disabled", async () => {
@@ -268,7 +282,7 @@ test("busy/disabled: cleanup in flight keeps structure clean and controls disabl
   });
   assertCleanStructure(renderer.toJSON());
   expect(hostAll(renderer, (props) => props.testID === "batch-progress")).toHaveLength(0);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("hard-delete confirmation: pending execution disables cancel, structure stays clean", async () => {
@@ -316,7 +330,7 @@ test("hard-delete confirmation: pending execution disables cancel, structure sta
     );
   });
   assertCleanStructure(renderer.toJSON());
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("budget truncation: remainder banner and continuation stay structure clean", async () => {
@@ -376,7 +390,7 @@ test("budget truncation: remainder banner and continuation stay structure clean"
   });
   assertCleanStructure(renderer.toJSON());
   expect(hostAll(renderer, (props) => props.testID === "cleanup-remaining")).toHaveLength(0);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("restore failure: structure clean after a rejected unarchive RPC", async () => {
@@ -390,7 +404,7 @@ test("restore failure: structure clean after a rejected unarchive RPC", async ()
   });
   assertCleanStructure(renderer.toJSON());
   expect(harness.toastCalls.some((call) => call.kind === "error" && call.message === "restore rpc down")).toBe(true);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("compact layout: full scenario structure clean on a phone-sized layout", async () => {
@@ -412,7 +426,7 @@ test("compact layout: full scenario structure clean on a phone-sized layout", as
   });
   assertCleanStructure(renderer.toJSON());
   expect(detailRowCount(renderer)).toBe(10);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
 
 test("sidebar entry renders clean (SidebarRow only, no settings components)", async () => {
@@ -425,5 +439,5 @@ test("sidebar entry renders clean (SidebarRow only, no settings components)", as
   const result = assertCleanStructure(renderer.toJSON());
   expect(result.stats.cards).toBe(0);
   expect(result.stats.rows).toBe(0);
-  renderer.unmount();
+  await unmountStructure(renderer);
 });
