@@ -80,6 +80,8 @@ export interface AdapterDependencies {
   env?: NodeJS.ProcessEnv;
   /** Provider storage root override for tests (e.g. a temp `~/.dsh`). */
   home?: string;
+  /** Platform override for tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
   /**
    * Task K: Paseo-config-backed executable resolution. When present, provider
    * CLI commands resolve through the daemon config (fail-closed); when absent
@@ -96,6 +98,12 @@ export interface ProviderLifecycleAdapter {
   capabilities: ProviderCapabilities;
   /** Unwrap plugin envelopes and pick the native session id, or null. */
   extractNativeSessionId(record: ArchivedAgentRecord): string | null;
+  /**
+   * Canonicalize a native session id for protective sharing comparisons
+   * (e.g. DSH's optional `session-` prefix). Providers whose ids have a
+   * single spelling omit this; the registry then compares verbatim.
+   */
+  normalizeNativeSessionId?(nativeSessionId: string): string;
   deleteNative(
     target: NativeTarget,
     dependencies?: AdapterDependencies,

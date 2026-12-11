@@ -240,3 +240,86 @@ describe("cross-alias shared session protection", () => {
     expect(result.status).toBe("provider_shared");
   });
 });
+
+describe("dsh session- cross-form shared protection (F2 / G2-B)", () => {
+  const uuid = "b76a3f0e-712a-4f3e-a6a2-e28f0674c532";
+
+  function dshRecord(id: string, provider: string, sessionId: string): ArchivedAgentRecord {
+    return record({ id, provider, persistence: { provider, sessionId } });
+  }
+
+  test("a bare-uuid target is protected by a live session- prefixed holder", async () => {
+    let providerDeleteCalled = false;
+    const result = await cleanupArchivedAgent({
+      record: dshRecord("old-dsh", "dsh", uuid),
+      allRecords: [
+        dshRecord("old-dsh", "dsh", uuid),
+        dshRecord("live-managed", "dsh-managed", `session-${uuid}`),
+      ],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          providerDeleteCalled = true;
+          return "deleted";
+        },
+      }),
+    });
+    expect(result.status).toBe("provider_shared");
+    expect(providerDeleteCalled).toBe(false);
+  });
+
+  test("a session- prefixed target is protected by a live bare-uuid holder", async () => {
+    let providerDeleteCalled = false;
+    const result = await cleanupArchivedAgent({
+      record: dshRecord("old-dsh", "dsh", `session-${uuid}`),
+      allRecords: [
+        dshRecord("old-dsh", "dsh", `session-${uuid}`),
+        dshRecord("live-dsh", "dsh", uuid),
+      ],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          providerDeleteCalled = true;
+          return "deleted";
+        },
+      }),
+    });
+    expect(result.status).toBe("provider_shared");
+    expect(providerDeleteCalled).toBe(false);
+  });
+
+  test("an envelope-wrapped session- id still protects the bare-uuid record", async () => {
+    const wrapped = `plugin:{"version":1,"data":{"sessionId":"session-${uuid}"}}`;
+    const result = await cleanupArchivedAgent({
+      record: dshRecord("old-dsh", "dsh", uuid),
+      allRecords: [
+        dshRecord("old-dsh", "dsh", uuid),
+        record({
+          id: "live-managed",
+          provider: "dsh-managed",
+          persistence: { provider: "dsh-managed", sessionId: "paseo-side", nativeHandle: wrapped },
+        }),
+      ],
+      dependencies: dependencies(),
+    });
+    expect(result.status).toBe("provider_shared");
+  });
+
+  test("different sessions across spellings are NOT shared", async () => {
+    const other = "11111111-2222-3333-4444-555555555555";
+    let providerDeleteCalled = false;
+    const result = await cleanupArchivedAgent({
+      record: dshRecord("old-dsh", "dsh", uuid),
+      allRecords: [
+        dshRecord("old-dsh", "dsh", uuid),
+        dshRecord("live-other", "dsh", `session-${other}`),
+      ],
+      dependencies: dependencies({
+        deleteProviderSession: async () => {
+          providerDeleteCalled = true;
+          return "deleted";
+        },
+      }),
+    });
+    expect(result.status).toBe("deleted");
+    expect(providerDeleteCalled).toBe(true);
+  });
+});

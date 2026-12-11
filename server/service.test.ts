@@ -595,3 +595,20 @@ describe("per-batch directory index hand-off (P2-3)", () => {
     expect(indexes[2]).toBe(indexes[0]);
   });
 });
+
+describe("DSH_HOME env hand-off (F2 / G2-C)", () => {
+  test("the default provider-delete path forwards an injected env", async () => {
+    const env = { DSH_HOME: path.join(tmpdir(), "paseo-service-custom-dsh") };
+    const results = await cleanupArchivedSessions(["agent-1"], { paseo, gateway, env });
+    expect(results[0]!.status).toBe("deleted");
+    const facade = facadeMock as unknown as Mock;
+    expect(facade.mock.calls.at(-1)![1]).toMatchObject({ env });
+  });
+
+  test("the default provider-delete path falls back to process.env", async () => {
+    const results = await cleanupArchivedSessions(["agent-1"], { paseo, gateway });
+    expect(results[0]!.status).toBe("deleted");
+    const facade = facadeMock as unknown as Mock;
+    expect((facade.mock.calls.at(-1)![1] as AdapterDependencies).env).toBe(process.env);
+  });
+});

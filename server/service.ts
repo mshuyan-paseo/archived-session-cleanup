@@ -53,6 +53,12 @@ export interface CleanupSessionsDependencies {
   unsuppressAgentDeletion?: (agentId: string) => void;
   /** Task K: Paseo-config executable resolution for provider CLI deletes. */
   launchResolver?: ProviderLaunchResolver;
+  /**
+   * G2-C: environment forwarded to provider deletion so the dsh adapter
+   * resolves DSH_HOME like dsh-orchestrator. Injectable for tests; defaults
+   * to process.env.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function cleanupArchivedSessions(
@@ -65,7 +71,11 @@ export async function cleanupArchivedSessions(
   const deleteProvider =
     dependencies.deleteProviderSession ??
     ((record: ArchivedAgentRecord) =>
-      deleteProviderSession(record, { launchResolver: dependencies.launchResolver, claudeProjects }));
+      deleteProviderSession(record, {
+        env: dependencies.env ?? process.env,
+        launchResolver: dependencies.launchResolver,
+        claudeProjects,
+      }));
   const records = await gateway.listAgents(paseo);
   const results: CleanupResult[] = [];
 

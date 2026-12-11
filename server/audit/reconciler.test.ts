@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vi
 import type { PaseoApi } from "@getpaseo/client";
 
 import type { EphemeralOrphanItem } from "../../shared/contracts";
-import type { AdapterDependencies, NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
+import type { AdapterDependencies, EphemeralScanContext, NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
 import { createArchiveGuard, type SafeArchiveOutcome } from "../safety/archive-guard";
 import type {
@@ -1061,5 +1061,192 @@ describe("ownerless sharing predicate (O1: no synthetic-id string convention)", 
     const sharer = record("other-agent", { persistence: { provider: "dsh", sessionId: "shell-x" } });
     expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner])).toBe(false);
     expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner, sharer])).toBe(true);
+  });
+});
+
+describe("session- cross-form sharing protection (F2 / G2-B)", () => {
+  const uuid = "11111111-2222-3333-4444-555555555555";
+
+  test("LAYER 2: a bare-uuid residual is excluded when a live holder spells it session-", async () => {
+    pendingItems.set("gone-agent", residual("gone-agent", { nativeSessionId: uuid }));
+    agents.push(
+      record("live-sharer", { persistence: { provider: "dsh", sessionId: `session-${uuid}` } }),
+    );
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.uncleanedNativeResiduals).toBe(0);
+    expect(report.uncleanedNativeResiduals).toEqual([]);
+  });
+
+  test("LAYER 2: a session- residual is excluded when a live holder spells it bare", async () => {
+    pendingItems.set("gone-agent", residual("gone-agent", { nativeSessionId: `session-${uuid}` }));
+    agents.push(record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }));
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.uncleanedNativeResiduals).toBe(0);
+  });
+
+  test("LAYER 3: a cross-form sharer appearing after the snapshot skips the residual delete", async () => {
+    pendingItems.set("retry-shared", residual("retry-shared", { nativeSessionId: uuid }));
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record("live-sharer", { persistence: { provider: "dsh", sessionId: `session-${uuid}` } }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-shared"] },
+      deps,
+    );
+
+    expect(report.results).toEqual([
+      expect.objectContaining({
+        targetId: "retry-shared",
+        status: "skipped",
+        error: "Native session is shared with another active Paseo agent",
+      }),
+    ]);
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(pendingItems.has("retry-shared")).toBe(true);
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "retry-shared" });
+  });
+
+  test("LAYER 3: a session- residual is skipped when the late live holder spells it bare", async () => {
+    pendingItems.set("retry-shared", residual("retry-shared", { nativeSessionId: `session-${uuid}` }));
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-shared"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({ status: "skipped" });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(pendingItems.has("retry-shared")).toBe(true);
+  });
+
+  test("LAYER 3: a session- prefixed ephemeral shell is skipped when the late holder spells it bare", async () => {
+    ephemeralItems.push({
+      provider: "dsh",
+      nativeSessionId: `session-${uuid}`,
+      reason: "header_only_session",
+      detail: "120 bytes",
+    });
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [`session-${uuid}`] },
+      deps,
+    );
+
+    expect(report.results).toEqual([
+      expect.objectContaining({
+        targetId: `session-${uuid}`,
+        status: "skipped",
+        error: "Native session is shared with another active Paseo agent",
+      }),
+    ]);
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "skipped", nativeSessionId: `session-${uuid}` });
+  });
+
+  test("LAYER 3: a bare ephemeral shell is skipped when the late holder spells it session-", async () => {
+    ephemeralItems.push({
+      provider: "dsh",
+      nativeSessionId: uuid,
+      reason: "header_only_session",
+      detail: "120 bytes",
+    });
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record("live-sharer", {
+          provider: "dsh-managed",
+          persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
+        }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [uuid] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({ status: "skipped" });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+  });
+
+  test("the sharing predicate normalizes dsh spellings both ways, never other families", () => {
+    const prefixedHolder = record("holder", {
+      persistence: { provider: "dsh", sessionId: `session-${uuid}` },
+    });
+    const bareHolder = record("holder", { persistence: { provider: "dsh", sessionId: uuid } });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, undefined, [prefixedHolder])).toBe(true);
+    expect(isNativeSessionSharedWithLiveAgents("dsh", `session-${uuid}`, undefined, [bareHolder])).toBe(true);
+    const aliasHolder = record("holder", {
+      provider: "dsh-managed",
+      persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
+    });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, undefined, [aliasHolder])).toBe(true);
+    // Owner exclusion still works across spellings.
+    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, "holder", [prefixedHolder])).toBe(false);
+    // A different session is never shared.
+    const other = record("other", {
+      persistence: { provider: "dsh", sessionId: "session-66666666-7777-8888-9999-aaaaaaaaaaaa" },
+    });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, undefined, [other])).toBe(false);
+    // Other families compare verbatim (no session- duality).
+    const codexHolder = record("holder", {
+      provider: "codex",
+      persistence: { provider: "codex", sessionId: "session-x" },
+    });
+    expect(isNativeSessionSharedWithLiveAgents("codex", "x", undefined, [codexHolder])).toBe(false);
+  });
+
+  test("the ephemeral scan receives the injected env and home", async () => {
+    const env = { DSH_HOME: path.join(home, "custom-dsh-root") };
+    let received: EphemeralScanContext | undefined;
+    const adapters = (deps.adapters ?? []).map((adapter) =>
+      adapter.id === "dsh"
+        ? {
+            ...adapter,
+            scanEphemeralOrphans: async (context: EphemeralScanContext) => {
+              received = context;
+              return { items: [], warnings: [] };
+            },
+          }
+        : adapter,
+    );
+    await runConsistencyAudit({ ...deps, adapters, env, home });
+    expect(received?.env).toBe(env);
+    expect(received?.home).toBe(home);
+  });
+
+  test("ephemeral and residual deleteNative calls receive the injected env", async () => {
+    const env = { DSH_HOME: path.join(home, "custom-dsh-root") };
+    ephemeralItems.push({
+      provider: "dsh",
+      nativeSessionId: "header-shell",
+      reason: "header_only_session",
+      detail: "120 bytes",
+    });
+    pendingItems.set("retry-agent", residual("retry-agent"));
+    await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      { ...deps, env },
+    );
+    expect(dshDeleteNative.mock.calls[0]![1]?.env).toBe(env);
+    await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
+      { ...deps, env },
+    );
+    expect(dshDeleteNative.mock.calls[1]![1]?.env).toBe(env);
   });
 });

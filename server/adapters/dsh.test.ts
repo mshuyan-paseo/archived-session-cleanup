@@ -1,14 +1,14 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
 import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
-import { assertSafeDshSessionId, dshAdapter } from "./dsh";
+import { assertSafeDshSessionId, dshAdapter, normalizeDshSessionId, resolveDshRoot } from "./dsh";
 import type { AdapterDependencies, NativeTarget } from "./types";
 
 /**
@@ -43,6 +43,7 @@ async function makeHome(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (tempHomes.length > 0) {
     const home = tempHomes.pop();
     if (home) await rm(home, { recursive: true, force: true });
@@ -514,5 +515,278 @@ describe("full real-world id shapes", () => {
     }
     // Nothing was created or written.
     await expect(stat(dshDir(home))).rejects.toThrow();
+  });
+});
+
+/**
+ * F2 (fix-r5): single authoritative native-id normalization + DSH_HOME parity.
+ * On-disk directories may be spelled `session-<uuid>` while live Paseo records
+ * hold the bare `<uuid>` (and vice versa); both spellings must be excluded
+ * symmetrically. The DSH root must follow DSH_HOME exactly like the
+ * dsh-orchestrator's resolveDshHome, and an explicit test sandbox must never
+ * be polluted by the host environment.
+ */
+
+async function makeCustomRoot(): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "dsh-custom-root-"));
+  tempHomes.push(root);
+  return root;
+}
+
+async function writeTranscriptAtRoot(
+  root: string,
+  slug: string,
+  dirName: string,
+  content: Buffer,
+): Promise<string> {
+  const dir = path.join(root, "sessions", slug, dirName);
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, "session.v4.jsonl.zstd");
+  await writeFile(file, content);
+  return file;
+}
+
+async function writeProjcacheAtRoot(root: string, fileName: string, content = "{}"): Promise<string> {
+  const dir = path.join(root, "storages", "session_projcache", "sessions");
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, fileName);
+  await writeFile(file, content, "utf8");
+  return file;
+}
+
+describe("normalizeDshSessionId", () => {
+  it("strips exactly one leading session- prefix and keeps every other shape", () => {
+    const uuid = randomUUID();
+    expect(normalizeDshSessionId(`session-${uuid}`)).toBe(uuid);
+    expect(normalizeDshSessionId(uuid)).toBe(uuid);
+    expect(normalizeDshSessionId(`session-session-${uuid}`)).toBe(`session-${uuid}`);
+    const orchestrator = `orchestrator-${hex32()}`;
+    expect(normalizeDshSessionId(orchestrator)).toBe(orchestrator);
+    expect(normalizeDshSessionId("")).toBe("");
+  });
+
+  it("is the dshAdapter's authoritative normalizer", () => {
+    const uuid = randomUUID();
+    expect(typeof dshAdapter.normalizeNativeSessionId).toBe("function");
+    expect(dshAdapter.normalizeNativeSessionId).toBe(normalizeDshSessionId);
+    expect(dshAdapter.normalizeNativeSessionId!(`session-${uuid}`)).toBe(uuid);
+  });
+});
+
+describe("resolveDshRoot (DSH_HOME parity with dsh-orchestrator)", () => {
+  const custom = path.join(tmpdir(), "dsh-custom-home-sentinel");
+  const sandbox = path.join(tmpdir(), "dsh-sandbox-sentinel");
+
+  it("returns the trimmed DSH_HOME from an injected env (exact key on POSIX)", () => {
+    expect(resolveDshRoot({ env: { DSH_HOME: custom }, platform: "linux" })).toBe(custom);
+    expect(resolveDshRoot({ env: { DSH_HOME: `  ${custom}  ` }, platform: "linux" })).toBe(custom);
+  });
+
+  it("matches env keys case-insensitively on win32 and takes the first non-empty value", () => {
+    expect(resolveDshRoot({ env: { dsh_home: custom }, platform: "win32" })).toBe(custom);
+    expect(resolveDshRoot({ env: { Dsh_Home: custom }, platform: "win32" })).toBe(custom);
+    expect(resolveDshRoot({ env: { dsh_home: "   ", DSH_HOME: custom }, platform: "win32" })).toBe(
+      custom,
+    );
+    expect(
+      resolveDshRoot({
+        env: { DSH_HOME: custom, dsh_home: path.join(tmpdir(), "other") },
+        platform: "win32",
+      }),
+    ).toBe(custom);
+  });
+
+  it("does not match lowercase keys on POSIX", () => {
+    expect(resolveDshRoot({ env: { dsh_home: custom }, platform: "linux" })).toBe(
+      path.join(homedir(), ".dsh"),
+    );
+  });
+
+  it("falls back to <home>/.dsh when env has no usable DSH_HOME", () => {
+    expect(resolveDshRoot({ home: sandbox, env: {}, platform: "linux" })).toBe(
+      path.join(sandbox, ".dsh"),
+    );
+    expect(resolveDshRoot({ home: sandbox, env: { DSH_HOME: "   " }, platform: "win32" })).toBe(
+      path.join(sandbox, ".dsh"),
+    );
+  });
+
+  it("lets a non-empty env DSH_HOME win over an explicit home", () => {
+    expect(resolveDshRoot({ home: sandbox, env: { DSH_HOME: custom }, platform: "linux" })).toBe(
+      custom,
+    );
+  });
+
+  it("RED LINE: an explicit home sandbox is never polluted by the host DSH_HOME", () => {
+    vi.stubEnv("DSH_HOME", custom);
+    try {
+      expect(resolveDshRoot({ home: sandbox })).toBe(path.join(sandbox, ".dsh"));
+      expect(resolveDshRoot({ home: sandbox, env: {} })).toBe(path.join(sandbox, ".dsh"));
+      // An explicitly injected empty env is authoritative too: no host fallback.
+      expect(resolveDshRoot({ env: {} })).toBe(path.join(homedir(), ".dsh"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("reads process.env only when neither env nor home is provided", () => {
+    vi.stubEnv("DSH_HOME", custom);
+    try {
+      expect(resolveDshRoot()).toBe(custom);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    vi.stubEnv("DSH_HOME", "   ");
+    try {
+      expect(resolveDshRoot()).toBe(path.join(homedir(), ".dsh"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe("scanEphemeralOrphans: symmetric session- exclusion (G2-B)", () => {
+  it("excludes a session-<uuid> disk directory when the active set holds the bare uuid", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, `session-${uuid}`, compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set([uuid]),
+      home,
+    });
+    expect(result.items).toEqual([]);
+  });
+
+  it("excludes a bare uuid disk directory when the active set holds session-<uuid>", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set([`session-${uuid}`]),
+      home,
+    });
+    expect(result.items).toEqual([]);
+  });
+
+  it("excludes the same-form session- spelling and reports unowned prefixed shells verbatim", async () => {
+    const home = await makeHome();
+    const owned = randomUUID();
+    const unowned = randomUUID();
+    await writeTranscript(home, SLUG, `session-${owned}`, compress('{"type":"session"}'));
+    await writeTranscript(home, SLUG, `session-${unowned}`, compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set([`session-${owned}`]),
+      home,
+    });
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([`session-${unowned}`]);
+  });
+});
+
+describe("DSH_HOME custom root: scan and delete follow the same resolution", () => {
+  it("scanEphemeralOrphans reads the env DSH_HOME root instead of <home>/.dsh", async () => {
+    const home = await makeHome();
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    const decoy = randomUUID();
+    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
+    await writeTranscript(home, SLUG, decoy, compress('{"type":"session"}'));
+
+    const viaEnv = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set(),
+      env: { DSH_HOME: root },
+    });
+    expect(viaEnv.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+
+    // env wins over an explicit home.
+    const viaBoth = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set(),
+      home,
+      env: { DSH_HOME: root },
+    });
+    expect(viaBoth.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+
+    // home-only still reads the sandbox (never the host env).
+    const viaHome = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set(),
+      home,
+    });
+    expect(viaHome.items.map((item) => item.nativeSessionId)).toEqual([decoy]);
+  });
+
+  it("scanEphemeralOrphans matches lowercase dsh_home on win32", async () => {
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: new Set(),
+      env: { dsh_home: root },
+      platform: "win32",
+    });
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+  });
+
+  it("deleteNative removes transcript and projcache under the env DSH_HOME root", async () => {
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    await writeTranscriptAtRoot(root, SLUG, `session-${uuid}`, compress('{"type":"session"}'));
+    await writeProjcacheAtRoot(root, `${uuid}.json`);
+    await writeProjcacheAtRoot(root, `.${uuid}.tmp`);
+
+    const result = await dshAdapter.deleteNative!(target(`session-${uuid}`), {
+      env: { DSH_HOME: root },
+    });
+    expect(result).toBe("deleted");
+    expect(await exists(path.join(root, "sessions", SLUG, `session-${uuid}`))).toBe(false);
+    expect(
+      await exists(path.join(root, "storages", "session_projcache", "sessions", `${uuid}.json`)),
+    ).toBe(false);
+    expect(
+      await exists(path.join(root, "storages", "session_projcache", "sessions", `.${uuid}.tmp`)),
+    ).toBe(false);
+  });
+
+  it("deleteNative matches lowercase dsh_home on win32", async () => {
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
+    const result = await dshAdapter.deleteNative!(target(uuid), {
+      env: { dsh_home: root },
+      platform: "win32",
+    });
+    expect(result).toBe("deleted");
+    expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(false);
+  });
+
+  it("deleteNative lets env DSH_HOME win over home and leaves the sandbox untouched", async () => {
+    const home = await makeHome();
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+
+    const result = await dshAdapter.deleteNative!(target(uuid), {
+      home,
+      env: { DSH_HOME: root },
+    });
+    expect(result).toBe("deleted");
+    expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(false);
+    expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(true);
+  });
+
+  it("RED LINE: deleteNative with an explicit home never touches the host DSH_HOME root", async () => {
+    const home = await makeHome();
+    const root = await makeCustomRoot();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
+    vi.stubEnv("DSH_HOME", root);
+    try {
+      const result = await dshAdapter.deleteNative!(target(uuid), deps(home));
+      expect(result).toBe("deleted");
+      expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(false);
+      expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

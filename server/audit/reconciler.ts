@@ -38,6 +38,7 @@ import {
   extractNativeSessionId,
   getAdapter as registryGetAdapter,
   resolveProviderFamily,
+  sameNativeSessionId,
 } from "../adapters/registry";
 import { createClaudeProjectsIndex } from "../adapters/claude";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
@@ -108,7 +109,9 @@ const LIVE_LIST_UNAVAILABLE_PREVIEW =
  * `excludeAgentId` is the owning Paseo agent id to ignore (residuals). Pass
  * `undefined` for an OWNERLESS target (ephemeral shell): no agent is excluded,
  * so ANY live holder of the native session counts as a sharer — the decision
- * never depends on a synthetic-id string convention.
+ * never depends on a synthetic-id string convention. Id spellings are
+ * canonicalized through the adapter registry (`sameNativeSessionId`), so
+ * dsh's optional `session-` prefix never splits the comparison (G2-B).
  */
 export function isNativeSessionSharedWithLiveAgents(
   provider: string,
@@ -117,12 +120,12 @@ export function isNativeSessionSharedWithLiveAgents(
   agents: readonly PaseoAgentRecord[],
 ): boolean {
   const family = resolveProviderFamily(provider);
-  return agents.some(
-    (agent) =>
-      (excludeAgentId === undefined || agent.id !== excludeAgentId) &&
-      resolveProviderFamily(agent.provider) === family &&
-      extractNativeSessionId(agent) === nativeSessionId,
-  );
+  return agents.some((agent) => {
+    if (excludeAgentId !== undefined && agent.id === excludeAgentId) return false;
+    if (resolveProviderFamily(agent.provider) !== family) return false;
+    const agentNativeId = extractNativeSessionId(agent);
+    return agentNativeId !== null && sameNativeSessionId(family, agentNativeId, nativeSessionId);
+  });
 }
 
 /**

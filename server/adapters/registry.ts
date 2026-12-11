@@ -42,6 +42,28 @@ export function extractNativeSessionId(record: ArchivedAgentRecord): string | nu
 }
 
 /**
+ * Canonical native-session-id form for protective sharing comparisons.
+ * Adapters may normalize provider-specific spellings (DSH strips the
+ * optional `session-` prefix); providers without a normalizer keep the id
+ * verbatim. This is the ONLY place that decides id canonicalization.
+ */
+export function normalizeNativeSessionId(provider: string, nativeSessionId: string): string {
+  const adapter = getAdapter(provider);
+  return adapter?.normalizeNativeSessionId
+    ? adapter.normalizeNativeSessionId(nativeSessionId)
+    : nativeSessionId;
+}
+
+/**
+ * THE one sharing comparison for every protective check (manual cleanup,
+ * layer-1 observer, layer-2/3 audit guard): two ids refer to the same native
+ * session iff their canonical forms are equal. Never compare raw spellings.
+ */
+export function sameNativeSessionId(provider: string, left: string, right: string): boolean {
+  return normalizeNativeSessionId(provider, left) === normalizeNativeSessionId(provider, right);
+}
+
+/**
  * Delete a provider's native session. Backward-compatible entry point used by
  * the cleanup service and the thin `server/provider-delete.ts` facade.
  */

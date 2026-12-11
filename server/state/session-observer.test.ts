@@ -497,3 +497,55 @@ describe("archive transition dispatch (task K)", () => {
     expect(store.setError).not.toHaveBeenCalled();
   });
 });
+
+describe("LAYER 1 cross-form session- sharing protection (F2 / G2-B)", () => {
+  const uuid = "11111111-2222-3333-4444-555555555555";
+
+  test("a bare-uuid deletion is not enqueued while a session- prefixed live holder exists", async () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([
+      record("gone", { persistence: { provider: "dsh", sessionId: uuid } }),
+      record("sharer", {
+        provider: "dsh-managed",
+        persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
+      }),
+    ]);
+    await observer.handleDeletion("gone");
+    expect(store.add).not.toHaveBeenCalled();
+  });
+
+  test("a session- prefixed deletion is not enqueued while a bare-uuid live holder exists", async () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([
+      record("gone", { persistence: { provider: "dsh", sessionId: `session-${uuid}` } }),
+      record("sharer", { persistence: { provider: "dsh", sessionId: uuid } }),
+    ]);
+    await observer.handleDeletion("gone");
+    expect(store.add).not.toHaveBeenCalled();
+  });
+
+  test("a different session across spellings still enqueues", async () => {
+    const { store, items } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    const other = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+    observer.applySnapshot([
+      record("gone", { persistence: { provider: "dsh", sessionId: uuid } }),
+      record("other", { persistence: { provider: "dsh", sessionId: `session-${other}` } }),
+    ]);
+    await observer.handleDeletion("gone");
+    expect(items.has("gone")).toBe(true);
+  });
+
+  test("isNativeSessionShared normalizes both spellings symmetrically", () => {
+    const { store } = makeStoreStub();
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([
+      record("holder", { persistence: { provider: "dsh", sessionId: `session-${uuid}` } }),
+    ]);
+    expect(observer.isNativeSessionShared("dsh", uuid, "gone")).toBe(true);
+    expect(observer.isNativeSessionShared("dsh", `session-${uuid}`, "gone")).toBe(true);
+    expect(observer.isNativeSessionShared("dsh", uuid, "holder")).toBe(false);
+  });
+});

@@ -50,8 +50,63 @@ const zstdDecompressSync = (
   zlib as unknown as { zstdDecompressSync?: (data: NodeJS.ArrayBufferView) => Buffer }
 ).zstdDecompressSync;
 
-function dshRoot(home: string | undefined): string {
-  return path.join(home ?? homedir(), ".dsh");
+/**
+ * Single authoritative DSH native-session-id normalization: an on-disk
+ * directory may carry an optional `session-` prefix over the bare UUID that
+ * live Paseo records hold (and vice versa). Every protective sharing
+ * comparison MUST go through this canonical form (via the registry's
+ * `sameNativeSessionId`), never through raw string equality.
+ */
+export function normalizeDshSessionId(id: string): string {
+  return id.replace(/^session-/, "");
+}
+
+export interface DshRootOptions {
+  /** Test sandbox home; root becomes `<home>/.dsh` when env has no DSH_HOME. */
+  home?: string;
+  /**
+   * Environment to search for DSH_HOME. When provided it is authoritative:
+   * an explicit env (even empty) never falls back to the host process.env.
+   */
+  env?: NodeJS.ProcessEnv;
+  /** Platform override for tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Resolve the effective DSH root with the same rules as dsh-orchestrator's
+ * `resolveDshHome`: a non-empty trimmed `DSH_HOME` wins (any casing on
+ * Windows, where env keys are case-insensitive; exact key on POSIX).
+ * Strict priority (test-sandbox escape red line):
+ *   1. injected env with a non-empty DSH_HOME → that value;
+ *   2. injected home → `<home>/.dsh` (NEVER the host's DSH_HOME — an
+ *      explicit test sandbox must not escape to the real store);
+ *   3. neither injected → process.env DSH_HOME, else `~/.dsh`.
+ */
+export function resolveDshRoot(options: DshRootOptions = {}): string {
+  const { home, env, platform = process.platform } = options;
+  const findDshHome = (source: NodeJS.ProcessEnv): string | undefined => {
+    if (platform === "win32") {
+      for (const [key, candidate] of Object.entries(source)) {
+        if (key.toLowerCase() === "dsh_home" && typeof candidate === "string" && candidate.trim()) {
+          return candidate.trim();
+        }
+      }
+      return undefined;
+    }
+    const value = source.DSH_HOME;
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  };
+  if (env !== undefined) {
+    const fromEnv = findDshHome(env);
+    if (fromEnv) return fromEnv;
+  }
+  if (home !== undefined) return path.join(home, ".dsh");
+  if (env === undefined) {
+    const fromProcess = findDshHome(process.env);
+    if (fromProcess) return fromProcess;
+  }
+  return path.join(homedir(), ".dsh");
 }
 
 function isFileMissing(error: unknown): boolean {
@@ -149,14 +204,20 @@ export const dshAdapter: ProviderLifecycleAdapter = {
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
   },
+  normalizeNativeSessionId: normalizeDshSessionId,
   async deleteNative(
     target: NativeTarget,
     dependencies: AdapterDependencies = {},
   ): Promise<"deleted" | "missing" | "unsupported"> {
     try {
       const id = assertSafeDshSessionId(target.nativeSessionId);
-      const root = dshRoot(dependencies.home);
-      const candidates = [...new Set([id, id.replace(/^session-/, "")])];
+      const root = resolveDshRoot({
+        home: dependencies.home,
+        env: dependencies.env,
+        platform: dependencies.platform,
+      });
+      // Both on-disk spellings stay in scope (unchanged safe candidate set).
+      const candidates = [...new Set([id, normalizeDshSessionId(id)])];
       let removed = await removeSessionDirectories(path.join(root, "sessions"), candidates);
       removed =
         (await removeProjcacheEntries(
@@ -170,7 +231,10 @@ export const dshAdapter: ProviderLifecycleAdapter = {
     }
   },
   async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
-    const sessionsRoot = path.join(dshRoot(context.home), "sessions");
+    const sessionsRoot = path.join(
+      resolveDshRoot({ home: context.home, env: context.env, platform: context.platform }),
+      "sessions",
+    );
     let slugs: Dirent[];
     try {
       slugs = await readdir(sessionsRoot, { withFileTypes: true });
@@ -188,6 +252,13 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         ],
       };
     }
+    // Symmetric exclusion: normalize BOTH sides so a `session-<uuid>` disk
+    // directory owned by a bare-`<uuid>` live handle (and the reverse) is
+    // never reported as an orphan.
+    const normalizedActiveIds = new Set<string>();
+    for (const activeId of context.activeNativeSessionIds) {
+      normalizedActiveIds.add(normalizeDshSessionId(activeId));
+    }
     const items: EphemeralScanResult["items"] = [];
     for (const slug of slugs) {
       if (!slug.isDirectory()) continue;
@@ -204,10 +275,7 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         const dirName = entry.name;
         // Only well-formed DSH session directories can be orphan shells.
         if (!DSH_SESSION_ID_SHAPE.test(dirName)) continue;
-        if (
-          context.activeNativeSessionIds.has(dirName) ||
-          context.activeNativeSessionIds.has(`session-${dirName}`)
-        ) {
+        if (normalizedActiveIds.has(normalizeDshSessionId(dirName))) {
           continue;
         }
         const transcriptPath = path.join(slugDir, dirName, SESSION_TRANSCRIPT_NAME);

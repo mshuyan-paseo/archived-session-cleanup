@@ -27,7 +27,7 @@
 
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
-import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProviderFamily } from "../adapters/registry";
+import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProviderFamily, sameNativeSessionId } from "../adapters/registry";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import type { PaseoAgentRecord } from "../paseo/gateway";
 import type { PendingNativeCleanupStore } from "./pending-native-cleanup-store";
@@ -212,7 +212,12 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     for (const entry of index.values()) {
       if (entry.agentId === excludeAgentId) continue;
       if (resolveProviderFamily(entry.provider) !== family) continue;
-      if (entry.nativeSessionId !== null && entry.nativeSessionId === nativeSessionId) return true;
+      if (
+        entry.nativeSessionId !== null &&
+        sameNativeSessionId(family, entry.nativeSessionId, nativeSessionId)
+      ) {
+        return true;
+      }
     }
     return false;
   }

@@ -170,7 +170,9 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(consistencyAuditRpc, async (_input, context) =>
-    runConsistencyAudit({ paseo: context.paseo, gateway, pendingStore }),
+    // G2-C: the dsh adapter resolves DSH_HOME from the daemon environment
+    // (parity with dsh-orchestrator's resolveDshHome).
+    runConsistencyAudit({ paseo: context.paseo, gateway, pendingStore, env: process.env }),
   );
 
   server.handle(consistencyRepairRpc, async (input, context) =>
@@ -178,6 +180,8 @@ export default function contribute(server: PluginServerContext) {
       paseo: context.paseo,
       gateway,
       pendingStore,
+      // G2-C: DSH_HOME-aware native root resolution for scans and deletes.
+      env: process.env,
       // Orphan archiving goes through the manual-repair safety guard
       // (refresh + fail-closed status guard + real-time descendant protection),
       // never a bare context.paseo.agents.ref(agentId).archive().

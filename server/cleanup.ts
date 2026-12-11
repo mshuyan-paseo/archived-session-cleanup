@@ -1,4 +1,4 @@
-import { extractNativeSessionId, resolveProviderFamily } from "./adapters/registry";
+import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
 
 export interface ArchivedAgentPersistence {
   provider: string;
@@ -84,7 +84,9 @@ export async function cleanupArchivedAgent(
       if (resolveProviderFamily(candidate.persistence.provider) !== family) return false;
       const candidateNativeId = extractNativeSessionId(candidate);
       if (nativeId !== null && candidateNativeId !== null) {
-        return nativeId === candidateNativeId;
+        // Canonical comparison (G2-B): dsh `session-<uuid>` and bare `<uuid>`
+        // spellings are the SAME native session.
+        return sameNativeSessionId(family, nativeId, candidateNativeId);
       }
       // Fallback when either side cannot be unwrapped: raw id comparison.
       return (
