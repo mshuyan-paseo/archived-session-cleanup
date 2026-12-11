@@ -103,20 +103,36 @@ const LIVE_LIST_UNAVAILABLE_ERROR =
 const LIVE_LIST_UNAVAILABLE_PREVIEW =
   "Live Paseo agent list unavailable; cannot verify ownership, preview withheld (fail-closed)";
 
-/** Layer 2/3 helper: is this native session still owned by another live agent? */
+/**
+ * Layer 2/3 helper: is this native session still owned by another live agent?
+ * `excludeAgentId` is the owning Paseo agent id to ignore (residuals). Pass
+ * `undefined` for an OWNERLESS target (ephemeral shell): no agent is excluded,
+ * so ANY live holder of the native session counts as a sharer — the decision
+ * never depends on a synthetic-id string convention.
+ */
 export function isNativeSessionSharedWithLiveAgents(
   provider: string,
   nativeSessionId: string,
-  excludeAgentId: string,
+  excludeAgentId: string | undefined,
   agents: readonly PaseoAgentRecord[],
 ): boolean {
   const family = resolveProviderFamily(provider);
   return agents.some(
     (agent) =>
-      agent.id !== excludeAgentId &&
+      (excludeAgentId === undefined || agent.id !== excludeAgentId) &&
       resolveProviderFamily(agent.provider) === family &&
       extractNativeSessionId(agent) === nativeSessionId,
   );
+}
+
+/**
+ * Synthetic Paseo record id for an ownerless ephemeral shell: the shell has no
+ * real Paseo agent record, so `deleteNative` needs a labelled record. This id
+ * is ONLY a label for the delete call — ownership/sharing decisions never use
+ * it (the guard's ownerless branch treats ANY live holder as a sharer).
+ */
+function ephemeralRecordId(nativeSessionId: string): string {
+  return `ephemeral-${nativeSessionId}`;
 }
 
 /** Outcome of the pre-delete live re-check shared by EVERY irreversible delete. */
@@ -130,12 +146,15 @@ type HardDeleteLiveGuard =
  * `uncleanedNativeResiduals` alike, so the protection is symmetric. Re-fetch the
  * LIVE agent list right before the delete in case a sharer appeared after the
  * audit snapshot: fail closed when the list is unavailable, skip when another
- * live agent still owns the native session. The caller settles (push + audit)
- * with its own targetId semantics; the guard never deletes.
+ * live agent still owns the native session. Ownerless targets (ephemeral
+ * shells) OMIT `excludeAgentId`, so the sharing check excludes nobody and ANY
+ * live holder counts as a sharer; residuals pass their owning agent id. The
+ * caller settles (push + audit) with its own targetId semantics; the guard
+ * never deletes.
  */
 async function verifyLiveBeforeHardDelete(
   dependencies: AuditDependencies,
-  target: { provider: string; nativeSessionId: string; excludeAgentId: string },
+  target: { provider: string; nativeSessionId: string; excludeAgentId?: string },
 ): Promise<HardDeleteLiveGuard> {
   let liveAgents: PaseoAgentRecord[];
   try {
@@ -525,12 +544,11 @@ export async function runConsistencyRepair(
           continue;
         }
         // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
-        // The synthetic exclude id matches no real agent, so any live holder of this
-        // native session counts as a sharer.
+        // The shell is ownerless: omit excludeAgentId so the guard's ownerless
+        // branch treats ANY live holder of this native session as a sharer.
         const guard = await verifyLiveBeforeHardDelete(dependencies, {
           provider: item.provider,
           nativeSessionId: item.nativeSessionId,
-          excludeAgentId: `ephemeral-${item.nativeSessionId}`,
         });
         if (!guard.ok) {
           push(category, item.nativeSessionId, action, guard.status, guard.error);
@@ -548,7 +566,7 @@ export async function runConsistencyRepair(
           const result = await adapter.deleteNative(
             {
               record: {
-                id: `ephemeral-${item.nativeSessionId}`,
+                id: ephemeralRecordId(item.nativeSessionId),
                 provider: item.provider,
                 cwd: paseoHome,
                 archivedAt: null,

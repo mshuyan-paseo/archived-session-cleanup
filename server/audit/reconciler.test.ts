@@ -14,7 +14,12 @@ import type {
   PendingNativeCleanupStore,
 } from "../state/pending-native-cleanup-store";
 import type { PaseoWorkspaceRecord } from "../storage";
-import { runConsistencyAudit, runConsistencyRepair, type AuditDependencies } from "./reconciler";
+import {
+  isNativeSessionSharedWithLiveAgents,
+  runConsistencyAudit,
+  runConsistencyRepair,
+  type AuditDependencies,
+} from "./reconciler";
 
 /** Task G module 5 + task K: four-category audit/repair on one shared real-time snapshot. */
 
@@ -984,6 +989,35 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     expect(dshDeleteNative).not.toHaveBeenCalled();
   });
 
+  test("an ownerless shell treats ANY live holder as a sharer, even one whose id equals the synthetic record id", async () => {
+    ephemeralItems.push(shell);
+    // A live holder whose agent id collides with the synthetic record id
+    // `ephemeral-<nativeSessionId>` must STILL count as a sharer: the guard's
+    // ownerless branch excludes nobody, so sharing protection never depends on
+    // the "no real agent uses that id" string convention.
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        record(`ephemeral-${shell.nativeSessionId}`, {
+          persistence: { provider: "dsh", sessionId: shell.nativeSessionId },
+        }),
+      ]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "header-shell",
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "header-shell" });
+  });
+
   test("the guard passes an unowned shell: snapshot + re-check, then one audited delete", async () => {
     ephemeralItems.push(shell);
     const report = await runConsistencyRepair(
@@ -992,8 +1026,40 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     );
     expect(report.results[0]).toMatchObject({ targetId: "header-shell", status: "repaired" });
     expect(dshDeleteNative).toHaveBeenCalledTimes(1);
+    // The delete call is labelled with the ONE synthetic record id helper;
+    // that label never participates in the sharing decision.
+    expect(dshDeleteNative.mock.calls[0]![0].record.id).toBe("ephemeral-header-shell");
     expect(gateway.listAgents).toHaveBeenCalledTimes(2);
     const entries = await readAuditEntries();
     expect(entries[0]).toMatchObject({ status: "deleted", targetId: "header-shell" });
+  });
+});
+
+describe("ownerless sharing predicate (O1: no synthetic-id string convention)", () => {
+  test("without an owner, ANY live holder of the native session is a sharer", () => {
+    const holder = record("any-holder", { persistence: { provider: "dsh", sessionId: "shell-x" } });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [holder])).toBe(true);
+    // Even an agent whose id equals the synthetic record id is still a sharer.
+    const colliding = record("ephemeral-shell-x", {
+      persistence: { provider: "dsh", sessionId: "shell-x" },
+    });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [colliding])).toBe(true);
+    // Alias families count as holders too.
+    const alias = record("alias-holder", {
+      provider: "dsh-managed",
+      persistence: { provider: "dsh-managed", sessionId: "shell-x" },
+    });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [alias])).toBe(true);
+    // No holder, or a holder of a DIFFERENT session, is never shared.
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [])).toBe(false);
+    const other = record("other-session", { persistence: { provider: "dsh", sessionId: "shell-y" } });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [other])).toBe(false);
+  });
+
+  test("with an owner, only that owner is excluded (residual semantics unchanged)", () => {
+    const owner = record("owner-agent", { persistence: { provider: "dsh", sessionId: "shell-x" } });
+    const sharer = record("other-agent", { persistence: { provider: "dsh", sessionId: "shell-x" } });
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner])).toBe(false);
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner, sharer])).toBe(true);
   });
 });
