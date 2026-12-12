@@ -1,11 +1,13 @@
 /**
- * canonical-v3 static UI-contract gate tests (COMMON-R6 §6, ADOPTION).
- * v3 keeps ONLY U1/U3/U4/U5a as a static fast hint; U2 and U5b are enforced
+ * canonical-v3 static UI-contract gate tests (COMMON-R6 §6/§6.x, ADOPTION).
+ * v3 keeps ONLY U1/U3/U4/U5a as a static fast hint; U2/U5b/U6/U7 are enforced
  * by the runtime structure checks (scripts/ui-structure, exercised by
- * tests/ui-structure scenarios), so their static fixtures are removed here.
- * Scenarios: ① real plugin client source is clean; ② one violating fixture
- * per remaining rule with the exact line; ③ compliant compositions produce
- * no false positives; local-module reachability / server-only exclusion.
+ * tests/ui-structure scenarios). v3-r3: U1 also recognizes SettingsGroup and
+ * flags literal SettingsCard/Settings* rows inside info/trailing (each slot
+ * attribute plus its literal content is one hint); expectations below match.
+ * Scenarios: ① real plugin client source is clean; ② violating fixtures per
+ * rule with exact lines; ③ compliant compositions produce no false positives;
+ * local-module reachability / server-only exclusion.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,7 +49,7 @@ test("ui-contract: ① real archived-session-cleanup client source is U1/U3/U4/U
   expect(result.scanned.some((file) => file.endsWith("sidebar-entry.tsx"))).toBe(true);
 });
 
-test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line", () => {
+test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line (v3-r3: slot attribute + literal row hint)", () => {
   const source = [
     'import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";',
     "export default function Fixture() {",
@@ -61,11 +63,35 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   ].join("\n");
   const dir = makeFixture({ "index.client.tsx": source });
   const result = checkUiContract(dir);
-  expect(result.violations).toHaveLength(1);
-  const violation = result.violations[0]!;
-  expect(violation.rule).toBe("U1");
-  expect(violation.line).toBe(lineOf(source, "trailing="));
-  expect(violation.file.endsWith("index.client.tsx")).toBe(true);
+  // v3-r3 (R4-v3 B1): the trailing attribute itself AND the literal Settings*
+  // row inside it are each flagged as U1 (heading slots are text/inline-only).
+  expect(result.violations).toHaveLength(2);
+  expect(result.violations.every((v) => v.rule === "U1")).toBe(true);
+  expect(result.violations.every((v) => v.line === lineOf(source, "trailing="))).toBe(true);
+  expect(result.violations[0]!.message).toMatch(/heading-only slot/);
+  expect(result.violations[1]!.message).toMatch(/must not contain SettingsCard\/Settings\* rows/);
+  expect(result.violations.every((v) => v.file.endsWith("index.client.tsx"))).toBe(true);
+});
+
+test("ui-contract: ② U1 — v3-r3 recognizes SettingsGroup and literal cards/rows in the info slot", () => {
+  const source = [
+    'import { SettingsCard, SettingsGroup, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture() {",
+    "  return (",
+    '    <SettingsGroup title="t" info={<SettingsCard><SettingsRow label="x" /></SettingsCard>} trailing={<SettingsRow label="y" />}>',
+    '      <SettingsCard><SettingsRow label="body" /></SettingsCard>',
+    "    </SettingsGroup>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = makeFixture({ "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  // 3 U1 hints: trailing attribute, literal row in trailing, literal card+row in info.
+  expect(result.violations).toHaveLength(3);
+  expect(result.violations.every((v) => v.rule === "U1")).toBe(true);
+  expect(result.violations.some((v) => /info must not contain/.test(v.message))).toBe(true);
+  expect(result.violations.every((v) => v.line === lineOf(source, "<SettingsGroup"))).toBe(true);
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", () => {
