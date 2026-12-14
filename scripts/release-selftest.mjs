@@ -216,3 +216,45 @@ test('completes release when the build:check script passes', (t) => {
   assert.equal(git('tag', '--list'), 'v0.2.4');
   assert.equal(git('status', '--porcelain'), '');
 });
+
+// v0.6.1: the release gate runs the FULL workspace checks (typecheck,
+// build:check, test) after the idempotent tag check, aligned with
+// plan-checklist / remote-workspaces-sidebar.
+test('blocks release when typecheck fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: { typecheck: 'node -e "process.exit(1)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /typecheck failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('blocks release when the test script fails and leaves worktree, HEAD and tags untouched', (t) => {
+  const { read, run, unchanged } = fixture(t, {
+    scripts: { test: 'node -e "process.exit(1)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /test failed/);
+  unchanged();
+  assert.equal(read('package.json').version, '0.2.3');
+});
+
+test('an already-released tag stays idempotent without re-running the workspace checks', (t) => {
+  const { run } = fixture(t, {
+    scripts: { test: 'node -e "console.log(\'CHECKS-RAN\')"' },
+  });
+  const first = run('0.2.4');
+  assert.equal(first.status, 0, first.stderr);
+  // npm echoes the script command line AND the script prints the marker, so
+  // assert presence rather than an exact count.
+  assert.ok(first.stdout.includes('CHECKS-RAN'));
+  // The idempotent no-op path short-circuits at the tag check, BEFORE the
+  // workspace checks: a re-run must not execute the test script again.
+  const again = run('0.2.4');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /already released/);
+  assert.equal(again.stdout.includes('CHECKS-RAN'), false);
+});

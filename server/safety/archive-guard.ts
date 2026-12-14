@@ -15,11 +15,15 @@
  *
  *  1. in-flight reentrancy protection;
  *  2. live target status via the public `ref.refresh()` contract — a throw or
- *     an empty result refuses the archive;
+ *     an empty result refuses the archive; an already-archived target is
+ *     skipped instead of archived a second time;
  *  3. a REAL-TIME full agent list from the gateway checks every same-host
  *     descendant's live status (fixes the old defect where only the target was
  *     refreshed while descendants were read from a stale cache);
- *  4. only then `ref.archive()`.
+ *  4. the target and every unarchived descendant are also protected while
+ *     waiting on / owning live background work (`waitingOn > 0` or
+ *     `backgroundWork.count > 0`, fail-closed);
+ *  5. only then `ref.archive()`.
  */
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -37,10 +41,27 @@ export function isProtectedFromAutoArchiveStatus(status: string | null | undefin
   return status !== "idle" && status !== "closed";
 }
 
+/**
+ * Fail-closed background-work guard: a session that is waiting on background
+ * work (`waitingOn > 0`) or still owns live background items
+ * (`backgroundWork.count > 0`) is protected even when its status reads
+ * `"idle"` — archiving it would orphan the running shells/monitors.
+ */
+export function isProtectedBackgroundWork(input: {
+  waitingOn?: number | null;
+  backgroundWork?: { count: number } | null;
+}): boolean {
+  return (input.waitingOn ?? 0) > 0 || (input.backgroundWork?.count ?? 0) > 0;
+}
+
 export interface ArchiveSafetyInput {
   agentId: string;
   /** Freshest confirmed status of the target itself (null = unverified). */
   status: string | null | undefined;
+  /** Freshest confirmed `waitingOn` of the target itself (from ref.refresh()). */
+  waitingOn?: number | null;
+  /** Freshest confirmed `backgroundWork` of the target itself. */
+  backgroundWork?: { count: number } | null;
   /** Real-time full agent list (all statuses, archived included). */
   agents: readonly PaseoAgentRecord[];
 }
@@ -57,9 +78,10 @@ interface DescendantBlocker {
 
 /**
  * Walk the full `paseo.parent-agent-id` descendant tree over the live list.
- * Any unarchived descendant whose runtime status is protected blocks archiving
- * the root. Archived descendants do not block, but their subtrees are still
- * traversed so a live grandchild under an archived child is still seen.
+ * Any unarchived descendant whose runtime status is protected — or that is
+ * waiting on / owning live background work — blocks archiving the root.
+ * Archived descendants do not block, but their subtrees are still traversed
+ * so a live grandchild under an archived child is still seen.
  */
 function findProtectedDescendant(
   rootAgentId: string,
@@ -80,7 +102,10 @@ function findProtectedDescendant(
     for (const child of childrenByParent.get(current) ?? []) {
       if (visited.has(child.id)) continue;
       visited.add(child.id);
-      if (!child.archivedAt && isProtectedFromAutoArchiveStatus(child.status)) {
+      if (
+        !child.archivedAt &&
+        (isProtectedFromAutoArchiveStatus(child.status) || isProtectedBackgroundWork(child))
+      ) {
         return { agentId: child.id, status: child.status };
       }
       queue.push(child.id);
@@ -95,6 +120,12 @@ export function evaluateArchiveSafety(input: ArchiveSafetyInput): ArchiveSafetyD
     return {
       safe: false,
       reason: `agent status "${input.status ?? "unknown"}" is protected from auto-archive`,
+    };
+  }
+  if (isProtectedBackgroundWork(input)) {
+    return {
+      safe: false,
+      reason: "agent is waiting on or owns live background work; protected from auto-archive",
     };
   }
   const blocker = findProtectedDescendant(input.agentId, input.agents);
@@ -160,10 +191,21 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
         );
         return { status: "skipped", reason: "current status unverified" };
       }
+      // Another client (or Paseo core's cascade) may have archived the target
+      // between the repair preview and this call: never archive twice.
+      if (refreshed?.agent?.archivedAt != null) {
+        return { status: "skipped", reason: "already archived" };
+      }
       // Real-time full list: every same-host descendant is checked against its
       // LIVE status, never a stale cache.
       const agents = await gateway.listAgents(paseo);
-      const decision = evaluateArchiveSafety({ agentId, status, agents });
+      const decision = evaluateArchiveSafety({
+        agentId,
+        status,
+        waitingOn: refreshed?.agent?.waitingOn ?? null,
+        backgroundWork: refreshed?.agent?.backgroundWork ?? null,
+        agents,
+      });
       if (!decision.safe) {
         log.warn("[archive-guard] skipping archive", agentId, decision.reason);
         return { status: "skipped", reason: decision.reason ?? "unsafe" };

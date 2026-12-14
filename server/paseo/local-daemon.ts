@@ -1,12 +1,21 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 
+import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-target";
+
 /**
  * Local daemon discovery for the plugin's single managed gateway connection.
  *
  * Consolidated here (task G module 1) from the former `workspace-restore.ts`
  * so every local-daemon address/credential concern has one authoritative home.
- * Only loopback daemon endpoints are ever accepted.
+ * Only LOCAL daemon endpoints are ever accepted: loopback TCP (including
+ * protocol-headed forms like `tcp://127.0.0.1:6767` / `ws://localhost:6767`),
+ * Unix sockets (`unix://…`) and Windows named pipes (`pipe://…`,
+ * `\\.\pipe\…`). Parsing and the local/remote decision reuse the official
+ * `@getpaseo/protocol/host-target` grammar instead of a hand-written regex, so
+ * every address form the daemon can record in `paseo.pid` is understood, while
+ * non-local remote targets (LAN IPs, hostnames, SSH, relay/pairing offers) are
+ * strictly refused.
  */
 
 function unavailable(reason: string): Error {
@@ -29,16 +38,26 @@ export function resolveLocalDaemonAddress(home: string): string {
   }
   if (!rawListen) return "127.0.0.1:6767";
 
+  // Wildcard listens are dialed through their loopback counterpart.
   const mapped = rawListen
     .replace(/^0\.0\.0\.0:(\d{1,5})$/, "127.0.0.1:$1")
     .replace(/^\[::\]:(\d{1,5})$/, "[::1]:$1");
-  const match = /^(?:127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/.exec(mapped);
-  if (!match) {
+  let target;
+  try {
+    target = parseHostTarget(mapped);
+  } catch {
     throw unavailable("only loopback daemon connections are allowed");
   }
-  const port = Number(match[1]);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!isLocalHostTarget(target)) {
     throw unavailable("only loopback daemon connections are allowed");
+  }
+  // TCP endpoints must carry an explicit, valid port (the old regex contract):
+  // a scheme-default or out-of-range port is not a dialable daemon listen.
+  if (target.kind === "socket" && !target.socketPath) {
+    const port = Number(new URL(target.url).port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw unavailable("only loopback daemon connections are allowed");
+    }
   }
   return mapped;
 }

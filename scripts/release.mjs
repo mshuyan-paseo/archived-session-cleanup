@@ -134,10 +134,12 @@ function createTree(base, edits) {
   }
 }
 
-// COMMON-R6 §4.1: the release gate runs `npm run build:check` (the canonical
-// import-boundary + UI-contract gates). Pattern follows dsh-orchestrator@acd8102.
-// Synthetic fixture repositories (release-selftest) may declare no scripts;
-// when build:check exists it MUST pass before any release metadata/tag is prepared.
+// Release gate (aligned with plan-checklist / remote-workspaces-sidebar):
+// AFTER the idempotent tag check, run the full workspace checks — typecheck,
+// build:check (canonical import-boundary + UI-contract gates) and test
+// (which chains test:ui-structure). Synthetic fixture repositories
+// (release-selftest) may declare none of these scripts; each declared script
+// MUST pass before any release commit/tag is created.
 function runNpmScript(scriptName) {
   const npmExecPath = process.env.npm_execpath;
   let result;
@@ -173,7 +175,7 @@ function runNpmScript(scriptName) {
   }
 }
 
-function requireBuildCheck() {
+function runWorkspaceChecks() {
   let pkg;
   try {
     pkg = JSON.parse(readFileSync(join(cwd, PACKAGE), 'utf8'));
@@ -181,7 +183,9 @@ function requireBuildCheck() {
     throw new Error('Cannot read ' + PACKAGE + ': ' + error.message);
   }
   const scripts = pkg.scripts ?? {};
+  if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
+  if (scripts.test) runNpmScript('test');
 }
 
 function requireCleanDev() {
@@ -224,7 +228,6 @@ function release(input) {
   if (process.env.GIT_INDEX_FILE) throw new Error('Unset GIT_INDEX_FILE before releasing');
   cwd = git(['rev-parse', '--show-toplevel']);
   requireCleanDev();
-  requireBuildCheck();
   const base = git(['rev-parse', 'HEAD']);
   const { version, current, edits } = prepareMetadata(base, input);
   const tag = 'v' + version;
@@ -246,6 +249,7 @@ function release(input) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
+  runWorkspaceChecks();
   const tree = createTree(base, edits);
   const message = 'Release ' + tag;
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);

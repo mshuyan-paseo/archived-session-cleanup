@@ -25,6 +25,7 @@ const harness = vi.hoisted(() => {
       archivedAt: string;
     }>;
     listCalls: number;
+    listOptions: { filter?: Record<string, unknown> } | null;
     emitUpdate: ((message: unknown) => void) | null;
     emitSnapshot: ((snapshot: unknown) => void) | null;
     auditWarnings: string[];
@@ -32,6 +33,7 @@ const harness = vi.hoisted(() => {
   } = {
     items: [],
     listCalls: 0,
+    listOptions: null,
     emitUpdate: null,
     emitSnapshot: null,
     auditWarnings: [],
@@ -138,7 +140,10 @@ const harness = vi.hoisted(() => {
   };
   const paseo = {
     agents: {
-      list: async () => ({ entries: [], subscription }),
+      list: async (options?: { filter?: Record<string, unknown> }) => {
+        state.listOptions = options ?? null;
+        return { entries: [], subscription };
+      },
     },
   };
   return {
@@ -192,6 +197,7 @@ vi.mock("react-native", () => ({
 beforeEach(() => {
   harness.state.items = [];
   harness.state.listCalls = 0;
+  harness.state.listOptions = null;
   harness.state.emitUpdate = null;
   harness.state.emitSnapshot = null;
   harness.state.auditWarnings = [];
@@ -995,6 +1001,115 @@ test("L7: a real deletion failure still surfaces as an error toast", async () =>
   });
 
   expect(harness.toastError).toHaveBeenCalledWith("daemon denied");
+
+  await act(async () => renderer.unmount());
+});
+
+// ---------------------------------------------------------------------------
+// v0.6.1: FULL_AGENT_FILTER-aligned observation and bounded hard-delete batches
+// ---------------------------------------------------------------------------
+
+test("the live subscription observes archived AND background sessions (FULL_AGENT_FILTER alignment)", async () => {
+  const renderer = await renderScreen();
+  expect(harness.state.listOptions?.filter).toEqual({
+    includeArchived: true,
+    includeBackground: true,
+    includeInternal: false,
+  });
+  await act(async () => renderer.unmount());
+});
+
+test("hard-delete confirmation submits >200 targets in bounded serial batches", async () => {
+  const total = MAX_BATCH_SIZE * 2 + 5; // 405: far beyond one RPC's input cap
+  harness.state.hardTargets = Array.from({ length: total }, (_, index) => `shell-${index}`);
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  const executions = harness.repairRpc.mock.calls
+    .map(([input]) => input)
+    .filter((input) => input.dryRun === false);
+  expect(executions).toHaveLength(Math.ceil(total / CLIENT_BATCH_SIZE));
+  for (const input of executions) {
+    expect(input.confirmTargetIds!.length).toBeGreaterThan(0);
+    expect(input.confirmTargetIds!.length).toBeLessThanOrEqual(CLIENT_BATCH_SIZE);
+    expect(input.confirmTargetIds!.length).toBeLessThanOrEqual(MAX_BATCH_SIZE);
+  }
+  // Every previewed target is submitted exactly once, in preview order.
+  expect(executions.flatMap((input) => input.confirmTargetIds!)).toEqual(harness.state.hardTargets);
+  // All batch results are aggregated into ONE rendered summary.
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toBe(
+    `执行结果（共 ${total} 项）`,
+  );
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+
+  await act(async () => renderer.unmount());
+}, 20_000);
+
+test("a failed hard-delete batch keeps the already-applied results visible and re-audits", async () => {
+  harness.state.hardTargets = Array.from({ length: 60 }, (_, index) => `shell-${index}`);
+  let executions = 0;
+  harness.repairRpc.mockImplementation(
+    async (input: {
+      categories: AuditCategory[];
+      dryRun: boolean;
+      confirmTargetIds?: string[];
+    }): Promise<ConsistencyRepairReport> => {
+      const category = input.categories[0]!;
+      if (input.dryRun) {
+        return {
+          dryRun: true,
+          results: harness.state.hardTargets.map((targetId) => ({
+            category,
+            targetId,
+            action: "delete",
+            status: "planned" as const,
+            error: null,
+          })),
+        };
+      }
+      executions += 1;
+      if (executions === 2) throw new Error("daemon went offline");
+      return {
+        dryRun: false,
+        results: (input.confirmTargetIds ?? []).map((targetId) => ({
+          category,
+          targetId,
+          action: "delete",
+          status: "repaired" as const,
+          error: null,
+        })),
+      };
+    },
+  );
+  const renderer = await renderScreen();
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
+  });
+
+  expect(harness.toastError).toHaveBeenCalledWith("daemon went offline");
+  // The first batch (25 targets) already applied server-side: it stays rendered.
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toBe(
+    "执行结果（共 25 项）",
+  );
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  // The re-audit makes the remaining 35 targets visible again.
+  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
 
   await act(async () => renderer.unmount());
 });

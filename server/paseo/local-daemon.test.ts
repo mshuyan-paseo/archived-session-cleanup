@@ -69,6 +69,35 @@ describe("resolveLocalDaemonAddress", () => {
       expect(() => resolveLocalDaemonAddress(home)).toThrow(/loopback/);
     },
   );
+
+  // v0.6.1: the official host-target grammar replaces the loopback-only regex,
+  // so every local IPC form the daemon can record is accepted unchanged.
+  test.each([
+    ["unix:///tmp/paseo-daemon.sock", "unix:///tmp/paseo-daemon.sock"],
+    ["/tmp/paseo-daemon.sock", "/tmp/paseo-daemon.sock"],
+    ["pipe://paseo-daemon", "pipe://paseo-daemon"],
+    ["\\\\.\\pipe\\paseo-daemon", "\\\\.\\pipe\\paseo-daemon"],
+    ["tcp://127.0.0.1:6767", "tcp://127.0.0.1:6767"],
+    ["tcp://localhost:6767", "tcp://localhost:6767"],
+    ["tcp://[::1]:6767", "tcp://[::1]:6767"],
+    ["ws://127.0.0.1:6767", "ws://127.0.0.1:6767"],
+    ["ws://localhost:6767/ws", "ws://localhost:6767/ws"],
+  ])("accepts local IPC / protocol-headed listen %s", (rawListen, expected) => {
+    harness.files.set(pidFile, JSON.stringify({ listen: rawListen }));
+    expect(resolveLocalDaemonAddress(home)).toBe(expected);
+  });
+
+  test.each([
+    "ssh://user@127.0.0.1:22",
+    "tcp://192.168.1.5:6767",
+    "ws://example.com:6767",
+    "wss://remote.example.com:443",
+    "tcp://127.0.0.1:0",
+    "not a valid target",
+  ])("refuses remote, tunneled or malformed target %s", (rawListen) => {
+    harness.files.set(pidFile, JSON.stringify({ listen: rawListen }));
+    expect(() => resolveLocalDaemonAddress(home)).toThrow(/loopback/);
+  });
 });
 
 describe("readLocalCredentialToken", () => {

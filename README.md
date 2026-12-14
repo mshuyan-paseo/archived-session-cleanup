@@ -113,17 +113,18 @@ v0.3.0 release (see the requirement-tightening entry below). Current boundaries:
   `context.paseo` SDK with a complete `page: { limit, cursor }` /
   `pageInfo: { hasMore, nextCursor }` pagination loop and map snapshots to one
   unified record type (all `ArchivedAgentRecord` fields plus live `status`).
-  `deleteAgent` / `restoreWorkspace` fill the documented SDK gap (the
-  high-level `PaseoApi` does not expose them yet) over ONE managed local
-  `DaemonClient` ("archived-session-cleanup-gateway"): lazy connect with
+  `deleteAgent` fills the documented SDK gap (the
+  high-level `PaseoApi` does not expose it yet) over ONE managed local lean
+  host client (`createLeanHostClient`, "archived-session-cleanup-gateway"): lazy connect with
   concurrent-connect dedup, transport auto-reconnect, a failed first connect
   releases the stale instance so the next attempt re-reads `paseo.pid` /
   `local-credential`, and `dispose()` releases everything. `deleteAgent` resolves only after the daemon's `agent_deleted`
   ack — the former 3s/100ms disk-polling existence check is gone.
   `startObservation` reuses the same client via `createPaseoApi` for the full
   agent list subscription plus `status.server_info` resync.
-  `server/paseo/local-daemon.ts` owns loopback-only address/credential
-  discovery. `server/paseo-cli.ts` and `server/workspace-restore.ts` were
+  `server/paseo/local-daemon.ts` owns local-only address/credential
+  discovery (loopback TCP, `unix://`, `pipe://` / `\\.\pipe\…` via the
+  official `@getpaseo/protocol/host-target` grammar). `server/paseo-cli.ts` and `server/workspace-restore.ts` were
   deleted.
 - `server/storage.ts` — only `resolvePaseoHome` and the read-only
   `projects/workspaces.json` projection remain (the official
@@ -384,4 +385,57 @@ hard-delete adapters are unchanged in behaviour.
   `@getpaseo/plugin/client` and rejects any runtime import of
   `@getpaseo/plugin/server` from server code (CANON-V3-R2 §2.4). The
   hand-written Windows `.cmd`/`.bat` quoting, POSIX process-group kill and
-  `taskkill /T /F` therefore stay as they were.
+  `taskkill /T /F` therefore stay as they were. (Superseded by the v0.6.1
+  entry below: the vitest gate split unblocked the SDK process primitives.)
+
+2026-12-14 (v0.6.1, Paseo 0.21.4 forward-compatibility + 0.21.3 defect fixes):
+`requirements.paseo` stays `>=0.21.2` and the SDK stays `0.21.3`. On 0.21.2
+hosts the official workspace list is unavailable, so `resolveWorkspaceStatuses`
+degrades EVERY workspace id to `unknown` and the fail-safe protection applies;
+the real workspace-orphan audit requires 0.21.3+.
+
+- Gateway lean client: the managed connection now uses `createLeanHostClient`
+  (`@getpaseo/client/node/lean`). Envelope-level protocol parsing tolerates
+  `projectId: null` in responses such as `workspace.archive.list.response`
+  (Paseo 0.21.4 projectless workspaces) instead of rejecting them through the
+  full up-front Zod/AOT validator, and lowers the plugin process's cold-start
+  memory. `DaemonClientCore` exposes the same public surface as `DaemonClient`,
+  so the derived `GatewayDaemonClient` / `GatewayDaemonEvent` types and the
+  disconnect/reconnect lifecycle are unchanged (regression-tested in
+  `server/paseo/gateway-lean.test.ts`).
+- `PaseoAgentRecord` extracts and passes through `waitingOn` (number|null) and
+  `backgroundWork` (protocol summary|null). `evaluateArchiveSafety` protects
+  any session — target or unarchived descendant — with `waitingOn > 0` or
+  `backgroundWork.count > 0` (fail-closed), and `archiveAgentSafely` returns
+  `skipped` ("already archived") when `ref.refresh()` shows a non-null
+  `archivedAt`, so concurrent callers never archive twice.
+- Local daemon discovery uses the official `parseHostTarget` /
+  `isLocalHostTarget` (`@getpaseo/protocol/host-target`, now an explicit
+  dependency) instead of the loopback-only regex: `unix://`, `pipe://`,
+  `\\.\pipe\…` and protocol-headed loopback (`tcp://`, `ws://`) listens are
+  accepted; SSH, relay/pairing and every non-local remote target are refused.
+- Client: the hard-delete confirmation submits the previewed targets in
+  serial `CLIENT_BATCH_SIZE` (25) batches via `submitInBatches` (always
+  clamped to `MAX_BATCH_SIZE`), aggregating all batch results into one
+  rendered summary; a mid-run failure keeps the already-applied batches
+  visible and re-audits. The live `useAgents`-equivalent subscription now
+  uses `filter: { includeArchived: true, includeBackground: true,
+  includeInternal: false }`, aligned with the server's `FULL_AGENT_FILTER`.
+- Vitest gate split: `uiStructureAliases()` now applies ONLY to
+  `tests/ui-structure/**` through `vitest.ui-structure.config.ts`
+  (`npm run test:ui-structure`); the main `vitest.config.ts` runs the regular
+  suites against the real installed SDK without the doubles.
+  `redirects.mjs` and the alignment guard are unchanged. `npm test` chains
+  both configs.
+- `server/run-command.ts` default production path reuses the SDK's public
+  `spawnProcess` (Windows command-script handling, argv quoting, PATH-only
+  bare-name resolution and the `NoDefaultCurrentDirectoryInExePath=1`
+  baseline) and `terminateProcess` (Windows `taskkill /T /F` retry
+  semantics). POSIX keeps `detached: true` + `process.kill(-pid)` whole-group
+  SIGKILL because the SDK's `terminateProcess` only kills the single PID, not
+  the process group; the injectable `primitives` unit-test path is preserved.
+- `scripts/release.mjs` runs the FULL workspace checks (typecheck,
+  build:check, test incl. test:ui-structure) AFTER the idempotent tag check,
+  aligned with plan-checklist / remote-workspaces-sidebar;
+  `scripts/release-selftest.mjs` covers the new gate order.
+- zod pinned to `4.6.7` (was `^4.6.7`).

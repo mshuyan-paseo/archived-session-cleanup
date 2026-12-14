@@ -24,6 +24,8 @@ function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAge
     labels: null,
     background: false,
     status: "idle",
+    waitingOn: null,
+    backgroundWork: null,
     ...overrides,
   };
 }
@@ -133,6 +135,79 @@ describe("evaluateArchiveSafety", () => {
     });
     expect(decision.safe).toBe(true);
   });
+
+  // v0.6.1: waitingOn / backgroundWork protection (fail-closed).
+  test("an idle target waiting on background work is protected", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "a",
+      status: "idle",
+      waitingOn: 1,
+      agents: [record("a")],
+    });
+    expect(decision.safe).toBe(false);
+    expect(decision.reason).toContain("background work");
+  });
+
+  test("an idle target owning live background work is protected", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "a",
+      status: "idle",
+      backgroundWork: { count: 2 },
+      agents: [record("a")],
+    });
+    expect(decision.safe).toBe(false);
+    expect(decision.reason).toContain("background work");
+  });
+
+  test("zero waitingOn and zero-count backgroundWork do not protect", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "a",
+      status: "idle",
+      waitingOn: 0,
+      backgroundWork: { count: 0 },
+      agents: [record("a")],
+    });
+    expect(decision.safe).toBe(true);
+  });
+
+  test("an idle descendant waiting on background work blocks the parent", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "parent",
+      status: "idle",
+      agents: [record("parent"), child("waiting-child", "parent", { waitingOn: 1 })],
+    });
+    expect(decision.safe).toBe(false);
+    expect(decision.reason).toContain("waiting-child");
+  });
+
+  test("an idle descendant with live backgroundWork blocks the parent", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "parent",
+      status: "idle",
+      agents: [
+        record("parent"),
+        child("busy-child", "parent", { backgroundWork: { count: 1 } }),
+      ],
+    });
+    expect(decision.safe).toBe(false);
+    expect(decision.reason).toContain("busy-child");
+  });
+
+  test("an ARCHIVED descendant with background work does not block", () => {
+    const decision = evaluateArchiveSafety({
+      agentId: "parent",
+      status: "idle",
+      agents: [
+        record("parent"),
+        child("archived-child", "parent", {
+          archivedAt: "2026-11-01T00:00:00.000Z",
+          waitingOn: 3,
+          backgroundWork: { count: 3 },
+        }),
+      ],
+    });
+    expect(decision.safe).toBe(true);
+  });
 });
 
 describe("archiveAgentSafely", () => {
@@ -140,6 +215,9 @@ describe("archiveAgentSafely", () => {
     refreshStatus?: string | null;
     refreshThrows?: boolean;
     refreshNull?: boolean;
+    refreshArchivedAt?: string | null;
+    refreshWaitingOn?: number | null;
+    refreshBackgroundWork?: { count: number } | null;
     agents?: PaseoAgentRecord[];
   } = {}) {
     const archive = vi.fn(async () => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
@@ -150,6 +228,9 @@ describe("archiveAgentSafely", () => {
         agent: {
           id: "target",
           status: options.refreshStatus !== undefined ? options.refreshStatus : "idle",
+          archivedAt: options.refreshArchivedAt ?? null,
+          waitingOn: options.refreshWaitingOn ?? null,
+          backgroundWork: options.refreshBackgroundWork ?? null,
         },
         project: null,
       };
@@ -242,6 +323,30 @@ describe("archiveAgentSafely", () => {
     await expect(
       h.guard.archiveAgentSafely({ paseo: h.paseo, gateway: h.gateway, agentId: "target" }),
     ).rejects.toThrow("daemon offline");
+    expect(h.archive).not.toHaveBeenCalled();
+  });
+
+  // v0.6.1: concurrent-archive idempotence and refreshed background-work guard.
+  test("an already-archived target is skipped without a second archive call", async () => {
+    const h = makeHarness({ refreshArchivedAt: "2026-11-06T00:00:00.000Z" });
+    const outcome = await h.guard.archiveAgentSafely({ paseo: h.paseo, gateway: h.gateway, agentId: "target" });
+    expect(outcome).toEqual({ status: "skipped", reason: "already archived" });
+    expect(h.archive).not.toHaveBeenCalled();
+    expect(h.listAgents).not.toHaveBeenCalled();
+  });
+
+  test("a refreshed target waiting on background work is never archived", async () => {
+    const h = makeHarness({ refreshWaitingOn: 2 });
+    const outcome = await h.guard.archiveAgentSafely({ paseo: h.paseo, gateway: h.gateway, agentId: "target" });
+    expect(outcome.status).toBe("skipped");
+    expect(outcome.status === "skipped" && outcome.reason).toContain("background work");
+    expect(h.archive).not.toHaveBeenCalled();
+  });
+
+  test("a refreshed target owning live backgroundWork is never archived", async () => {
+    const h = makeHarness({ refreshBackgroundWork: { count: 1 } });
+    const outcome = await h.guard.archiveAgentSafely({ paseo: h.paseo, gateway: h.gateway, agentId: "target" });
+    expect(outcome.status).toBe("skipped");
     expect(h.archive).not.toHaveBeenCalled();
   });
 });

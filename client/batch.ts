@@ -11,6 +11,8 @@
  * the real state).
  */
 
+import { MAX_BATCH_SIZE } from "../shared/contracts";
+
 /**
  * A2-4.2: the client submits safe SMALL batches (the server keeps its hard
  * MAX_BATCH_SIZE=200 input cap). Each RPC is additionally bounded by the
@@ -46,4 +48,28 @@ export async function callInBatches<TResult>(
     }
   }
   return { results, remainingIds: [] };
+}
+
+/**
+ * Serial bounded batches for RPCs WITHOUT truncation semantics (the repair
+ * RPC): every batch is submitted with at most `batchSize` ids (always clamped
+ * to the server's hard MAX_BATCH_SIZE input cap) and all results are
+ * aggregated in submission order. `onBatch` observes each completed batch so
+ * a caller can render partial progress even when a later batch throws —
+ * earlier batches were already applied server-side and must not be lost.
+ */
+export async function submitInBatches<TResult>(
+  submit: (batch: string[]) => Promise<{ results: TResult[] }>,
+  ids: string[],
+  onBatch?: (results: TResult[]) => void,
+  batchSize: number = CLIENT_BATCH_SIZE,
+): Promise<TResult[]> {
+  const size = Math.max(1, Math.min(Math.floor(batchSize), MAX_BATCH_SIZE));
+  const results: TResult[] = [];
+  for (let start = 0; start < ids.length; start += size) {
+    const response = await submit(ids.slice(start, start + size));
+    results.push(...response.results);
+    onBatch?.(response.results);
+  }
+  return results;
 }

@@ -29,6 +29,8 @@ function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAge
     labels: null,
     background: false,
     status: "idle",
+    waitingOn: null,
+    backgroundWork: null,
     ...overrides,
   };
 }

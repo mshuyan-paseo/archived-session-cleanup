@@ -10,12 +10,21 @@
  *    complete pagination loop over `page: { limit, cursor }` /
  *    `pageInfo: { hasMore, nextCursor }`.
  *  - `deleteAgent` fills a documented SDK gap: the high-level `PaseoApi` does
- *    not yet expose it. It uses ONE managed local `DaemonClient` connection
- *    (lazy connect with concurrent-connect dedup, transport auto-reconnect,
- *    single client id "archived-session-cleanup-gateway"), released by
- *    `dispose()`. Background work that needs a `PaseoApi` (the cross-host
- *    reclaimer's hosts.list / hosts.client) reuses the official `context.paseo`
- *    handed to the `agent.archive.after` hook instead of a second API instance.
+ *    not yet expose it. It uses ONE managed local lean host client
+ *    (`createLeanHostClient` from `@getpaseo/client/node/lean`; lazy connect
+ *    with concurrent-connect dedup, transport auto-reconnect, single client id
+ *    "archived-session-cleanup-gateway"), released by `dispose()`. The lean
+ *    client parses protocol envelopes instead of loading the full AOT/Zod
+ *    validator up front: lower cold-start memory, and responses that carry
+ *    `projectId: null` (Paseo 0.21.4 projectless workspaces, e.g.
+ *    `workspace.archive.list.response`) are not rejected by strict schema
+ *    validation. `DaemonClientCore` exposes the same public surface as
+ *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
+ *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
+ *    `GatewayDaemonEvent` types are unchanged. Background work that needs a
+ *    `PaseoApi` (the cross-host reclaimer's hosts.list / hosts.client) reuses
+ *    the official `context.paseo` handed to the `agent.archive.after` hook
+ *    instead of a second API instance.
  *  - `resolveWorkspaceStatuses` (W3, Paseo 0.21.3+) replaces the former
  *    read-only `projects/workspaces.json` projection: active membership comes
  *    from a fully paginated official `paseo.workspaces.list` (background
@@ -23,7 +32,11 @@
  *    managed connection's official `DaemonClient.listArchivedWorkspaces`.
  *    Fail-safe by construction: a failed active list marks ALL requested ids
  *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
- *    neither is ever reported as `missing`.
+ *    neither is ever reported as `missing`. On Paseo 0.21.2 hosts the official
+ *    workspace list is unavailable, so EVERY id degrades to `unknown` and the
+ *    fail-safe protection applies; the real workspace-orphan audit therefore
+ *    requires 0.21.3+ (`requirements.paseo` stays `>=0.21.2` so older clients
+ *    still load the plugin and its session-level cleanup).
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
  *    `status.server_info`, dispatching snapshots, upserts and deletion events.
@@ -40,7 +53,7 @@ import {
   type PaseoApi,
   type PaseoWorkspaceListResult,
 } from "@getpaseo/client";
-import { createHostClient } from "@getpaseo/client/node";
+import { createLeanHostClient } from "@getpaseo/client/node/lean";
 
 import { errorMessage } from "../adapters/util";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
@@ -49,7 +62,7 @@ import { resolvePaseoHome } from "../storage";
 import { readLocalCredentialToken, resolveLocalDaemonAddress } from "./local-daemon";
 
 /** Public SDK type derivation without importing internal entry points. */
-export type GatewayDaemonClient = ReturnType<typeof createHostClient>;
+export type GatewayDaemonClient = ReturnType<typeof createLeanHostClient>;
 type DaemonEventHandler = Parameters<GatewayDaemonClient["subscribe"]>[0];
 export type GatewayDaemonEvent = Parameters<DaemonEventHandler>[0];
 
@@ -87,6 +100,14 @@ export interface PaseoAgentRecord {
   labels: Record<string, string> | null;
   background: boolean;
   status: PaseoAgentStatus;
+  /**
+   * Number of live background-work items the agent is waiting on (protocol
+   * `waitingOn`); null when the host did not supply the field. > 0 means the
+   * session still owns running work and must never be auto-archived.
+   */
+  waitingOn: number | null;
+  /** Protocol `backgroundWork` summary when present; null otherwise. */
+  backgroundWork: { count: number; runningCount?: number; heartbeatCount?: number } | null;
 }
 
 export function agentRecordFromSnapshot(agent: PaseoAgent): PaseoAgentRecord {
@@ -102,6 +123,8 @@ export function agentRecordFromSnapshot(agent: PaseoAgent): PaseoAgentRecord {
     labels: agent.labels ?? null,
     background: agent.background === true,
     status: agent.status,
+    waitingOn: agent.waitingOn ?? null,
+    backgroundWork: agent.backgroundWork ?? null,
   };
 }
 
@@ -155,7 +178,7 @@ export type GatewayApiFactory = (client: GatewayDaemonClient, signal: AbortSigna
 export interface PaseoGatewayOptions {
   paseoHome?: string;
   env?: NodeJS.ProcessEnv;
-  /** Injectable for unit tests; defaults to the public createHostClient. */
+  /** Injectable for unit tests; defaults to the public createLeanHostClient. */
   createDaemonClient?: GatewayClientFactory;
   /** Injectable for unit tests; defaults to createPaseoApi on the same client. */
   createApi?: GatewayApiFactory;
@@ -192,7 +215,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   const log = options.logger ?? console;
   const paseoHome = options.paseoHome ?? resolvePaseoHome(options.env);
   const clientFactory: GatewayClientFactory =
-    options.createDaemonClient ?? ((address, config) => createHostClient(address, config));
+    options.createDaemonClient ?? ((address, config) => createLeanHostClient(address, config));
   const apiFactory: GatewayApiFactory =
     options.createApi ?? ((client, signal) => createPaseoApi(client, { signal }));
   const retryMaxAttempts = options.observationRetry?.maxAttempts ?? OBSERVATION_MAX_INIT_ATTEMPTS;

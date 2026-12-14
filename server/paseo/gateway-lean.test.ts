@@ -1,0 +1,139 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { createPaseoGateway } from "./gateway";
+
+/**
+ * v0.6.1: the DEFAULT managed connection is the lean host client
+ * (`createLeanHostClient` from `@getpaseo/client/node/lean`): envelope-level
+ * parsing tolerates `projectId: null` responses (Paseo 0.21.4 projectless
+ * workspaces) and lowers cold-start memory. These tests prove the default
+ * factory wiring, the unchanged connect-failure/reconnect lifecycle and the
+ * normalized event stream compatibility — the injected-factory suites in
+ * gateway.test.ts keep covering the rest.
+ */
+
+const lean = vi.hoisted(() => ({
+  createLeanHostClient: vi.fn(),
+}));
+
+vi.mock("@getpaseo/client/node/lean", () => ({
+  createLeanHostClient: lean.createLeanHostClient,
+}));
+
+function makeFakeDaemon() {
+  const client = {
+    isConnected: false,
+    connect: vi.fn(async () => {
+      client.isConnected = true;
+    }),
+    close: vi.fn(async () => {
+      client.isConnected = false;
+    }),
+    deleteAgent: vi.fn(async (_agentId: string) => {}),
+    listArchivedWorkspaces: vi.fn(async () => ({ workspaces: [], hasMore: false })),
+    subscribe: vi.fn((_handler: (event: unknown) => void) => () => {}),
+  };
+  return client;
+}
+
+const SAFE_ID = "4f3c1a2e-9b7d-4c1e-8f00-123456789abc";
+const flush = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
+};
+
+let home: string;
+
+beforeEach(async () => {
+  lean.createLeanHostClient.mockReset();
+  home = await mkdtemp(path.join(tmpdir(), "paseo-gateway-lean-test-"));
+  await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
+  await writeFile(path.join(home, "local-credential"), "x".repeat(43), "utf8");
+});
+
+afterEach(async () => {
+  await rm(home, { recursive: true, force: true });
+});
+
+describe("default lean client wiring", () => {
+  test("creates the lean client with the local address and the gateway identity", async () => {
+    const daemon = makeFakeDaemon();
+    lean.createLeanHostClient.mockReturnValue(daemon);
+    const gateway = createPaseoGateway({ paseoHome: home });
+
+    await gateway.deleteAgent(SAFE_ID);
+
+    expect(lean.createLeanHostClient).toHaveBeenCalledTimes(1);
+    const [address, config] = lean.createLeanHostClient.mock.calls[0] as [string, Record<string, unknown>];
+    expect(address).toBe("127.0.0.1:7777");
+    expect(config).toMatchObject({
+      clientId: "archived-session-cleanup-gateway",
+      clientType: "cli",
+      connectTimeoutMs: 5_000,
+      reconnect: { enabled: true },
+      suppressSendErrors: true,
+    });
+    expect(typeof config.localCredential).toBe("function");
+    expect((config.localCredential as () => string | undefined)()).toBe("x".repeat(43));
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+    expect(daemon.deleteAgent).toHaveBeenCalledWith(SAFE_ID);
+
+    await gateway.dispose();
+    expect(daemon.close).toHaveBeenCalledTimes(1);
+  });
+
+  test("a failed first connect releases the lean instance; the next attempt re-creates it", async () => {
+    const failed = makeFakeDaemon();
+    failed.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const fresh = makeFakeDaemon();
+    lean.createLeanHostClient.mockReturnValueOnce(failed).mockReturnValueOnce(fresh);
+    const gateway = createPaseoGateway({ paseoHome: home });
+
+    await expect(gateway.deleteAgent(SAFE_ID)).rejects.toThrow("daemon offline");
+    expect(failed.close).toHaveBeenCalledTimes(1);
+
+    await gateway.deleteAgent(SAFE_ID);
+    expect(lean.createLeanHostClient).toHaveBeenCalledTimes(2);
+    expect(fresh.deleteAgent).toHaveBeenCalledWith(SAFE_ID);
+
+    await gateway.dispose();
+  });
+
+  test("agent_deleted on the lean client's normalized stream still drives onDeleted", async () => {
+    const daemon = makeFakeDaemon();
+    lean.createLeanHostClient.mockReturnValue(daemon);
+    const subscription = { release: vi.fn(async () => {}), subscribe: vi.fn() };
+    const api = {
+      agents: {
+        list: vi.fn(async () => ({
+          entries: [],
+          pageInfo: { hasMore: false, nextCursor: null },
+          subscription,
+        })),
+      },
+      observeEvents: vi.fn(() => ({ release: vi.fn(async () => {}), subscribe: vi.fn() })),
+      dispose: vi.fn(async () => {}),
+    };
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createApi: () => api as never,
+    });
+    const onDeleted = vi.fn();
+    const stop = gateway.startObservation({
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted,
+    });
+    await flush();
+
+    expect(daemon.subscribe).toHaveBeenCalledTimes(1);
+    const handler = daemon.subscribe.mock.calls[0]![0] as (event: unknown) => void;
+    handler({ type: "agent_deleted", agentId: "agent-x" });
+    expect(onDeleted).toHaveBeenCalledWith("agent-x");
+
+    stop();
+    await gateway.dispose();
+  });
+});

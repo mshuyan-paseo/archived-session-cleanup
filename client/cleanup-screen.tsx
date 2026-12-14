@@ -36,7 +36,7 @@ import {
 import { PLUGIN_VERSION } from "../shared/version";
 import { ArchivedList } from "./archived-list";
 import { AuditSection, type AuditSectionStyles, type HardDeleteConfirm } from "./audit-section";
-import { callInBatches, CLIENT_BATCH_SIZE } from "./batch";
+import { callInBatches, CLIENT_BATCH_SIZE, submitInBatches } from "./batch";
 
 export { CLIENT_BATCH_SIZE } from "./batch";
 
@@ -167,7 +167,10 @@ export function ArchivedCleanupScreen({
 
     void paseo.agents
       .list({
-        filter: { includeArchived: true },
+        // Aligned with the server's FULL_AGENT_FILTER: archived AND background
+        // sessions must both be observed, or a background session's archive
+        // transition would never refresh the open screen.
+        filter: { includeArchived: true, includeBackground: true, includeInternal: false },
         subscribe: {},
         signal: lifetime.signal,
       })
@@ -392,20 +395,34 @@ export function ArchivedCleanupScreen({
     [repairRpc, toast],
   );
 
+  /**
+   * Hard-delete confirmation submits the previewed targets in bounded serial
+   * batches (the repair RPC caps `confirmTargetIds` at MAX_BATCH_SIZE=200 and
+   * one shared time budget): a preview larger than one batch must never be
+   * sent as a single oversized call. All batch results are aggregated and
+   * rendered once; a mid-run failure still surfaces the batches that already
+   * applied server-side, then re-audits so the remainder stays visible.
+   */
   const confirmHardRepair = useCallback(async () => {
     if (!hardConfirm) return;
     const { category, targets } = hardConfirm;
     setRepairBusyKey(`${category}:fix`);
+    const applied: RepairResult[] = [];
     try {
-      const response = await repairRpc({
-        categories: [category],
-        dryRun: false,
-        confirmTargetIds: targets,
-      });
+      const results = await submitInBatches<RepairResult>(
+        (batch) =>
+          repairRpc({
+            categories: [category],
+            dryRun: false,
+            confirmTargetIds: batch,
+          }),
+        targets,
+        (batchResults) => applied.push(...batchResults),
+      );
       setHardConfirm(null);
-      setRepairResults(response.results);
+      setRepairResults(results);
       setRepairResultsExpanded(false);
-      const failures = response.results.filter((result) => result.status === "failed");
+      const failures = results.filter((result) => result.status === "failed");
       if (failures.length > 0) {
         toast.error(failures[0]?.error ?? "部分修复失败");
       } else {
@@ -413,6 +430,12 @@ export function ArchivedCleanupScreen({
       }
       await runAudit(true);
     } catch (error) {
+      if (applied.length > 0) {
+        setHardConfirm(null);
+        setRepairResults(applied);
+        setRepairResultsExpanded(false);
+        await runAudit(true);
+      }
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setRepairBusyKey(null);

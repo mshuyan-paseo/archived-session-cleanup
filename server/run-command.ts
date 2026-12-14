@@ -2,6 +2,8 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
+
 export interface CommandResult {
   stdout: string;
   stderr: string;
@@ -78,7 +80,10 @@ function quoteForCmd(token: string): string {
  * Injectable process primitives. The real defaults run on the host platform;
  * unit tests inject a fake spawn/kill/platform so BOTH the Windows taskkill
  * tree-kill branch and the POSIX detached-process-group branch are covered
- * without needing two real operating systems.
+ * without needing two real operating systems. When `spawn` is injected, the
+ * launcher and the Windows tree kill go through it (buildInvocation + raw
+ * taskkill) so the fakes stay in control; the DEFAULT production path instead
+ * reuses the SDK's public `spawnProcess` / `terminateProcess`.
  */
 export interface RunCommandPrimitives {
   spawn?: typeof nodeSpawn;
@@ -94,35 +99,45 @@ function codedError(code: string, message: string): Error & { code: string } {
 }
 
 export function createRunCommand(primitives: RunCommandPrimitives = {}): RunCommand {
-  const spawn = primitives.spawn ?? nodeSpawn;
+  const injectedSpawn = primitives.spawn;
   const kill = primitives.kill ?? ((pid, signal) => process.kill(pid, signal));
   const platform = primitives.platform ?? process.platform;
 
   return function runCommand(command, args, options = {}) {
     return new Promise<CommandResult>((resolve, reject) => {
-      let invocation: Invocation;
-      try {
-        invocation = buildInvocation(command, args, platform, options.env ?? process.env);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-
       const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
       const maxBuffer = options.maxBuffer ?? DEFAULT_COMMAND_MAX_BUFFER;
 
       let child: ChildProcess;
       try {
-        child = spawn(invocation.file, invocation.args, {
-          cwd: options.cwd,
-          env: options.env,
-          windowsHide: true,
-          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
-          // POSIX: lead a fresh process group so `kill(-pid)` reaches the whole
-          // tree. Windows uses taskkill /T instead (detached has other meaning).
-          detached: platform !== "win32",
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        if (injectedSpawn) {
+          // Injectable unit-test path: the fake spawn receives the explicit
+          // buildInvocation result (Windows .cmd wrapping included).
+          const invocation = buildInvocation(command, args, platform, options.env ?? process.env);
+          child = injectedSpawn(invocation.file, invocation.args, {
+            cwd: options.cwd,
+            env: options.env,
+            windowsHide: true,
+            windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+            // POSIX: lead a fresh process group so `kill(-pid)` reaches the whole
+            // tree. Windows uses taskkill /T instead (detached has other meaning).
+            detached: platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        } else {
+          // Production path: the SDK's public spawnProcess owns Windows
+          // command-script handling and argv quoting, resolves bare names on
+          // PATH (never the child cwd), and sets the
+          // NoDefaultCurrentDirectoryInExePath=1 security baseline.
+          child = spawnProcess(command, args, {
+            cwd: options.cwd,
+            env: options.env,
+            windowsHide: true,
+            // POSIX process-group leadership for the whole-tree kill below.
+            detached: platform !== "win32",
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+        }
       } catch (error) {
         reject(error);
         return;
@@ -156,24 +171,38 @@ export function createRunCommand(primitives: RunCommandPrimitives = {}): RunComm
 
       // Terminate the ENTIRE process tree, not just the direct child. A .cmd
       // shim spawns cmd.exe -> real CLI -> grandchildren; killing only cmd.exe
-      // would orphan the rest. Windows taskkill /T /F walks the tree from the
-      // spawned pid; POSIX kills the detached process group.
+      // would orphan the rest.
       const killTree = (): void => {
         const pid = child.pid;
         if (pid == null) return;
         if (platform === "win32") {
-          try {
-            const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-              windowsHide: true,
-              stdio: "ignore",
-            });
-            killer.on("error", () => {
+          if (injectedSpawn) {
+            // Unit-test path: taskkill through the injected spawn.
+            try {
+              const killer = injectedSpawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+                windowsHide: true,
+                stdio: "ignore",
+              });
+              killer.on("error", () => {
+                // Best effort: the timeout/maxBuffer error is already surfaced.
+              });
+            } catch {
+              // Best effort tree kill.
+            }
+          } else {
+            // Production: the SDK's terminateProcess walks the tree with
+            // taskkill /T /F and owns its retry semantics (a child can exit
+            // during tree enumeration).
+            void terminateProcess(child).catch(() => {
               // Best effort: the timeout/maxBuffer error is already surfaced.
             });
-          } catch {
-            // Best effort tree kill.
           }
         } else {
+          // POSIX: the SDK's terminateProcess only kills the single PID, NOT
+          // the `-pid` process group, so grandchildren behind a detached
+          // leader would survive. Keep the whole-group SIGKILL (and the
+          // leader fallback) here; `detached: true` above made the child the
+          // group leader, so -pid reaches every descendant.
           try {
             kill(-pid, "SIGKILL");
           } catch {

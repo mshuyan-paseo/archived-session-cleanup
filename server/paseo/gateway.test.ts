@@ -102,6 +102,8 @@ describe("agentRecordFromSnapshot", () => {
         labels: { "paseo.parent-agent-id": "parent-1" },
         background: true,
         runtimeInfo: { provider: "codex", sessionId: "native-a1" },
+        waitingOn: 2,
+        backgroundWork: { count: 2, runningCount: 1 },
       }),
     );
     expect(record).toEqual({
@@ -116,6 +118,8 @@ describe("agentRecordFromSnapshot", () => {
       labels: { "paseo.parent-agent-id": "parent-1" },
       background: true,
       status: "running",
+      waitingOn: 2,
+      backgroundWork: { count: 2, runningCount: 1 },
     });
   });
 
@@ -137,6 +141,8 @@ describe("agentRecordFromSnapshot", () => {
     expect(record.labels).toBeNull();
     expect(record.archivedAt).toBeNull();
     expect(record.background).toBe(false);
+    expect(record.waitingOn).toBeNull();
+    expect(record.backgroundWork).toBeNull();
   });
 });
 

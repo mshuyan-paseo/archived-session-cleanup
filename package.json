@@ -13,7 +13,8 @@
     "shared/"
   ],
   "scripts": {
-    "test": "vitest run",
+    "test": "vitest run && npm run test:ui-structure",
+    "test:ui-structure": "vitest run --config vitest.ui-structure.config.ts",
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
@@ -27,9 +28,10 @@
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.6",
-    "zod": "^4.6.7"
+    "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.21.3"
+    "@getpaseo/client": "0.21.3",
+    "@getpaseo/protocol": "0.21.3"
   }
 }
