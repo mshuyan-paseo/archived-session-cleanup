@@ -46,7 +46,9 @@ test("ui-contract: ① real archived-session-cleanup client source is U1/U3/U4/U
   expect(result.scanned.length).toBeGreaterThanOrEqual(3);
   expect(result.scanned.some((file) => file.endsWith("index.client.tsx"))).toBe(true);
   expect(result.scanned.some((file) => file.endsWith("cleanup-screen.tsx"))).toBe(true);
-  expect(result.scanned.some((file) => file.endsWith("sidebar-entry.tsx"))).toBe(true);
+  // Transitive local-module reachability (the deleted sidebar entry used to
+  // prove this): cleanup-screen imports shared/version.ts.
+  expect(result.scanned.some((file) => file.endsWith(join("shared", "version.ts")))).toBe(true);
 });
 
 test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line (v3-r3: slot attribute + literal row hint)", () => {

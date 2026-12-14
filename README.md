@@ -1,8 +1,9 @@
 # Archived session cleanup plugin
 
-This is a local Paseo plugin that adds an `归档清理` (Archive cleanup) screen, a sidebar footer
-entry and a global Command Center entry. It is intentionally separate from the Paseo application
-source so an official Paseo update does not remove the feature.
+This is a local Paseo plugin that adds an `归档清理` (Archive cleanup) screen under
+**Settings → Plugin settings** and a global Command Center entry (`Ctrl+K`). It is
+intentionally separate from the Paseo application source so an official Paseo update
+does not remove the feature.
 
 The installed copy lives in the user plugin directory. Reload it from the daemon host:
 
@@ -291,7 +292,9 @@ and `requirements.paseo` to `>=0.21.3`; compatibility tests now accept
 2026-12-14 (phase 2, sidebar footer + rename): the entry now lives at the
 sidebar BOTTOM alongside account management, matching the Paseo 0.21.x native
 layout, and every user-visible entry title is unified to 归档清理 so it never
-collides with the native footer's 已归档 view.
+collides with the native footer's 已归档 view. (Superseded the same day by the
+phase-3 entry below: the footer row was removed and the entry moved into
+Settings → Plugin settings.)
 
 - `index.client.tsx` — `addSidebarHeaderItem` → `addSidebarFooterItem` (same
   `{ id, title, Component }` contribution shape, verified against the installed
@@ -309,3 +312,24 @@ collides with the native footer's 已归档 view.
   `addSidebarHeaderItem`), the unified titles, stable ids/keywords, cleanup
   releasing every registration, and the rendered footer row label 归档清理;
   the existing sidebar structure test also asserts the new label.
+
+2026-12-14 (phase 3, settings screen + mobile 0.21.2): the persistent sidebar
+footer row is gone. The cleanup screen is now registered with
+`addSettingsScreen` (`{ id: "archived-cleanup", title: "归档清理", icon:
+"Trash2" }`), so the entry lives in **Settings → Plugin settings**, and the
+global Command Center item (`Ctrl+K`) opens that settings screen through
+`openSettings("archived-cleanup")` instead of `openScreen`.
+`client/sidebar-entry.tsx` was deleted. The screen's batch cleanup, restore and
+consistency-audit behavior is unchanged.
+
+- `requirements.paseo` relaxed from `>=0.21.3` to `>=0.21.2` so the 0.21.2
+  mobile app loads the plugin again. Compatibility tests now accept
+  0.21.2/0.21.3/0.21.4/1.0.0 and reject 0.21.1 and older. The host-compile gate
+  still runs against the installed 0.21.3 desktop host.
+- Tests: `tests/ui-structure/settings-entry.structure.test.tsx` proves
+  contribute() registers only `addSettingsScreen` (strictly never
+  `addSidebarHeaderItem` / `addSidebarFooterItem` / `addScreen`), the Command
+  Center calls `openSettings("archived-cleanup")` (never `openScreen`), the
+  cleanup removes the command before the settings screen, and the registered
+  component renders cleanly with the settings-page `PluginSurfaceProps`
+  contract.

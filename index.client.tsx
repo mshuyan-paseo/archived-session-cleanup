@@ -1,34 +1,29 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 
 import { ArchivedCleanupScreen } from "./client/cleanup-screen";
-import { ArchivedCleanupSidebarItem } from "./client/sidebar-entry";
 
 export default function contribute(client: PluginClientContext) {
-  client.addScreen({
+  // Phase 3 (2026-12-14): the entry lives in Settings → Plugin settings instead
+  // of a persistent sidebar row. The Command Center item stays as the direct
+  // Ctrl+K shortcut into the same settings screen.
+  const removeSettings = client.addSettingsScreen({
     id: "archived-cleanup",
     title: "归档清理",
+    icon: "Trash2",
     Component: ArchivedCleanupScreen,
   });
-  // Phase 2 (2026-12-14): the entry lives at the sidebar FOOTER alongside
-  // account management, matching the Paseo 0.21.x native layout; the title is
-  // "归档清理" so it never collides with the native footer's "已归档" view.
-  client.addSidebarFooterItem({
-    id: "archived-cleanup",
-    title: "归档清理",
-    Component: ArchivedCleanupSidebarItem,
-  });
-  client.addCommandCenterItem({
+  const removeCommand = client.addCommandCenterItem({
     id: "open-archived-cleanup",
     title: "归档清理",
     icon: "Trash2",
     keywords: ["archive", "delete", "cleanup", "session"],
     context: "global",
-    onSelect({ openScreen }) {
-      openScreen({ screenId: "archived-cleanup" });
+    onSelect({ openSettings }) {
+      openSettings("archived-cleanup");
     },
   });
-
-  // Visibility governance is owned by remote-workspaces-sidebar (v0.4.0+);
-  // this plugin only contributes the archive screen, sidebar item and command.
-  return () => {};
+  return () => {
+    removeCommand();
+    removeSettings();
+  };
 }

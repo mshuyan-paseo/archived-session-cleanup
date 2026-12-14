@@ -13,8 +13,9 @@
  *
  * Coverage (client/cleanup-screen.tsx): loading / empty / full / error /
  * repair-results collapse+expand / busy-disabled (cleanup + hard-delete) /
- * compact / budget-truncation remainder. client/sidebar-entry.tsx uses no
- * settings components (SidebarRow only) and is rendered once for completeness.
+ * compact / budget-truncation remainder. The settings-screen registration and
+ * the settings-container render path are covered by
+ * settings-entry.structure.test.tsx.
  */
 import { act } from "react-test-renderer";
 import { createElement as h } from "react";
@@ -27,7 +28,6 @@ import {
 } from "../../scripts/ui-structure/structure-check";
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { ArchivedCleanupScreen } from "../../client/cleanup-screen";
-import { ArchivedCleanupSidebarItem } from "../../client/sidebar-entry";
 import {
   cleanupArchivedSessions,
   consistencyAuditRpc,
@@ -426,20 +426,5 @@ test("compact layout: full scenario structure clean on a phone-sized layout", as
   });
   assertCleanStructure(renderer.toJSON());
   expect(detailRowCount(renderer)).toBe(10);
-  await unmountStructure(renderer);
-});
-
-test("sidebar entry renders clean (SidebarRow only, no settings components)", async () => {
-  const renderer = await renderStructure(
-    h(ArchivedCleanupSidebarItem, {
-      currentScreen: { screenId: "archived-cleanup" },
-      openScreen: () => {},
-    } as any),
-  );
-  const result = assertCleanStructure(renderer.toJSON());
-  expect(result.stats.cards).toBe(0);
-  expect(result.stats.rows).toBe(0);
-  // Phase 2: the footer entry is named 归档清理 (never the native 已归档).
-  expect(renderer.root.findByProps({ label: "归档清理" }).props.id).toBe("archived-cleanup");
   await unmountStructure(renderer);
 });
