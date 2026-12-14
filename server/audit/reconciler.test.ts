@@ -7,13 +7,16 @@ import type { PaseoApi } from "@getpaseo/client";
 
 import type { EphemeralOrphanItem } from "../../shared/contracts";
 import type { AdapterDependencies, EphemeralScanContext, NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
-import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
+import type {
+  PaseoAgentRecord,
+  PaseoGateway,
+  WorkspaceMembershipStatus,
+} from "../paseo/gateway";
 import { createArchiveGuard, type SafeArchiveOutcome } from "../safety/archive-guard";
 import type {
   PendingNativeCleanupItem,
   PendingNativeCleanupStore,
 } from "../state/pending-native-cleanup-store";
-import type { PaseoWorkspaceRecord } from "../storage";
 import {
   isNativeSessionSharedWithLiveAgents,
   runConsistencyAudit,
@@ -29,7 +32,7 @@ type DeleteNativeMock = Mock<
 
 let home: string;
 let agents: PaseoAgentRecord[];
-let workspaces: PaseoWorkspaceRecord[];
+let workspaceStatuses: Map<string, WorkspaceMembershipStatus>;
 let ephemeralItems: EphemeralOrphanItem[];
 let scanWarnings: string[];
 let archiveAgent: Mock<(agentId: string) => Promise<SafeArchiveOutcome>>;
@@ -117,10 +120,13 @@ async function readAuditEntries(): Promise<Array<Record<string, unknown>>> {
 beforeEach(async () => {
   home = await mkdtemp(path.join(tmpdir(), "paseo-audit-test-"));
   agents = [];
-  workspaces = [
-    { workspaceId: "ws-live", archivedAt: null, background: false, metadata: null },
-    { workspaceId: "ws-archived", archivedAt: "2026-11-01T00:00:00.000Z", background: false, metadata: null },
-  ];
+  // W3: official workspace membership fixture (gateway.resolveWorkspaceStatuses).
+  // Ids absent from the map resolve to `missing`, mirroring a successful
+  // archive query that confirmed no record.
+  workspaceStatuses = new Map<string, WorkspaceMembershipStatus>([
+    ["ws-live", "active"],
+    ["ws-archived", "archived"],
+  ]);
   ephemeralItems = [];
   scanWarnings = [];
   archiveAgent = vi.fn(async (agentId: string) => {
@@ -136,6 +142,11 @@ beforeEach(async () => {
   gateway = {
     listAgents: vi.fn(async () => agents),
     reloadAgent: vi.fn(),
+    resolveWorkspaceStatuses: vi.fn(async (_paseo: PaseoApi, ids: readonly string[]) => {
+      const statuses = new Map<string, WorkspaceMembershipStatus>();
+      for (const id of ids) statuses.set(id, workspaceStatuses.get(id) ?? "missing");
+      return { statuses, warnings: [] as string[] };
+    }),
     deleteAgent: vi.fn(),
     restoreWorkspace: vi.fn(),
     startObservation: vi.fn(() => () => {}),
@@ -174,11 +185,6 @@ beforeEach(async () => {
     } as unknown as PaseoApi,
     gateway,
     pendingStore,
-    readWorkspaceRecordsWithDiagnostics: async () => ({
-      records: workspaces,
-      fileMissing: false,
-      readError: null,
-    }),
     adapters,
     getAdapter: (provider) => adapters.find((adapter) => adapter.matches(provider)) ?? null,
     paseoHome: home,
@@ -269,26 +275,79 @@ describe("runConsistencyAudit", () => {
     expect(report.warnings).toEqual(scanWarnings);
   });
 
-  test("workspace read failures and missing files surface as warnings", async () => {
-    const failing = await runConsistencyAudit({
-      ...deps,
-      readWorkspaceRecordsWithDiagnostics: async () => ({
-        records: [],
-        fileMissing: false,
-        readError: "EACCES",
-      }),
-    });
-    expect(failing.warnings.some((warning) => warning.includes("workspaces.json read failed"))).toBe(true);
+  test("W3: membership resolution receives only unique non-archived workspace ids", async () => {
+    agents.push(
+      record("orphan-a", { workspaceId: "ws-archived" }),
+      record("orphan-b", { workspaceId: "ws-archived" }),
+      record("healthy", { workspaceId: "ws-live" }),
+      record("archived-session", { workspaceId: "ws-gone", archivedAt: "2026-11-05T00:00:00.000Z" }),
+      record("workspace-less", { workspaceId: null }),
+    );
+    const report = await runConsistencyAudit(deps);
+    expect(gateway.resolveWorkspaceStatuses).toHaveBeenCalledTimes(1);
+    expect((gateway.resolveWorkspaceStatuses as ReturnType<typeof vi.fn>).mock.calls[0]![1]).toEqual([
+      "ws-archived",
+      "ws-live",
+    ]);
+    expect(report.warnings).toEqual([]);
+  });
 
-    const missing = await runConsistencyAudit({
-      ...deps,
-      readWorkspaceRecordsWithDiagnostics: async () => ({
-        records: [],
-        fileMissing: true,
-        readError: null,
-      }),
+  test("W3: an unknown workspace membership surfaces a warning and never an orphan", async () => {
+    agents.push(record("orphan-unknown", { workspaceId: "ws-gone" }));
+    (gateway.resolveWorkspaceStatuses as ReturnType<typeof vi.fn>).mockResolvedValue({
+      statuses: new Map<string, WorkspaceMembershipStatus>([["ws-gone", "unknown"]]),
+      warnings: ["archived workspace query failed for ws-gone: daemon offline; membership unknown (not repairable)"],
     });
-    expect(missing.warnings.some((warning) => warning.includes("workspaces.json missing"))).toBe(true);
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.orphanWorkspaceAgents).toBe(0);
+    expect(report.orphanWorkspaceAgents).toEqual([]);
+    expect(report.warnings.some((warning) => warning.includes("archived workspace query failed"))).toBe(true);
+  });
+
+  test("W3: a failed active workspace list withholds ALL workspace orphans (fail-safe)", async () => {
+    agents.push(
+      record("orphan-archived-ws", { workspaceId: "ws-archived" }),
+      record("orphan-missing-ws", { workspaceId: "ws-gone" }),
+    );
+    (gateway.resolveWorkspaceStatuses as ReturnType<typeof vi.fn>).mockResolvedValue({
+      statuses: new Map<string, WorkspaceMembershipStatus>([
+        ["ws-archived", "unknown"],
+        ["ws-gone", "unknown"],
+      ]),
+      warnings: ["workspace list failed: daemon offline; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)"],
+    });
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.orphanWorkspaceAgents).toBe(0);
+    expect(report.warnings.some((warning) => warning.includes("workspace list failed"))).toBe(true);
+  });
+
+  test("W3: an unexpected resolver failure is caught and never fabricates missing workspaces", async () => {
+    agents.push(record("orphan-1", { workspaceId: "ws-gone" }));
+    (gateway.resolveWorkspaceStatuses as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("gateway exploded"),
+    );
+    const report = await runConsistencyAudit(deps);
+    expect(report.counts.orphanWorkspaceAgents).toBe(0);
+    expect(report.warnings.some((warning) => warning.includes("workspace membership resolution failed"))).toBe(true);
+  });
+
+  test("W3: unknown memberships are neither previewed nor repaired", async () => {
+    agents.push(record("orphan-unknown", { workspaceId: "ws-gone" }));
+    (gateway.resolveWorkspaceStatuses as ReturnType<typeof vi.fn>).mockResolvedValue({
+      statuses: new Map<string, WorkspaceMembershipStatus>([["ws-gone", "unknown"]]),
+      warnings: ["archived workspace query failed for ws-gone: timeout; membership unknown (not repairable)"],
+    });
+    const preview = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: true },
+      deps,
+    );
+    expect(preview.results).toEqual([]);
+    const repair = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      deps,
+    );
+    expect(repair.results).toEqual([]);
+    expect(archiveAgent).not.toHaveBeenCalled();
   });
 
   test("a failed live agent list degrades loudly instead of faking emptiness", async () => {

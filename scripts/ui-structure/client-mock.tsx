@@ -3,6 +3,8 @@
  *
  * PROVENANCE: export surface = the 30 runtime value exports of @getpaseo/plugin@0.20.3
  * dist/client/index.d.ts (verified by alignment-guard.mjs against the installed SDK).
+ * 0.21.3 upgrade (W3): re-verified against the installed 0.21.3 SDK — still exactly
+ * these 30 runtime value exports, no additions or removals.
  * Shapes follow the SDK .d.ts contracts; host-runtime-dependent behavior is either
  * documented-minimal (empty collections, null snapshots, loading states) or recorded
  * and explicitly rejected with injection guidance — never a fabricated success.

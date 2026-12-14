@@ -9,7 +9,7 @@ export function ArchivedCleanupSidebarItem({
     <SidebarRow
       id="archived-cleanup"
       icon="Trash2"
-      label="已归档"
+      label="归档清理"
       active={currentScreen?.screenId === "archived-cleanup"}
       onPress={() => openScreen({ screenId: "archived-cleanup" })}
     />

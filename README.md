@@ -1,8 +1,8 @@
 # Archived session cleanup plugin
 
-This is a local Paseo plugin that adds an `Archived cleanup` screen and a global Command Center
-entry. It is intentionally separate from the Paseo application source so an official Paseo update
-does not remove the feature.
+This is a local Paseo plugin that adds an `归档清理` (Archive cleanup) screen, a sidebar footer
+entry and a global Command Center entry. It is intentionally separate from the Paseo application
+source so an official Paseo update does not remove the feature.
 
 The installed copy lives in the user plugin directory. Reload it from the daemon host:
 
@@ -129,6 +129,8 @@ v0.3.0 release (see the requirement-tightening entry below). Current boundaries:
   `WorkspaceDescriptorPayload` does not return archived workspaces yet, and
   the audit must distinguish `workspace_archived` from `workspace_missing`).
   Zero direct reads of `.paseo/agents/` remain anywhere in the source.
+  (Superseded on 2026-12-14 by the W3 entry below: the workspace projection
+  was removed once Paseo 0.21.3 exposed official archived-workspace queries.)
 - `server/safety/archive-guard.ts` — manual-repair-only archive safety for the
   audit panel's `orphanWorkspaceAgents` fix. Fail-closed: in-flight reentrancy
   protection, live target status via `ref.refresh()` (throw/empty refuses),
@@ -256,3 +258,54 @@ outcome (repaired/skipped/failed) to `audit-log.jsonl` with the source
 `consistency_repair`, the session id, the native session id, the workspace id,
 the timestamp and the result, without changing the repair decision logic; dry
 runs and calls without an archive API still write nothing.
+
+2026-12-14 (W3, Paseo 0.21.3 upgrade): removed the LAST direct read of Paseo
+private storage — the read-only `projects/workspaces.json` projection. The SDK
+moved to `@getpaseo/plugin@0.21.3` / `@getpaseo/client@0.21.3` (zod `^4.6.7`)
+and `requirements.paseo` to `>=0.21.3`; compatibility tests now accept
+0.21.3/0.21.4/1.0.0 and reject 0.21.2 and older.
+
+- `server/paseo/gateway.ts` gained `resolveWorkspaceStatuses(paseo, ids)`:
+  active membership comes from a complete pagination of the official
+  `paseo.workspaces.list` (`includeBackground: true` top level AND filter, so
+  background workspaces are never mistaken for missing); every remaining
+  unique id is probed through the SAME managed connection's official
+  `DaemonClient.listArchivedWorkspaces({ workspaceId, limit: 1,
+  includeBackground: true })` with an exact `workspaceId` match. Fail-safe by
+  construction: a failed active list marks ALL requested ids `unknown`, a
+  failed per-id probe marks only that id `unknown` — neither is ever reported
+  as `missing`. Unsafe ids and pagination stalls also degrade to `unknown`.
+- `server/audit/reconciler.ts` resolves only the unique workspace ids
+  referenced by non-archived agents through that gateway method; `active` and
+  `unknown` memberships never produce orphans, and an unexpected resolver
+  failure withholds all workspace orphans with a warning. The
+  `readWorkspaceRecordsWithDiagnostics` dependency override is gone.
+- `server/storage.ts` keeps only `resolvePaseoHome` (plugin-owned queue/audit
+  paths and local daemon discovery still need it); the workspace record
+  interfaces and readers were deleted. No source or test reads
+  `projects/workspaces.json` anymore.
+- The sidebar entry, screen title and Command Center item are unchanged.
+  (Superseded later the same day by the phase-2 entry below: the entry moved
+  to the sidebar footer and was renamed 归档清理.)
+
+2026-12-14 (phase 2, sidebar footer + rename): the entry now lives at the
+sidebar BOTTOM alongside account management, matching the Paseo 0.21.x native
+layout, and every user-visible entry title is unified to 归档清理 so it never
+collides with the native footer's 已归档 view.
+
+- `index.client.tsx` — `addSidebarHeaderItem` → `addSidebarFooterItem` (same
+  `{ id, title, Component }` contribution shape, verified against the installed
+  0.21.3 `dist/client/contracts.d.ts:293-294`); `addScreen`, the footer item and
+  `addCommandCenterItem` titles are all 归档清理. The ids `archived-cleanup` /
+  `open-archived-cleanup` and the Command Center keywords are unchanged, so
+  external references and existing contracts stay intact.
+- `client/sidebar-entry.tsx` — `SidebarRow label` 已归档 → 归档清理 (id, icon,
+  active detection and openScreen target unchanged).
+- The cleanup screen's internal session-list section heading 已归档会话 stays
+  as-is: it names the listed content, not the entry, and does not collide with
+  the native view. Loading/empty/toast/accessibility copy is likewise unchanged.
+- Tests: new `tests/ui-structure/sidebar-footer.structure.test.tsx` proves
+  contribute() registers through `addSidebarFooterItem` (never
+  `addSidebarHeaderItem`), the unified titles, stable ids/keywords, cleanup
+  releasing every registration, and the rendered footer row label 归档清理;
+  the existing sidebar structure test also asserts the new label.

@@ -6,6 +6,8 @@
  * surface is exactly the 9 runtime value exports of dist/index.d.ts; `definePlugin`
  * (present in earlier drafts) does NOT exist in SDK 0.20.3 and was removed.
  * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
+ * 0.21.3 upgrade (W3): export surface re-verified against the installed SDK — unchanged
+ * (still exactly the 9 runtime value exports); behavior provenance above carries over.
  */
 import { z } from "zod";
 

@@ -10,10 +10,13 @@
  *    record was deleted externally.
  *
  * Audit and repair share ONE real-time snapshot collection
- * (`gateway.listAgents(paseo)` + read-only `projects/workspaces.json` +
- * `pendingStore.list()` + cross-host parent verification), so dry-run previews
- * and executions never diverge. Adapter scan warnings and outer catch warnings
- * are merged into the report.
+ * (`gateway.listAgents(paseo)` + official workspace membership resolution
+ * (`gateway.resolveWorkspaceStatuses`: paginated `paseo.workspaces.list` +
+ * managed-connection `listArchivedWorkspaces`) + `pendingStore.list()` +
+ * cross-host parent verification), so dry-run previews and executions never
+ * diverge. Adapter scan warnings and outer catch warnings are merged into the
+ * report. Workspace membership is fail-safe: an unverified workspace is never
+ * reported as `workspace_missing` and never becomes a repair target.
  *
  * Shared-native protection keeps its full 3-layer defense:
  *   layer 1 — session-observer refuses to enqueue shared sessions;
@@ -43,15 +46,15 @@ import {
 import { createClaudeProjectsIndex } from "../adapters/claude";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
-import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
+import type {
+  PaseoAgentRecord,
+  PaseoGateway,
+  WorkspaceMembershipStatus,
+} from "../paseo/gateway";
 import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
-import {
-  readWorkspaceRecordsWithDiagnostics,
-  resolvePaseoHome,
-  type WorkspaceRecordsDiagnostics,
-} from "../storage";
+import { resolvePaseoHome } from "../storage";
 import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
 import {
   collectCrossHostOrphanChildren,
@@ -63,8 +66,6 @@ export interface AuditDependencies {
   paseo: PaseoApi;
   gateway: PaseoGateway;
   pendingStore: PendingNativeCleanupStore;
-  /** Read-only workspace projection override for tests. */
-  readWorkspaceRecordsWithDiagnostics?: (home?: string) => Promise<WorkspaceRecordsDiagnostics>;
   getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
   adapters?: readonly ProviderLifecycleAdapter[];
   paseoHome?: string;
@@ -197,7 +198,6 @@ interface ConsistencySnapshot {
 async function collectConsistencySnapshot(
   dependencies: AuditDependencies,
 ): Promise<ConsistencySnapshot> {
-  const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const adapters = dependencies.adapters ?? allAdapters;
   const now = dependencies.now ?? (() => new Date());
@@ -214,41 +214,45 @@ async function collectConsistencySnapshot(
     );
   }
 
-  const readWorkspaceDiag =
-    dependencies.readWorkspaceRecordsWithDiagnostics ?? readWorkspaceRecordsWithDiagnostics;
-  const workspaceDiagnostics = await readWorkspaceDiag(paseoHome);
-  if (workspaceDiagnostics.readError) {
-    warnings.push(`workspaces.json read failed: ${workspaceDiagnostics.readError}`);
-  } else if (workspaceDiagnostics.fileMissing) {
+  // W3: official workspace membership replaces the former read-only
+  // `projects/workspaces.json` projection. Only the UNIQUE workspace ids
+  // referenced by non-archived agents are resolved; `active` and `unknown`
+  // memberships never produce orphans (unknown already carries a warning).
+  const referencedWorkspaceIds = [
+    ...new Set(
+      agents
+        .filter((agent) => !agent.archivedAt && agent.workspaceId)
+        .map((agent) => agent.workspaceId as string),
+    ),
+  ];
+  let workspaceStatuses = new Map<string, WorkspaceMembershipStatus>();
+  try {
+    const resolution = await dependencies.gateway.resolveWorkspaceStatuses(
+      dependencies.paseo,
+      referencedWorkspaceIds,
+    );
+    workspaceStatuses = resolution.statuses;
+    warnings.push(...resolution.warnings);
+  } catch (error) {
+    // Defensive fail-safe: even an unexpected resolver failure must withhold
+    // workspace orphans instead of misclassifying them as missing.
     warnings.push(
-      `workspaces.json missing under ${paseoHome}; workspace membership cannot be verified`,
+      `workspace membership resolution failed: ${errorMessage(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
     );
   }
-  const workspaceById = new Map(
-    workspaceDiagnostics.records.map((workspace) => [workspace.workspaceId, workspace]),
-  );
 
   const orphanWorkspaceAgents: ConsistencyAuditReport["orphanWorkspaceAgents"] = [];
   for (const agent of agents) {
     if (agent.archivedAt || !agent.workspaceId) continue;
-    const workspace = workspaceById.get(agent.workspaceId);
-    if (!workspace) {
-      orphanWorkspaceAgents.push({
-        agentId: agent.id,
-        provider: agent.provider,
-        title: agent.title ?? null,
-        workspaceId: agent.workspaceId,
-        reason: "workspace_missing",
-      });
-    } else if (workspace.archivedAt) {
-      orphanWorkspaceAgents.push({
-        agentId: agent.id,
-        provider: agent.provider,
-        title: agent.title ?? null,
-        workspaceId: agent.workspaceId,
-        reason: "workspace_archived",
-      });
-    }
+    const status = workspaceStatuses.get(agent.workspaceId);
+    if (status !== "archived" && status !== "missing") continue;
+    orphanWorkspaceAgents.push({
+      agentId: agent.id,
+      provider: agent.provider,
+      title: agent.title ?? null,
+      workspaceId: agent.workspaceId,
+      reason: status === "archived" ? "workspace_archived" : "workspace_missing",
+    });
   }
 
   // Task K: cross-host orphan children. Classification is read-only and

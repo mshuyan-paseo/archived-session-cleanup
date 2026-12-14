@@ -18,7 +18,7 @@
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.20.3",
+    "@getpaseo/plugin": "0.21.3",
     "@types/node": "^24.19.4",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
@@ -27,9 +27,9 @@
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.6",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.20.3"
+    "@getpaseo/client": "0.21.3"
   }
 }

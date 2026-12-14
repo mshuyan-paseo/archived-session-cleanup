@@ -439,5 +439,7 @@ test("sidebar entry renders clean (SidebarRow only, no settings components)", as
   const result = assertCleanStructure(renderer.toJSON());
   expect(result.stats.cards).toBe(0);
   expect(result.stats.rows).toBe(0);
+  // Phase 2: the footer entry is named 归档清理 (never the native 已归档).
+  expect(renderer.root.findByProps({ label: "归档清理" }).props.id).toBe("archived-cleanup");
   await unmountStructure(renderer);
 });

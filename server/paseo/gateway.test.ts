@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
 
 import {
   agentRecordFromSnapshot,
@@ -91,6 +91,16 @@ function makeFakeDaemon() {
       client.isConnected = false;
     }),
     deleteAgent: vi.fn(async (_agentId: string) => {}),
+    listArchivedWorkspaces: vi.fn(
+      async (_options: {
+        limit: number;
+        workspaceId?: string;
+        includeBackground?: boolean;
+      }): Promise<{ workspaces: Array<Record<string, unknown>>; hasMore: boolean }> => ({
+        workspaces: [],
+        hasMore: false,
+      }),
+    ),
     inspectWorkspaceRecovery: vi.fn(
       async (_workspaceId: string): Promise<Record<string, unknown>> => RECOVERABLE_UNARCHIVE,
     ),
@@ -893,5 +903,263 @@ describe("getBackgroundApi (task K)", () => {
     const recovered = await gateway.getBackgroundApi();
     expect(recovered).toBe(api);
     await gateway.dispose();
+  });
+});
+
+describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
+  function workspaceDescriptor(id: string, overrides: Record<string, unknown> = {}): PaseoWorkspace {
+    return { id, background: false, ...overrides } as unknown as PaseoWorkspace;
+  }
+
+  function workspaceListResult(
+    entries: PaseoWorkspace[],
+    pageInfo: { hasMore: boolean; nextCursor: string | null },
+  ) {
+    return {
+      requestId: "req-ws",
+      subscriptionId: null,
+      entries,
+      pageInfo: { prevCursor: null, ...pageInfo },
+    };
+  }
+
+  function archivedWorkspaceRow(workspaceId: string) {
+    return {
+      workspaceId,
+      projectId: "proj-1",
+      projectName: "Project 1",
+      name: workspaceId,
+      branch: null,
+      archivedAt: "2026-11-01T00:00:00.000Z",
+      agents: [],
+    };
+  }
+
+  type WorkspaceListOptions = {
+    includeBackground?: boolean;
+    filter?: Record<string, unknown>;
+    page?: { limit: number; cursor?: string };
+  };
+
+  function makeMembershipGateway(
+    list: ReturnType<typeof vi.fn>,
+    daemon: ReturnType<typeof makeFakeDaemon>,
+  ) {
+    const paseo = { workspaces: { list } } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+    });
+    return { paseo, gateway };
+  }
+
+  test("active workspaces across pages (background included) are never orphans", async () => {
+    const pages = [
+      workspaceListResult([workspaceDescriptor("ws-a")], { hasMore: true, nextCursor: "c1" }),
+      workspaceListResult([workspaceDescriptor("ws-bg", { background: true })], {
+        hasMore: false,
+        nextCursor: null,
+      }),
+    ];
+    const list = vi.fn(async (_options?: WorkspaceListOptions) => pages.shift()!);
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-a", "ws-bg"]);
+
+    expect([...resolution.statuses.entries()]).toEqual([
+      ["ws-a", "active"],
+      ["ws-bg", "active"],
+    ]);
+    expect(resolution.warnings).toEqual([]);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list.mock.calls[0]![0]).toMatchObject({
+      includeBackground: true,
+      filter: { includeBackground: true, includeInternal: false },
+      page: { limit: 200 },
+    });
+    expect(list.mock.calls[1]![0]!.page).toEqual({ limit: 200, cursor: "c1" });
+    // Active membership needs no managed connection and no archive probe.
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("an exact archive hit is archived; a successful empty query is missing", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    daemon.listArchivedWorkspaces.mockImplementation(
+      async (options: { workspaceId?: string }) =>
+        options.workspaceId === "ws-archived"
+          ? { workspaces: [archivedWorkspaceRow("ws-archived")], hasMore: false }
+          : { workspaces: [], hasMore: false },
+    );
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-archived", "ws-gone"]);
+
+    expect(resolution.statuses.get("ws-archived")).toBe("archived");
+    expect(resolution.statuses.get("ws-gone")).toBe("missing");
+    expect(resolution.warnings).toEqual([]);
+    expect(daemon.listArchivedWorkspaces).toHaveBeenCalledTimes(2);
+    expect(daemon.listArchivedWorkspaces.mock.calls[0]![0]).toEqual({
+      workspaceId: "ws-archived",
+      limit: 1,
+      includeBackground: true,
+    });
+    expect(daemon.listArchivedWorkspaces.mock.calls[1]![0]).toEqual({
+      workspaceId: "ws-gone",
+      limit: 1,
+      includeBackground: true,
+    });
+    // Both probes share ONE managed connection.
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+  });
+
+  test("a non-matching archive row never passes as an exact hit", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    daemon.listArchivedWorkspaces.mockResolvedValue({
+      workspaces: [archivedWorkspaceRow("ws-other")],
+      hasMore: false,
+    });
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-gone"]);
+
+    expect(resolution.statuses.get("ws-gone")).toBe("missing");
+    expect(resolution.warnings).toEqual([]);
+    await gateway.dispose();
+  });
+
+  test("a failed active list marks ALL ids unknown and never probes archives", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) => {
+      throw new Error("daemon offline");
+    });
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-a", "ws-b"]);
+
+    expect(resolution.statuses.get("ws-a")).toBe("unknown");
+    expect(resolution.statuses.get("ws-b")).toBe("unknown");
+    expect(resolution.warnings.some((warning) => warning.includes("workspace list failed"))).toBe(true);
+    expect(resolution.warnings.some((warning) => warning.includes("daemon offline"))).toBe(true);
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("a failing archive probe marks only that id unknown; the rest stay classified", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    daemon.listArchivedWorkspaces.mockImplementation(async (options: { workspaceId?: string }) => {
+      if (options.workspaceId === "ws-broken") throw new Error("rpc timeout");
+      if (options.workspaceId === "ws-archived") {
+        return { workspaces: [archivedWorkspaceRow("ws-archived")], hasMore: false };
+      }
+      return { workspaces: [], hasMore: false };
+    });
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, [
+      "ws-archived",
+      "ws-broken",
+      "ws-gone",
+    ]);
+
+    expect(resolution.statuses.get("ws-archived")).toBe("archived");
+    expect(resolution.statuses.get("ws-broken")).toBe("unknown");
+    expect(resolution.statuses.get("ws-gone")).toBe("missing");
+    expect(resolution.warnings).toHaveLength(1);
+    expect(resolution.warnings[0]).toContain("archived workspace query failed for ws-broken");
+    expect(resolution.warnings[0]).toContain("rpc timeout");
+    await gateway.dispose();
+  });
+
+  test("an empty id list performs no queries at all", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, []);
+
+    expect(resolution.statuses.size).toBe(0);
+    expect(resolution.warnings).toEqual([]);
+    expect(list).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("duplicate ids are deduplicated into one probe", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-gone", "ws-gone"]);
+
+    expect(resolution.statuses.size).toBe(1);
+    expect(resolution.statuses.get("ws-gone")).toBe("missing");
+    expect(daemon.listArchivedWorkspaces).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+  });
+
+  test("an unsafe workspace id becomes unknown without any RPC", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["../evil"]);
+
+    expect(resolution.statuses.get("../evil")).toBe("unknown");
+    expect(resolution.warnings.some((warning) => /unsafe/.test(warning))).toBe(true);
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("stalled workspace pagination fails safe to unknown instead of looping", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([workspaceDescriptor("ws-a")], { hasMore: true, nextCursor: "same" }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-a", "ws-b"]);
+
+    expect(resolution.statuses.get("ws-a")).toBe("unknown");
+    expect(resolution.statuses.get("ws-b")).toBe("unknown");
+    expect(resolution.warnings.some((warning) => warning.includes("stalled"))).toBe(true);
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("a disposed gateway fails closed to unknown for archive probes", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([workspaceDescriptor("ws-active")], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+    await gateway.dispose();
+
+    const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-active", "ws-gone"]);
+
+    expect(resolution.statuses.get("ws-active")).toBe("active");
+    expect(resolution.statuses.get("ws-gone")).toBe("unknown");
+    expect(resolution.warnings.some((warning) => warning.includes("disposed"))).toBe(true);
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
   });
 });

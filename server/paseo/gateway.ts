@@ -15,6 +15,14 @@
  *    They share ONE managed local `DaemonClient` connection (lazy connect with
  *    concurrent-connect dedup, transport auto-reconnect, single client id
  *    "archived-session-cleanup-gateway"), released by `dispose()`.
+ *  - `resolveWorkspaceStatuses` (W3, Paseo 0.21.3+) replaces the former
+ *    read-only `projects/workspaces.json` projection: active membership comes
+ *    from a fully paginated official `paseo.workspaces.list` (background
+ *    workspaces included), and every remaining id is probed through the SAME
+ *    managed connection's official `DaemonClient.listArchivedWorkspaces`.
+ *    Fail-safe by construction: a failed active list marks ALL requested ids
+ *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
+ *    neither is ever reported as `missing`.
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
  *    `status.server_info`, dispatching snapshots, upserts and deletion events.
@@ -29,9 +37,11 @@ import {
   type PaseoAgent,
   type PaseoAgentListResult,
   type PaseoApi,
+  type PaseoWorkspaceListResult,
 } from "@getpaseo/client";
 import { createHostClient } from "@getpaseo/client/node";
 
+import { errorMessage } from "../adapters/util";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
@@ -43,6 +53,22 @@ type DaemonEventHandler = Parameters<GatewayDaemonClient["subscribe"]>[0];
 export type GatewayDaemonEvent = Parameters<DaemonEventHandler>[0];
 
 export type PaseoAgentStatus = PaseoAgent["status"];
+
+/**
+ * Official workspace membership classification (W3):
+ *  - `active`   — present in the fully paginated `paseo.workspaces.list`;
+ *  - `archived` — an exact `workspaceId` match in `listArchivedWorkspaces`;
+ *  - `missing`  — the archive query SUCCEEDED and confirmed no such record;
+ *  - `unknown`  — a query failed; never repairable, never reported as missing.
+ */
+export type WorkspaceMembershipStatus = "active" | "archived" | "missing" | "unknown";
+
+export interface WorkspaceStatusResolution {
+  /** One entry per requested (deduplicated) workspace id. */
+  statuses: Map<string, WorkspaceMembershipStatus>;
+  /** Fail-safe diagnostics for every degraded query; empty on full success. */
+  warnings: string[];
+}
 
 /**
  * Unified agent record: every field `ArchivedAgentRecord` consumers need,
@@ -156,6 +182,19 @@ export interface PaseoGateway {
    * same workspace concurrently is also treated as success.
    */
   restoreWorkspace(workspaceId: string): Promise<void>;
+  /**
+   * W3: official workspace membership check for the audit. Active ids come
+   * from a complete pagination of `paseo.workspaces.list` (background included,
+   * so a background workspace is never mistaken for missing); every other id
+   * is probed via the managed connection's `listArchivedWorkspaces`
+   * (`{ workspaceId, limit: 1, includeBackground: true }`, exact id match).
+   * Never throws: a failed active list marks ALL ids `unknown` (with a
+   * warning), a failed per-id probe marks only that id `unknown`.
+   */
+  resolveWorkspaceStatuses(
+    paseo: PaseoApi,
+    workspaceIds: readonly string[],
+  ): Promise<WorkspaceStatusResolution>;
   /** Long-lived observation on the same managed connection; returns stop(). */
   startObservation(callbacks: GatewayObservationCallbacks): () => void;
   /**
@@ -252,6 +291,82 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     const ref = paseo.agents.ref(assertSafeId(agentId, "Paseo agent"));
     const result = await ref.reload();
     return result?.agent ? agentRecordFromSnapshot(result.agent) : null;
+  }
+
+  /**
+   * Complete active-workspace id set through the official plugin-context API.
+   * `includeBackground: true` (top level AND filter) keeps background
+   * workspaces in the membership set; the same pagination guards as
+   * `listAgents` apply (stalled cursor / runaway page count throw).
+   */
+  async function listActiveWorkspaceIds(paseo: PaseoApi): Promise<Set<string>> {
+    const ids = new Set<string>();
+    let cursor: string | null = null;
+    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+      const result: PaseoWorkspaceListResult = await paseo.workspaces.list({
+        includeBackground: true,
+        filter: { includeBackground: true, includeInternal: false },
+        page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+      });
+      for (const workspace of result.entries) ids.add(workspace.id);
+      if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return ids;
+      if (result.pageInfo.nextCursor === cursor) {
+        throw new Error("Paseo workspace list pagination stalled: repeated nextCursor");
+      }
+      cursor = result.pageInfo.nextCursor;
+    }
+    throw new Error(`Paseo workspace list pagination exceeded ${MAX_PAGES} pages`);
+  }
+
+  async function resolveWorkspaceStatuses(
+    paseo: PaseoApi,
+    workspaceIds: readonly string[],
+  ): Promise<WorkspaceStatusResolution> {
+    const uniqueIds = [...new Set(workspaceIds)];
+    const statuses = new Map<string, WorkspaceMembershipStatus>();
+    const warnings: string[] = [];
+    if (uniqueIds.length === 0) return { statuses, warnings };
+
+    // Fail-safe gate: without a COMPLETE active list, membership cannot be
+    // verified — no id may be classified (least of all as `missing`).
+    let activeWorkspaceIds: Set<string>;
+    try {
+      activeWorkspaceIds = await listActiveWorkspaceIds(paseo);
+    } catch (error) {
+      warnings.push(
+        `workspace list failed: ${errorMessage(error, "unknown error")}; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)`,
+      );
+      for (const id of uniqueIds) statuses.set(id, "unknown");
+      return { statuses, warnings };
+    }
+
+    for (const id of uniqueIds) {
+      if (activeWorkspaceIds.has(id)) {
+        statuses.set(id, "active");
+        continue;
+      }
+      try {
+        assertSafeId(id, "Paseo workspace");
+        const daemon = await ensureClient();
+        const result = await daemon.listArchivedWorkspaces({
+          workspaceId: id,
+          limit: 1,
+          includeBackground: true,
+        });
+        // Exact id match only: a fuzzy/partial response must never pass as
+        // this workspace's archive record.
+        const archived = result.workspaces.some((workspace) => workspace.workspaceId === id);
+        statuses.set(id, archived ? "archived" : "missing");
+      } catch (error) {
+        // RPC failure is UNKNOWN, never missing: the audit must not offer a
+        // repair for a workspace whose state could not be verified.
+        statuses.set(id, "unknown");
+        warnings.push(
+          `archived workspace query failed for ${id}: ${errorMessage(error, "unknown error")}; membership unknown (not repairable)`,
+        );
+      }
+    }
+    return { statuses, warnings };
   }
 
   async function deleteAgent(agentId: string): Promise<void> {
@@ -515,5 +630,14 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     if (instance) await instance.close().catch(() => {});
   }
 
-  return { listAgents, reloadAgent, deleteAgent, restoreWorkspace, startObservation, getBackgroundApi, dispose };
+  return {
+    listAgents,
+    reloadAgent,
+    resolveWorkspaceStatuses,
+    deleteAgent,
+    restoreWorkspace,
+    startObservation,
+    getBackgroundApi,
+    dispose,
+  };
 }
