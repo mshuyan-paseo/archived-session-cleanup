@@ -252,13 +252,10 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         ],
       };
     }
-    // Symmetric exclusion: normalize BOTH sides so a `session-<uuid>` disk
-    // directory owned by a bare-`<uuid>` live handle (and the reverse) is
-    // never reported as an orphan.
-    const normalizedActiveIds = new Set<string>();
-    for (const activeId of context.activeNativeSessionIds) {
-      normalizedActiveIds.add(normalizeDshSessionId(activeId));
-    }
+    // Symmetric exclusion: the ownership index is already canonical for the
+    // DSH family, so a `session-<uuid>` disk directory owned by a bare-`<uuid>`
+    // live handle (and the reverse) is never reported as an orphan.
+    const normalizedActiveIds = context.activeNativeSessionIds.forFamily("dsh");
     const items: EphemeralScanResult["items"] = [];
     for (const slug of slugs) {
       if (!slug.isDirectory()) continue;

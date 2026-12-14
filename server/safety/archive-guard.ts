@@ -1,11 +1,17 @@
 /**
- * Manual-repair archive safety guard (task G module 2).
+ * Archive safety guard (task G module 2).
  *
  * The former background lifecycle guard (auto-archive hooks + 60s reconcile)
  * was removed entirely: Paseo core natively archives workspace contents and
  * cascades child archives (with its own cross-workspace detach protection).
- * This module ONLY serves the user's explicit `orphanWorkspaceAgents` repair
- * click in the audit panel, and is fail-closed at every step:
+ * Since v0.6.0 this ONE fail-closed guard serves every archive the plugin
+ * performs itself:
+ *  - the user's explicit `orphanWorkspaceAgents` / `crossHostOrphanChildren`
+ *    repair click in the audit panel (against the local API);
+ *  - the automatic cross-host child reclaim triggered by the official
+ *    `agent.archive.after` hook (against the REMOTE host API, see
+ *    server/state/cross-host-reclaim.ts).
+ * Every step fails closed:
  *
  *  1. in-flight reentrancy protection;
  *  2. live target status via the public `ref.refresh()` contract — a throw or

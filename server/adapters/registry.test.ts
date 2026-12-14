@@ -29,15 +29,16 @@ describe("adapter registry", () => {
     ["dsh", "dsh"],
     ["dsh-managed", "dsh"],
     ["antigravity", "antigravity"],
-    ["antigravity-forms", "antigravity"],
     ["devin", "devin"],
   ])("matches provider %s to adapter %s", (provider, adapterId) => {
     expect(getAdapter(provider)?.id).toBe(adapterId);
   });
 
-  test("unknown providers have no adapter", () => {
+  test("unknown and retired providers have no adapter", () => {
     expect(getAdapter("vscode-codex")).toBeNull();
     expect(getAdapter("")).toBeNull();
+    // v0.6.0: the legacy alias was retired after every host confirmed zero sessions.
+    expect(getAdapter("antigravity-forms")).toBeNull();
   });
 
   test("capabilities converge to hardDelete + detectEphemeral (no soft-archive sync)", () => {
@@ -62,11 +63,11 @@ describe("adapter registry", () => {
   test("extractNativeSessionId unwraps plugin envelopes for any provider", () => {
     const record: ArchivedAgentRecord = {
       id: "agent-1",
-      provider: "antigravity-forms",
+      provider: "antigravity",
       cwd: "C:\\project",
       archivedAt: null,
       persistence: {
-        provider: "antigravity-forms",
+        provider: "antigravity",
         sessionId: 'plugin:{"version":1,"data":{"sessionId":"05f43260-986e-46bc-b8dd-7ca9ca9d073b"}}',
       },
     };

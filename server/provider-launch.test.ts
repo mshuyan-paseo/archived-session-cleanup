@@ -125,14 +125,11 @@ describe("replace mode: wrapper (bridge) launch", () => {
   test("extracts the absolute real program element and drops the wrapper", async () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
-        config: providersConfig({
-          antigravity: { command: bridgeArgv },
-          "antigravity-forms": { command: bridgeArgv },
-        }),
+        config: providersConfig({ antigravity: { command: bridgeArgv } }),
         existingPaths: ["C:/Users/x/AppData/Local/agy/bin/agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["antigravity", "antigravity-forms"], "agy");
+    const launch = await resolver.resolve(["antigravity"], "agy");
     expect(launch.argv).toEqual(["C:/Users/x/AppData/Local/agy/bin/agy.exe"]);
     expect(launch.source).toBe("replace");
     expect(launch.detail).toContain("argv[3]");
@@ -142,7 +139,7 @@ describe("replace mode: wrapper (bridge) launch", () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          "antigravity-forms": {
+          antigravity: {
             command: {
               mode: "replace",
               argv: ["node", "/home/x/.paseo/plugin-data/antigravity-accounts/runtime/agy-bridge.mjs", "antigravity-accounts", "agy", "acp", "--disable-telemetry"],
@@ -154,7 +151,7 @@ describe("replace mode: wrapper (bridge) launch", () => {
         existingPaths: ["/home/x/.local/bin/agy"],
       }),
     );
-    const launch = await resolver.resolve(["antigravity", "antigravity-forms"], "agy");
+    const launch = await resolver.resolve(["antigravity"], "agy");
     expect(launch.argv).toEqual(["/home/x/.local/bin/agy"]);
   });
 
@@ -169,19 +166,21 @@ describe("replace mode: wrapper (bridge) launch", () => {
     );
   });
 
+  // Multi-id resolution uses the real dsh / dsh-managed alias pair: the id
+  // whose argv mentions the program wins over an unrelated sibling override.
   test("prefers the provider id whose argv mentions the program", async () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          antigravity: { command: ["node", "unrelated.mjs"] },
-          "antigravity-forms": { command: ["C:/bin/agy.exe", "acp"] },
+          dsh: { command: ["node", "unrelated.mjs"] },
+          "dsh-managed": { command: ["C:/bin/dsh.exe", "acp"] },
         }),
-        existingPaths: ["C:/bin/agy.exe"],
+        existingPaths: ["C:/bin/dsh.exe"],
       }),
     );
-    const launch = await resolver.resolve(["antigravity", "antigravity-forms"], "agy");
-    expect(launch.argv).toEqual(["C:/bin/agy.exe"]);
-    expect(launch.detail).toContain("antigravity-forms");
+    const launch = await resolver.resolve(["dsh", "dsh-managed"], "dsh");
+    expect(launch.argv).toEqual(["C:/bin/dsh.exe"]);
+    expect(launch.detail).toContain("dsh-managed");
   });
 });
 
@@ -255,20 +254,20 @@ describe("provider env overlay", () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          antigravity: { env: { PATH: "C:\\first", CUSTOM_A: "a" } },
-          "antigravity-forms": { env: { PATH: "C:\\second", CUSTOM_B: "b" } },
+          dsh: { env: { PATH: "C:\\first", CUSTOM_A: "a" } },
+          "dsh-managed": { env: { PATH: "C:\\second", CUSTOM_B: "b" } },
         }),
         env: { PATH: "C:\\base", CLAUDECODE: "1", KEEP: "yes" },
-        existingPaths: ["C:\\second\\agy.exe"],
+        existingPaths: ["C:\\second\\dsh.exe"],
       }),
     );
-    const launch = await resolver.resolve(["antigravity", "antigravity-forms"], "agy");
+    const launch = await resolver.resolve(["dsh", "dsh-managed"], "dsh");
     expect(launch.env.PATH).toBe("C:\\second");
     expect(launch.env.CUSTOM_A).toBe("a");
     expect(launch.env.CUSTOM_B).toBe("b");
     expect(launch.env.KEEP).toBe("yes");
     expect(launch.env.CLAUDECODE).toBeUndefined();
-    expect(launch.argv).toEqual(["C:\\second\\agy.exe"]);
+    expect(launch.argv).toEqual(["C:\\second\\dsh.exe"]);
   });
 
   test("env values never appear in detail or error messages", async () => {

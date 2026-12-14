@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 
+import * as contracts from "./contracts";
 import {
   auditCategorySchema,
   cleanupArchivedSessions,
@@ -7,7 +8,6 @@ import {
   consistencyRepairRpc,
   crossHostOrphanChildSchema,
   MAX_BATCH_SIZE,
-  unarchiveArchivedSessions,
   uncleanedNativeResidualSchema,
 } from "./contracts";
 
@@ -29,7 +29,7 @@ describe("auditCategorySchema", () => {
 describe("crossHostOrphanChildSchema", () => {
   const item = {
     agentId: "child-1",
-    provider: "antigravity-forms",
+    provider: "antigravity",
     title: null,
     parentAgentId: "parent-1",
     parentServerId: "srv_remote",
@@ -168,14 +168,9 @@ describe("cleanup batch truncation output (A2-4.2)", () => {
     expect(parsed.truncated).toBe(true);
     expect(parsed.remainingIds).toEqual(["agent-9", "agent-10"]);
   });
-
-  test("the unarchive output keeps its existing shape (no truncation fields)", () => {
-    const parsed = unarchiveArchivedSessions.output.parse({ results: [] });
-    expect(parsed).toEqual({ results: [] });
-  });
 });
 
-describe("cleanup/unarchive single-batch cap (P2-C)", () => {
+describe("single-batch cap (P2-C)", () => {
   const ids = (count: number): string[] =>
     Array.from({ length: count }, (_, index) => `agent-${index}`);
 
@@ -184,13 +179,21 @@ describe("cleanup/unarchive single-batch cap (P2-C)", () => {
     expect(cleanupArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE + 1) }).success).toBe(false);
   });
 
-  test("unarchive accepts exactly MAX_BATCH_SIZE ids and rejects one more", () => {
-    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE) }).success).toBe(true);
-    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: ids(MAX_BATCH_SIZE + 1) }).success).toBe(false);
+  test("an empty cleanup batch is still rejected", () => {
+    expect(cleanupArchivedSessions.input.safeParse({ agentIds: [] }).success).toBe(false);
   });
 
-  test("an empty batch is still rejected by both RPCs", () => {
-    expect(cleanupArchivedSessions.input.safeParse({ agentIds: [] }).success).toBe(false);
-    expect(unarchiveArchivedSessions.input.safeParse({ agentIds: [] }).success).toBe(false);
+  test("v0.6.0: the retired unarchive RPC is no longer part of the contract", () => {
+    expect("unarchiveArchivedSessions" in contracts).toBe(false);
+  });
+
+  test("repair confirmTargetIds honour the same cap as a cleanup batch", () => {
+    const base = { categories: ["ephemeralOrphans" as const], dryRun: false };
+    expect(
+      consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ids(MAX_BATCH_SIZE) }).success,
+    ).toBe(true);
+    expect(
+      consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ids(MAX_BATCH_SIZE + 1) }).success,
+    ).toBe(false);
   });
 });

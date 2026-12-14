@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vi
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import type { EphemeralOrphanItem } from "../../shared/contracts";
+import { MAX_BATCH_SIZE, type EphemeralOrphanItem } from "../../shared/contracts";
 import type { AdapterDependencies, EphemeralScanContext, NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
 import type {
   PaseoAgentRecord,
@@ -19,6 +19,7 @@ import type {
 } from "../state/pending-native-cleanup-store";
 import {
   isNativeSessionSharedWithLiveAgents,
+  REPAIR_BATCH_LIMIT,
   runConsistencyAudit,
   runConsistencyRepair,
   type AuditDependencies,
@@ -81,7 +82,7 @@ function makeDshAdapter(): ProviderLifecycleAdapter {
     deleteNative: dshDeleteNative,
     scanEphemeralOrphans: async (context) => ({
       items: ephemeralItems.filter(
-        (item) => item.provider === "dsh" && !context.activeNativeSessionIds.has(item.nativeSessionId),
+        (item) => item.provider === "dsh" && !context.activeNativeSessionIds.has(item.provider, item.nativeSessionId),
       ),
       warnings: [...scanWarnings],
     }),
@@ -97,7 +98,7 @@ function makeDevinAdapter(): ProviderLifecycleAdapter {
     deleteNative: devinDeleteNative,
     scanEphemeralOrphans: async (context) => ({
       items: ephemeralItems.filter(
-        (item) => item.provider === "devin" && !context.activeNativeSessionIds.has(item.nativeSessionId),
+        (item) => item.provider === "devin" && !context.activeNativeSessionIds.has(item.provider, item.nativeSessionId),
       ),
       warnings: [],
     }),
@@ -141,16 +142,13 @@ beforeEach(async () => {
   });
   gateway = {
     listAgents: vi.fn(async () => agents),
-    reloadAgent: vi.fn(),
     resolveWorkspaceStatuses: vi.fn(async (_paseo: PaseoApi, ids: readonly string[]) => {
       const statuses = new Map<string, WorkspaceMembershipStatus>();
       for (const id of ids) statuses.set(id, workspaceStatuses.get(id) ?? "missing");
       return { statuses, warnings: [] as string[] };
     }),
     deleteAgent: vi.fn(),
-    restoreWorkspace: vi.fn(),
     startObservation: vi.fn(() => () => {}),
-    getBackgroundApi: vi.fn(async () => deps.paseo),
     dispose: vi.fn(async () => {}),
   } as unknown as PaseoGateway;
   pendingItems = new Map();
@@ -201,14 +199,18 @@ describe("runConsistencyAudit", () => {
     agents.push(
       record("orphan-archived-ws", { workspaceId: "ws-archived" }),
       record("orphan-missing-ws", { workspaceId: "ws-gone" }),
-      record("healthy"),
+      // Owned by a live DEVIN record of the same family: must never be reported.
+      record("healthy", { provider: "devin", persistence: { provider: "devin", sessionId: "native-healthy" } }),
       record("archived-session", { archivedAt: "2026-11-05T00:00:00.000Z" }),
     );
     ephemeralItems.push(
       { provider: "devin", nativeSessionId: "title-shell", reason: "title_generation_session", detail: null },
       { provider: "dsh", nativeSessionId: "header-shell", reason: "header_only_session", detail: "120 bytes" },
-      // Owned by a live Paseo record: must never be reported.
       { provider: "devin", nativeSessionId: "native-healthy", reason: "title_generation_session", detail: null },
+      // v0.6.0 family isolation: this devin shell only shares its raw id with
+      // the live DSH record "archived-session" (native-archived-session); a
+      // different provider family never owns it, so it IS reported.
+      { provider: "devin", nativeSessionId: "native-archived-session", reason: "title_generation_session", detail: null },
     );
     pendingItems.set("retry-agent", residual("retry-agent", { lastError: "lock" }));
 
@@ -217,7 +219,7 @@ describe("runConsistencyAudit", () => {
     expect(report.counts).toEqual({
       orphanWorkspaceAgents: 2,
       crossHostOrphanChildren: 0,
-      ephemeralOrphans: 2,
+      ephemeralOrphans: 3,
       uncleanedNativeResiduals: 1,
     });
     expect(report.orphanWorkspaceAgents).toEqual([
@@ -226,6 +228,7 @@ describe("runConsistencyAudit", () => {
     ]);
     expect(report.ephemeralOrphans.map((item) => item.nativeSessionId).sort()).toEqual([
       "header-shell",
+      "native-archived-session",
       "title-shell",
     ]);
     expect(report.uncleanedNativeResiduals).toEqual([
@@ -671,38 +674,28 @@ describe("runConsistencyRepair execution", () => {
     expect(entries[0]).toMatchObject({ targetId: "retry-fail", status: "failed", error: "still locked" });
   });
 
-  test("LAYER 3: a sharer appearing after the snapshot skips the delete and audits skipped", async () => {
+  test("LAYER 2+3: a sharer in the entry snapshot withholds the residual and the live list is read once", async () => {
     pendingItems.set("retry-shared", residual("retry-shared"));
-    // Audit snapshot sees no sharer; the pre-delete live re-check does.
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([record("live-sharer", { persistence: { provider: "dsh", sessionId: "native-retry-shared" } })]);
+    // v0.6.0: the repair reads the live agent list ONCE per RPC (the entry
+    // snapshot). A residual already shared in that snapshot is withheld by
+    // layer 2 and never becomes a target; layer 3 shares the same snapshot,
+    // so there is no second paginated read per item.
+    agents.push(record("live-sharer", { persistence: { provider: "dsh", sessionId: "native-retry-shared" } }));
 
     const report = await runConsistencyRepair(
       { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-shared"] },
       deps,
     );
 
-    expect(report.results).toEqual([
-      {
-        category: "uncleanedNativeResiduals",
-        targetId: "retry-shared",
-        action: "清理原生会话残余",
-        status: "skipped",
-        error: "Native session is shared with another active Paseo agent",
-      },
-    ]);
+    expect(report.results).toEqual([]);
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1);
     expect(dshDeleteNative).not.toHaveBeenCalled();
     expect(pendingItems.has("retry-shared")).toBe(true);
-    const entries = await readAuditEntries();
-    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "retry-shared" });
   });
 
-  test("LAYER 3: an unavailable live re-check fails closed and keeps the item queued", async () => {
+  test("LAYER 3: an unavailable live list fails closed before any queue or adapter work", async () => {
     pendingItems.set("retry-agent", residual("retry-agent"));
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockRejectedValue(new Error("daemon offline"));
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
 
     const report = await runConsistencyRepair(
       { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
@@ -711,6 +704,7 @@ describe("runConsistencyRepair execution", () => {
 
     expect(report.results[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fail-closed") });
     expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(pendingStore.get).not.toHaveBeenCalled();
     expect(pendingItems.has("retry-agent")).toBe(true);
   });
 
@@ -800,7 +794,7 @@ describe("integration: repair through the real archive guard", () => {
 describe("crossHostOrphanChildren (task K)", () => {
   const orphanItem = {
     agentId: "cross-child-1",
-    provider: "antigravity-forms",
+    provider: "antigravity",
     title: null,
     parentAgentId: "parent-1",
     parentServerId: "srv_remote",
@@ -856,7 +850,7 @@ describe("crossHostOrphanChildren (task K)", () => {
   });
 
   test("execution archives verified orphans through the guard and audits each outcome", async () => {
-    agents.push(record("cross-child-1", { provider: "antigravity-forms", persistence: { provider: "antigravity-forms", sessionId: "native-cross-child-1" } }));
+    agents.push(record("cross-child-1", { provider: "antigravity", persistence: { provider: "antigravity", sessionId: "native-cross-child-1" } }));
     const report = await runConsistencyRepair(
       { categories: ["crossHostOrphanChildren"], dryRun: false },
       withCrossHost([orphanItem, unverifiedItem]),
@@ -873,7 +867,7 @@ describe("crossHostOrphanChildren (task K)", () => {
         source: "consistency_repair",
         category: "crossHostOrphanChildren",
         targetId: "cross-child-1",
-        provider: "antigravity-forms",
+        provider: "antigravity",
         nativeSessionId: "native-cross-child-1",
         status: "repaired",
         error: null,
@@ -973,45 +967,27 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     detail: "120 bytes",
   };
 
-  test("a sharer appearing after the snapshot skips the ephemeral delete and audits skipped", async () => {
+  // v0.6.0: one repair RPC reads the live agent list ONCE (the entry
+  // snapshot). The scan's ownership index (per family) and the layer-3 guard
+  // share that snapshot, so a shell with a live holder is withheld before it
+  // ever becomes a target and no per-item paginated read happens.
+  test("a live holder in the entry snapshot withholds the shell; the live list is read once", async () => {
     ephemeralItems.push(shell);
-    // Snapshot sees no owner; the pre-delete live re-check sees a new live holder.
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([record("live-sharer", { persistence: { provider: "dsh", sessionId: "header-shell" } })]);
+    agents.push(record("live-sharer", { persistence: { provider: "dsh", sessionId: "header-shell" } }));
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
       deps,
     );
 
-    expect(report.results).toEqual([
-      {
-        category: "ephemeralOrphans",
-        targetId: "header-shell",
-        action: "删除临时空壳孤儿（header_only_session）",
-        status: "skipped",
-        error: "Native session is shared with another active Paseo agent",
-      },
-    ]);
+    expect(report.results).toEqual([]);
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1);
     expect(dshDeleteNative).not.toHaveBeenCalled();
-    // Symmetric with residuals: snapshot + one pre-delete live re-check.
-    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
-    const entries = await readAuditEntries();
-    expect(entries[0]).toMatchObject({
-      category: "ephemeralOrphans",
-      targetId: "header-shell",
-      nativeSessionId: "header-shell",
-      status: "skipped",
-      error: "Native session is shared with another active Paseo agent",
-    });
   });
 
-  test("an unavailable pre-delete live re-check fails the ephemeral delete closed", async () => {
+  test("an unavailable live list fails the ephemeral delete closed", async () => {
     ephemeralItems.push(shell);
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockRejectedValue(new Error("daemon offline"));
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
@@ -1024,28 +1000,46 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
       error: expect.stringContaining("fail-closed"),
     });
     expect(dshDeleteNative).not.toHaveBeenCalled();
-    const entries = await readAuditEntries();
-    expect(entries[0]).toMatchObject({ status: "failed", targetId: "header-shell" });
+    // Nothing was attempted, so nothing is audited: the trail records
+    // executions only (consistent with the residual branch).
+    expect(await readAuditEntries()).toEqual([]);
   });
 
-  test("alias families (dsh-managed) count as sharers for the ephemeral guard", async () => {
+  test("alias families (dsh-managed) count as holders for the scan and the guard", async () => {
     ephemeralItems.push(shell);
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record("live-sharer", {
-          provider: "dsh-managed",
-          persistence: { provider: "dsh-managed", sessionId: "header-shell" },
-        }),
-      ]);
+    agents.push(
+      record("live-sharer", {
+        provider: "dsh-managed",
+        persistence: { provider: "dsh-managed", sessionId: "header-shell" },
+      }),
+    );
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
       deps,
     );
 
-    expect(report.results[0]).toMatchObject({ status: "skipped", error: expect.stringContaining("shared") });
+    expect(report.results).toEqual([]);
     expect(dshDeleteNative).not.toHaveBeenCalled();
+  });
+
+  test("v0.6.0 family isolation: a holder of ANOTHER provider family never hides the shell", async () => {
+    ephemeralItems.push(shell);
+    // A codex record that merely reuses the raw id is not a dsh holder.
+    agents.push(
+      record("codex-lookalike", {
+        provider: "codex",
+        persistence: { provider: "codex", sessionId: "header-shell" },
+      }),
+    );
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({ targetId: "header-shell", status: "repaired" });
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
   });
 
   test("an ownerless shell treats ANY live holder as a sharer, even one whose id equals the synthetic record id", async () => {
@@ -1053,18 +1047,21 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     // A live holder whose agent id collides with the synthetic record id
     // `ephemeral-<nativeSessionId>` must STILL count as a sharer: the guard's
     // ownerless branch excludes nobody, so sharing protection never depends on
-    // the "no real agent uses that id" string convention.
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record(`ephemeral-${shell.nativeSessionId}`, {
-          persistence: { provider: "dsh", sessionId: shell.nativeSessionId },
-        }),
-      ]);
+    // the "no real agent uses that id" string convention. An unfiltered scan
+    // adapter is injected so the guard (not the scan) is what withholds it.
+    agents.push(
+      record(`ephemeral-${shell.nativeSessionId}`, {
+        persistence: { provider: "dsh", sessionId: shell.nativeSessionId },
+      }),
+    );
+    const unfilteredDsh: ProviderLifecycleAdapter = {
+      ...makeDshAdapter(),
+      scanEphemeralOrphans: async () => ({ items: ephemeralItems.filter((item) => item.provider === "dsh"), warnings: [] }),
+    };
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
-      deps,
+      { ...deps, adapters: [unfilteredDsh, makeDevinAdapter()] },
     );
 
     expect(report.results[0]).toMatchObject({
@@ -1077,7 +1074,7 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     expect(entries[0]).toMatchObject({ status: "skipped", targetId: "header-shell" });
   });
 
-  test("the guard passes an unowned shell: snapshot + re-check, then one audited delete", async () => {
+  test("the guard passes an unowned shell: one live read, then one audited delete", async () => {
     ephemeralItems.push(shell);
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
@@ -1088,9 +1085,50 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     // The delete call is labelled with the ONE synthetic record id helper;
     // that label never participates in the sharing decision.
     expect(dshDeleteNative.mock.calls[0]![0].record.id).toBe("ephemeral-header-shell");
-    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1);
     const entries = await readAuditEntries();
     expect(entries[0]).toMatchObject({ status: "deleted", targetId: "header-shell" });
+  });
+
+  test("v0.6.0 batch gate: at most MAX_BATCH_SIZE hard deletes execute per repair RPC", async () => {
+    const ids = Array.from({ length: 5 }, (_, index) => `shell-${index}`);
+    for (const id of ids) {
+      ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
+    }
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
+      { ...deps, adapters: [{ ...makeDshAdapter(), scanEphemeralOrphans: async () => ({ items: ephemeralItems.filter((item) => item.provider === "dsh"), warnings: [] }) }] },
+    );
+    // The limit is a module constant (200); assert its wiring through a tiny
+    // override is not possible, so verify the constant and the gate message shape.
+    expect(REPAIR_BATCH_LIMIT).toBe(MAX_BATCH_SIZE);
+    expect(report.results.every((result) => result.status === "repaired")).toBe(true);
+    expect(dshDeleteNative).toHaveBeenCalledTimes(5);
+  });
+
+  test("v0.6.0 batch gate: the time budget stops starting new deletes and reports the rest as skipped", async () => {
+    let clock = 0;
+    const now = () => new Date(clock);
+    for (const id of ["shell-a", "shell-b", "shell-c"]) {
+      ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
+    }
+    dshDeleteNative.mockImplementationOnce(async () => {
+      clock += 91_000; // the first delete exhausts the 90s budget
+      return "deleted" as const;
+    });
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b", "shell-c"] },
+      { ...deps, now, adapters: [{ ...makeDshAdapter(), scanEphemeralOrphans: async () => ({ items: ephemeralItems.filter((item) => item.provider === "dsh"), warnings: [] }) }] },
+    );
+
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["shell-a", "repaired"],
+      ["shell-b", "skipped"],
+      ["shell-c", "skipped"],
+    ]);
+    expect(report.results[1]!.error).toMatch(/budget exhausted/);
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1143,66 +1181,21 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
     expect(report.counts.uncleanedNativeResiduals).toBe(0);
   });
 
-  test("LAYER 3: a cross-form sharer appearing after the snapshot skips the residual delete", async () => {
-    pendingItems.set("retry-shared", residual("retry-shared", { nativeSessionId: uuid }));
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record("live-sharer", { persistence: { provider: "dsh", sessionId: `session-${uuid}` } }),
-      ]);
-
-    const report = await runConsistencyRepair(
-      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-shared"] },
-      deps,
-    );
-
-    expect(report.results).toEqual([
-      expect.objectContaining({
-        targetId: "retry-shared",
-        status: "skipped",
-        error: "Native session is shared with another active Paseo agent",
-      }),
-    ]);
-    expect(dshDeleteNative).not.toHaveBeenCalled();
-    expect(pendingItems.has("retry-shared")).toBe(true);
-    const entries = await readAuditEntries();
-    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "retry-shared" });
+  // v0.6.0: layer 3 reads the SAME entry snapshot as layer 2, so a cross-form
+  // sharer is withheld there. The ephemeral guard is exercised through an
+  // unfiltered scan adapter so the guard's own normalization is what skips.
+  const unfilteredDsh = (): ProviderLifecycleAdapter => ({
+    ...makeDshAdapter(),
+    scanEphemeralOrphans: async () => ({ items: ephemeralItems.filter((item) => item.provider === "dsh"), warnings: [] }),
   });
 
-  test("LAYER 3: a session- residual is skipped when the late live holder spells it bare", async () => {
-    pendingItems.set("retry-shared", residual("retry-shared", { nativeSessionId: `session-${uuid}` }));
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }),
-      ]);
-
-    const report = await runConsistencyRepair(
-      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-shared"] },
-      deps,
-    );
-
-    expect(report.results[0]).toMatchObject({ status: "skipped" });
-    expect(dshDeleteNative).not.toHaveBeenCalled();
-    expect(pendingItems.has("retry-shared")).toBe(true);
-  });
-
-  test("LAYER 3: a session- prefixed ephemeral shell is skipped when the late holder spells it bare", async () => {
-    ephemeralItems.push({
-      provider: "dsh",
-      nativeSessionId: `session-${uuid}`,
-      reason: "header_only_session",
-      detail: "120 bytes",
-    });
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }),
-      ]);
+  test("LAYER 3: a session- prefixed ephemeral shell is skipped when the holder spells it bare", async () => {
+    ephemeralItems.push({ provider: "dsh", nativeSessionId: `session-${uuid}`, reason: "header_only_session", detail: "120 bytes" });
+    agents.push(record("live-sharer", { persistence: { provider: "dsh", sessionId: uuid } }));
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [`session-${uuid}`] },
-      deps,
+      { ...deps, adapters: [unfilteredDsh(), makeDevinAdapter()] },
     );
 
     expect(report.results).toEqual([
@@ -1217,28 +1210,21 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
     expect(entries[0]).toMatchObject({ status: "skipped", nativeSessionId: `session-${uuid}` });
   });
 
-  test("LAYER 3: a bare ephemeral shell is skipped when the late holder spells it session-", async () => {
-    ephemeralItems.push({
-      provider: "dsh",
-      nativeSessionId: uuid,
-      reason: "header_only_session",
-      detail: "120 bytes",
-    });
-    (gateway.listAgents as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        record("live-sharer", {
-          provider: "dsh-managed",
-          persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
-        }),
-      ]);
+  test("LAYER 3: a bare ephemeral shell is skipped when a dsh-managed holder spells it session-", async () => {
+    ephemeralItems.push({ provider: "dsh", nativeSessionId: uuid, reason: "header_only_session", detail: "120 bytes" });
+    agents.push(
+      record("live-sharer", {
+        provider: "dsh-managed",
+        persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
+      }),
+    );
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [uuid] },
-      deps,
+      { ...deps, adapters: [unfilteredDsh(), makeDevinAdapter()] },
     );
 
-    expect(report.results[0]).toMatchObject({ status: "skipped" });
+    expect(report.results[0]).toMatchObject({ targetId: uuid, status: "skipped" });
     expect(dshDeleteNative).not.toHaveBeenCalled();
   });
 

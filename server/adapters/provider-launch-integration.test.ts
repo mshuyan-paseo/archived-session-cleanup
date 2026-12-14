@@ -54,15 +54,15 @@ function makeDeps(launch: ProviderLaunch | Error) {
 
 describe("antigravity adapter", () => {
   const target: NativeTarget = {
-    record: record("antigravity-forms"),
+    record: record("antigravity"),
     nativeSessionId: UUID,
   };
 
-  test("resolves agy through both provider ids and prepends the launch prefix", async () => {
+  test("resolves agy through the provider id and prepends the launch prefix", async () => {
     const { dependencies, resolve, runCommand } = makeDeps(makeLaunch(["C:\\agy\\bin\\agy.exe"]));
     const result = await antigravityAdapter.deleteNative(target, dependencies);
     expect(result).toBe("deleted");
-    expect(resolve).toHaveBeenCalledWith(["antigravity", "antigravity-forms"], "agy");
+    expect(resolve).toHaveBeenCalledWith(["antigravity"], "agy");
     expect(runCommand).toHaveBeenCalledTimes(1);
     const [command, args, options] = runCommand.mock.calls[0]!;
     expect(command).toBe("C:\\agy\\bin\\agy.exe");

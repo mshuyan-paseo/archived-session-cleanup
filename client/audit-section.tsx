@@ -1,0 +1,315 @@
+/**
+ * Consistency audit section (v0.6.0 split of the former 991-line screen).
+ *
+ * Pure presentation: every action is a callback owned by the cleanup screen.
+ * The four categories keep their stable testIDs (`audit-count-*`,
+ * `audit-dryrun-*`, `audit-repair-*`); irreversible categories always go
+ * through the preview + explicit confirmation flow (P4).
+ */
+
+import {
+  Icon,
+  SettingsAction,
+  SettingsCard,
+  SettingsRow,
+  SettingsSection,
+} from "@getpaseo/plugin/client/ui";
+import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { ActivityIndicator, Pressable, View } from "react-native";
+
+import type { AuditCategory, ConsistencyAuditReport, RepairResult } from "../shared/contracts";
+
+export const AUDIT_CATEGORIES: readonly AuditCategory[] = [
+  "orphanWorkspaceAgents",
+  "crossHostOrphanChildren",
+  "ephemeralOrphans",
+  "uncleanedNativeResiduals",
+];
+
+export const AUDIT_CATEGORY_LABELS: Record<AuditCategory, string> = {
+  orphanWorkspaceAgents: "工作区孤儿会话",
+  crossHostOrphanChildren: "跨主机孤儿子会话",
+  ephemeralOrphans: "临时空壳孤儿",
+  uncleanedNativeResiduals: "待清理原生残余",
+};
+
+const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
+  orphanWorkspaceAgents: "属于已归档或不存在工作区的未归档会话",
+  crossHostOrphanChildren:
+    "父会话在其他主机已归档或不存在、本机仍未归档的子会话；父主机未登记/离线/查询失败时标为未核实，不可修复",
+  ephemeralOrphans: "各家 Provider 明确可识别的无归属空壳垃圾",
+  uncleanedNativeResiduals: "Paseo 记录已被外部删除、底层原生会话尚未清理的残余",
+};
+
+/** Irreversible categories: repair requires preview + explicit confirmation. */
+export const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
+  "ephemeralOrphans",
+  "uncleanedNativeResiduals",
+]);
+
+/** Chinese labels for the stable server-side repair statuses. */
+const REPAIR_STATUS_LABELS: Record<RepairResult["status"], string> = {
+  planned: "计划",
+  repaired: "已修复",
+  skipped: "跳过",
+  failed: "失败",
+};
+
+/** Non-failed repair results shown before the user expands the full list. */
+const REPAIR_RESULT_PREVIEW_LIMIT = 5;
+
+export interface HardDeleteConfirm {
+  category: AuditCategory;
+  targets: string[];
+}
+
+export interface AuditSectionProps {
+  theme: PluginSurfaceProps["theme"];
+  layout: PluginSurfaceProps["layout"];
+  styles: AuditSectionStyles;
+  audit: ConsistencyAuditReport | null;
+  auditBusy: boolean;
+  /** The cleanup list is running: audit actions stay disabled meanwhile. */
+  busy: boolean;
+  repairBusyKey: string | null;
+  repairResults: RepairResult[];
+  repairResultsExpanded: boolean;
+  hardConfirm: HardDeleteConfirm | null;
+  onRunAudit: () => void;
+  onRunRepair: (category: AuditCategory, dryRun: boolean) => void;
+  onStartHardRepair: (category: AuditCategory) => void;
+  onConfirmHardRepair: () => void;
+  onCancelHardRepair: () => void;
+  onToggleRepairResults: () => void;
+  onClearRepairResults: () => void;
+}
+
+/** Shared control/button styles built once by the screen for both sections. */
+export interface AuditSectionStyles {
+  actionRow: Record<string, unknown>;
+  controls: { flexDirection: "row"; alignItems: "center"; gap: number };
+  iconButton: Record<string, unknown>;
+  iconButtonPressed: Record<string, unknown>;
+  headerIconButton: Record<string, unknown>;
+}
+
+export function AuditSection({
+  theme,
+  layout,
+  styles,
+  audit,
+  auditBusy,
+  busy,
+  repairBusyKey,
+  repairResults,
+  repairResultsExpanded,
+  hardConfirm,
+  onRunAudit,
+  onRunRepair,
+  onStartHardRepair,
+  onConfirmHardRepair,
+  onCancelHardRepair,
+  onToggleRepairResults,
+  onClearRepairResults,
+}: AuditSectionProps) {
+  const statusCounts = { repaired: 0, planned: 0, skipped: 0, failed: 0 };
+  for (const result of repairResults) statusCounts[result.status] += 1;
+
+  const failed = repairResults.filter((result) => result.status === "failed");
+  const others = repairResults.filter((result) => result.status !== "failed");
+  const visibleRepairResults = [
+    ...failed,
+    ...(repairResultsExpanded ? others : others.slice(0, REPAIR_RESULT_PREVIEW_LIMIT)),
+  ];
+  const nonFailedCount = repairResults.length - statusCounts.failed;
+  const hiddenCount = repairResultsExpanded
+    ? 0
+    : Math.max(0, nonFailedCount - REPAIR_RESULT_PREVIEW_LIMIT);
+
+  const iconSize = layout.compact ? 20 : 18;
+
+  return (
+    <SettingsSection
+      title="一致性体检"
+      info="实时检查 Paseo 会话与底层 Provider 数据的一致性。干跑预览不改动任何数据；可逆类别可直接修复，硬删除类别必须先预览并二次确认，每次删除都会写入本地 audit-log.jsonl 审计日志。"
+    >
+      <SettingsCard>
+        {/* U1: the audit action lives in the card body's FIRST action row,
+            never in SettingsSection.trailing (heading-only slot). */}
+        <View style={styles.actionRow}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="运行一致性体检"
+            disabled={auditBusy || busy}
+            hitSlop={8}
+            onPress={onRunAudit}
+            style={({ pressed }) => [
+              styles.headerIconButton,
+              pressed && styles.iconButtonPressed,
+            ]}
+          >
+            <Icon
+              name="Stethoscope"
+              size={iconSize}
+              color={auditBusy || busy ? theme.colors.foregroundMuted : theme.colors.foreground}
+            />
+          </Pressable>
+        </View>
+        {audit === null ? (
+          <SettingsRow
+            testID="audit-empty"
+            label={auditBusy ? "体检中…" : "尚未体检"}
+            hint="点击上方体检按钮扫描四类一致性问题"
+          >
+            {auditBusy ? <ActivityIndicator color={theme.colors.accent} /> : null}
+          </SettingsRow>
+        ) : (
+          AUDIT_CATEGORIES.map((category) => {
+            const count = audit.counts[category];
+            const categoryBusy =
+              repairBusyKey === `${category}:dry` || repairBusyKey === `${category}:fix`;
+            return (
+              <SettingsRow
+                key={category}
+                testID={`audit-count-${category}`}
+                label={`${AUDIT_CATEGORY_LABELS[category]} (${count})`}
+                hint={AUDIT_CATEGORY_HINTS[category]}
+              >
+                <View style={styles.controls}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`干跑预览${AUDIT_CATEGORY_LABELS[category]}`}
+                    testID={`audit-dryrun-${category}`}
+                    disabled={categoryBusy || auditBusy}
+                    hitSlop={8}
+                    onPress={() => onRunRepair(category, true)}
+                    style={({ pressed }) => [
+                      styles.iconButton,
+                      pressed && styles.iconButtonPressed,
+                    ]}
+                  >
+                    <Icon
+                      name="Eye"
+                      size={iconSize}
+                      color={theme.colors.foregroundMuted}
+                    />
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`修复${AUDIT_CATEGORY_LABELS[category]}`}
+                    testID={`audit-repair-${category}`}
+                    disabled={count === 0 || categoryBusy || auditBusy}
+                    hitSlop={8}
+                    onPress={() =>
+                      HARD_DELETE_CATEGORIES.has(category)
+                        ? onStartHardRepair(category)
+                        : onRunRepair(category, false)
+                    }
+                    style={({ pressed }) => [
+                      styles.iconButton,
+                      pressed && styles.iconButtonPressed,
+                    ]}
+                  >
+                    <Icon
+                      name="Wrench"
+                      size={iconSize}
+                      color={
+                        count > 0 && !categoryBusy
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                  </Pressable>
+                </View>
+              </SettingsRow>
+            );
+          })
+        )}
+      </SettingsCard>
+
+      {audit && audit.warnings.length > 0 ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="audit-warnings"
+            label={`体检告警（${audit.warnings.length}）`}
+            hint="以下读取或扫描异常可能使体检结果不完整，请先检查对应存储再决定修复。"
+          />
+          {audit.warnings.map((warning, index) => (
+            <SettingsRow
+              key={`warning-${index}`}
+              testID={`audit-warning-${index}`}
+              label={`告警 ${index + 1}`}
+              error={warning}
+            />
+          ))}
+        </SettingsCard>
+      ) : null}
+
+      {hardConfirm ? (
+        <SettingsCard>
+          <SettingsAction
+            testID="hard-delete-confirm"
+            label="确认永久删除"
+            hint={`将永久删除 ${hardConfirm.targets.length} 项「${
+              AUDIT_CATEGORY_LABELS[hardConfirm.category]
+            }」，操作不可逆，并写入本地 audit-log.jsonl。目标：${hardConfirm.targets
+              .slice(0, 5)
+              .join("、")}${hardConfirm.targets.length > 5 ? " 等" : ""}`}
+            actionLabel="确认删除"
+            onPress={onConfirmHardRepair}
+            disabled={repairBusyKey !== null || auditBusy}
+          />
+          <SettingsAction
+            testID="hard-delete-cancel"
+            label="保留这些项目"
+            actionLabel="取消"
+            onPress={onCancelHardRepair}
+            disabled={repairBusyKey !== null}
+          />
+        </SettingsCard>
+      ) : null}
+
+      {repairResults.length > 0 ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="repair-results-summary"
+            label={`执行结果（共 ${repairResults.length} 项）`}
+            hint={`已修复 ${statusCounts.repaired} · 计划 ${statusCounts.planned} · 跳过 ${statusCounts.skipped} · 失败 ${statusCounts.failed}`}
+          />
+          {visibleRepairResults.map((result, index) => (
+            <SettingsRow
+              key={`${result.category}-${result.targetId}-${index}`}
+              testID={`repair-result-${index}`}
+              label={`${result.targetId} · ${REPAIR_STATUS_LABELS[result.status]}`}
+              hint={result.action}
+              error={result.error}
+            />
+          ))}
+          {nonFailedCount > REPAIR_RESULT_PREVIEW_LIMIT ? (
+            <SettingsAction
+              testID="repair-results-toggle"
+              label={
+                repairResultsExpanded
+                  ? "明细已全部展开"
+                  : `还有 ${hiddenCount} 项明细未展开`
+              }
+              hint={
+                repairResultsExpanded
+                  ? `共 ${repairResults.length} 项执行结果`
+                  : `失败项始终展示，其余仅展示前 ${REPAIR_RESULT_PREVIEW_LIMIT} 项`
+              }
+              actionLabel={repairResultsExpanded ? "收起明细" : "展开全部"}
+              onPress={onToggleRepairResults}
+            />
+          ) : null}
+          <SettingsAction
+            testID="repair-results-clear"
+            label="清空本次结果"
+            actionLabel="清空"
+            onPress={onClearRepairResults}
+          />
+        </SettingsCard>
+      ) : null}
+    </SettingsSection>
+  );
+}

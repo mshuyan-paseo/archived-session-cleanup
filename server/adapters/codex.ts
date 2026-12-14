@@ -1,5 +1,6 @@
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
+import { unwrapNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
   NativeTarget,
@@ -13,7 +14,10 @@ export const codexAdapter: ProviderLifecycleAdapter = {
   matches: (provider) => provider === "codex",
   capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
-    return record.persistence?.nativeHandle ?? record.persistence?.sessionId ?? null;
+    return (
+      unwrapNativeSessionId(record.persistence?.nativeHandle) ??
+      unwrapNativeSessionId(record.persistence?.sessionId)
+    );
   },
   async deleteNative(
     target: NativeTarget,

@@ -19,12 +19,12 @@ const PARENT = "434dda37-cf97-4674-a1b8-cf7f02f93386";
 function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
   return {
     id,
-    provider: "antigravity-forms",
+    provider: "antigravity",
     cwd: "C:\\project",
     workspaceId: "ws-1",
     title: null,
     archivedAt: null,
-    persistence: { provider: "antigravity-forms", sessionId: `native-${id}` },
+    persistence: { provider: "antigravity", sessionId: `native-${id}` },
     runtimeInfo: null,
     labels: null,
     background: false,
@@ -165,7 +165,7 @@ describe("reclaim hits and guard outcomes", () => {
         source: "cross_host_reclaim",
         category: "crossHostOrphanChildren",
         targetId: "child-1",
-        provider: "antigravity-forms",
+        provider: "antigravity",
         nativeSessionId: "native-child-1",
         status: "repaired",
         error: null,

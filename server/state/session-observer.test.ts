@@ -442,56 +442,38 @@ describe("startup reconciliation (reconcileResurrected)", () => {
   });
 });
 
-describe("archive transition dispatch (task K)", () => {
+describe("archive state in the index (task K: reclaim is hook-driven)", () => {
   const ARCHIVED_AT = "2026-12-09T10:59:57.000Z";
 
-  test("an indexed unarchived agent becoming archived fires onArchived once", () => {
+  // v0.6.0: the cross-host reclaim is triggered by the official
+  // `agent.archive.after` hook in index.server.ts, so the observer has NO
+  // `onArchived` callback any more. It only keeps the index state current so
+  // the layer-1 sharing check and the audit snapshot stay accurate.
+  test("an archive transition updates the indexed archivedAt without any callback", () => {
     const { store } = makeStoreStub();
-    const onArchived = vi.fn();
-    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    const observer = createSessionObserver({ pendingStore: store });
     observer.applySnapshot([record("parent")]);
-    expect(onArchived).not.toHaveBeenCalled();
+    expect(observer.get("parent")?.archivedAt).toBeNull();
     observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
-    expect(onArchived).toHaveBeenCalledTimes(1);
-    expect(onArchived).toHaveBeenCalledWith("parent");
-    // A repeated archived update is not a new transition.
-    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
-    expect(onArchived).toHaveBeenCalledTimes(1);
+    expect(observer.get("parent")?.archivedAt).toBe(ARCHIVED_AT);
   });
 
-  test("a reconnect snapshot showing the archive transition also fires", () => {
+  test("a reconnect snapshot carrying the archive transition updates the index too", () => {
     const { store } = makeStoreStub();
-    const onArchived = vi.fn();
-    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    const observer = createSessionObserver({ pendingStore: store });
     observer.applyUpdate(record("parent"));
     observer.applySnapshot([record("parent", { archivedAt: ARCHIVED_AT })]);
-    expect(onArchived).toHaveBeenCalledWith("parent");
+    expect(observer.get("parent")?.archivedAt).toBe(ARCHIVED_AT);
   });
 
-  test("initial snapshots never fire (no prior state to transition from)", () => {
+  test("an unarchive transition and hook registrations stay memory-only", () => {
     const { store } = makeStoreStub();
-    const onArchived = vi.fn();
-    const observer = createSessionObserver({ pendingStore: store, onArchived });
-    observer.applySnapshot([record("already-archived", { archivedAt: ARCHIVED_AT })]);
-    expect(onArchived).not.toHaveBeenCalled();
-  });
-
-  test("unarchive transitions and hook registrations never fire", () => {
-    const { store } = makeStoreStub();
-    const onArchived = vi.fn();
-    const observer = createSessionObserver({ pendingStore: store, onArchived });
+    const observer = createSessionObserver({ pendingStore: store });
     observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
-    observer.applyUpdate(record("parent")); // unarchive: not an archive event
+    observer.applyUpdate(record("parent"));
+    expect(observer.get("parent")?.archivedAt).toBeNull();
     observer.noteCreated(hookAgent("fresh"));
     observer.noteOpened(openRequest("fresh"));
-    expect(onArchived).not.toHaveBeenCalled();
-  });
-
-  test("the dispatch stays memory-only: no queue writes are triggered", () => {
-    const { store } = makeStoreStub();
-    const observer = createSessionObserver({ pendingStore: store, onArchived: () => {} });
-    observer.applySnapshot([record("parent")]);
-    observer.applyUpdate(record("parent", { archivedAt: ARCHIVED_AT }));
     expect(store.add).not.toHaveBeenCalled();
     expect(store.remove).not.toHaveBeenCalled();
     expect(store.setError).not.toHaveBeenCalled();

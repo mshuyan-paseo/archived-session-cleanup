@@ -5,16 +5,17 @@
  * reads, forked `paseo` CLI subprocesses, two ad-hoc WebSocket clients and the
  * SDK) into one module:
  *
- *  - Read-only queries (`listAgents`, `reloadAgent`) go through the official
+ *  - Read-only queries (`listAgents`) go through the official
  *    `context.paseo: PaseoApi` provided by the plugin server context, with a
  *    complete pagination loop over `page: { limit, cursor }` /
  *    `pageInfo: { hasMore, nextCursor }`.
- *  - `deleteAgent` / `restoreWorkspace` fill a documented SDK gap: the
- *    high-level `PaseoApi` does not yet expose them, and `PluginServerContext`
- *    offers no long-lived `server.paseo` for background observation at startup.
- *    They share ONE managed local `DaemonClient` connection (lazy connect with
- *    concurrent-connect dedup, transport auto-reconnect, single client id
- *    "archived-session-cleanup-gateway"), released by `dispose()`.
+ *  - `deleteAgent` fills a documented SDK gap: the high-level `PaseoApi` does
+ *    not yet expose it. It uses ONE managed local `DaemonClient` connection
+ *    (lazy connect with concurrent-connect dedup, transport auto-reconnect,
+ *    single client id "archived-session-cleanup-gateway"), released by
+ *    `dispose()`. Background work that needs a `PaseoApi` (the cross-host
+ *    reclaimer's hosts.list / hosts.client) reuses the official `context.paseo`
+ *    handed to the `agent.archive.after` hook instead of a second API instance.
  *  - `resolveWorkspaceStatuses` (W3, Paseo 0.21.3+) replaces the former
  *    read-only `projects/workspaces.json` projection: active membership comes
  *    from a fully paginated official `paseo.workspaces.list` (background
@@ -166,22 +167,8 @@ export interface PaseoGatewayOptions {
 export interface PaseoGateway {
   /** Full paginated agent list through the official plugin-context API. */
   listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]>;
-  /**
-   * Unarchive-capable reload through `ref.reload()`: the daemon's refresh path
-   * clears the archived state and the returned snapshot is re-fetched fresh.
-   */
-  reloadAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
   /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
   deleteAgent(agentId: string): Promise<void>;
-  /**
-   * Managed-connection workspace restore (explicit unarchive flow only).
-   * Inspects the daemon's recovery state first: an already-active workspace
-   * (`workspace_not_archived`) is a no-op success, any other unavailable
-   * reason throws its daemon message, and only a `recoverable` workspace is
-   * actually restored. A restore rejected because another caller restored the
-   * same workspace concurrently is also treated as success.
-   */
-  restoreWorkspace(workspaceId: string): Promise<void>;
   /**
    * W3: official workspace membership check for the audit. Active ids come
    * from a complete pagination of `paseo.workspaces.list` (background included,
@@ -197,12 +184,6 @@ export interface PaseoGateway {
   ): Promise<WorkspaceStatusResolution>;
   /** Long-lived observation on the same managed connection; returns stop(). */
   startObservation(callbacks: GatewayObservationCallbacks): () => void;
-  /**
-   * Task K: a lazily-created PaseoApi on the SAME managed connection for
-   * background (non-RPC) work such as the cross-host reclaim's hosts.list /
-   * hosts.client calls. Reused across callers; released by dispose().
-   */
-  getBackgroundApi(): Promise<PaseoApi>;
   /** Release every subscription and close the managed connection. */
   dispose(): Promise<void>;
 }
@@ -222,8 +203,6 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   let connectPromise: Promise<GatewayDaemonClient> | null = null;
   let disposed = false;
   const observationStops = new Set<() => void>();
-  let backgroundApi: PaseoApi | null = null;
-  let backgroundAbort: AbortController | null = null;
 
   /** Lazy connect with concurrent-connect dedup; reconnects after drops. */
   async function ensureClient(): Promise<GatewayDaemonClient> {
@@ -282,15 +261,6 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       cursor = result.pageInfo.nextCursor;
     }
     throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
-  }
-
-  async function reloadAgent(
-    paseo: PaseoApi,
-    agentId: string,
-  ): Promise<PaseoAgentRecord | null> {
-    const ref = paseo.agents.ref(assertSafeId(agentId, "Paseo agent"));
-    const result = await ref.reload();
-    return result?.agent ? agentRecordFromSnapshot(result.agent) : null;
   }
 
   /**
@@ -375,34 +345,6 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     // The SDK resolves only after the daemon finished close+persist+delete and
     // answered `agent_deleted` — no disk polling needed.
     await daemon.deleteAgent(id);
-  }
-
-  async function restoreWorkspace(workspaceId: string): Promise<void> {
-    const id = assertSafeId(workspaceId, "Paseo workspace");
-    const daemon = await ensureClient();
-    // Inspect BEFORE restoring: the daemon's `restoreWorkspace` throws for
-    // every `unavailable` state, including a workspace that is already active
-    // (restored by an earlier item of the same batch, or never archived at
-    // all). An active workspace needs no restore, so that one state is a
-    // no-op success; every other unavailable reason stays fail-closed.
-    const state = await daemon.inspectWorkspaceRecovery(id);
-    if (state.kind === "unavailable") {
-      if (state.reason === "workspace_not_archived") return;
-      throw new Error(state.message || `Workspace ${id} is unavailable (${state.reason})`);
-    }
-    if (state.kind === "recoverable") {
-      try {
-        await daemon.restoreWorkspace(id);
-      } catch (error) {
-        // Concurrent-restore race: another caller may have restored this very
-        // workspace between the inspect and the restore. Re-inspect and treat
-        // ONLY the confirmed not-archived state as success; a re-inspect that
-        // fails or reports anything else rethrows the original error untouched.
-        const after = await daemon.inspectWorkspaceRecovery(id).catch(() => null);
-        if (after?.kind === "unavailable" && after.reason === "workspace_not_archived") return;
-        throw error;
-      }
-    }
   }
 
   /** Merge the remaining pages after a (possibly partial) first page. */
@@ -599,27 +541,10 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     return stop;
   }
 
-  async function getBackgroundApi(): Promise<PaseoApi> {
-    if (disposed) throw new Error("Paseo gateway is disposed");
-    const daemon = await ensureClient();
-    if (!backgroundApi) {
-      backgroundAbort = new AbortController();
-      backgroundApi = apiFactory(daemon, backgroundAbort.signal);
-    }
-    return backgroundApi;
-  }
-
   async function dispose(): Promise<void> {
     if (disposed) return;
     disposed = true;
     for (const stop of [...observationStops]) stop();
-    if (backgroundApi) {
-      backgroundAbort?.abort();
-      const api = backgroundApi;
-      backgroundApi = null;
-      backgroundAbort = null;
-      await api.dispose().catch(() => {});
-    }
     const pending = connectPromise;
     const instance = client;
     client = null;
@@ -632,12 +557,9 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
   return {
     listAgents,
-    reloadAgent,
     resolveWorkspaceStatuses,
     deleteAgent,
-    restoreWorkspace,
     startObservation,
-    getBackgroundApi,
     dispose,
   };
 }

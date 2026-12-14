@@ -10,6 +10,7 @@ import {
   devinAdapter,
   isDevinEphemeralCandidate,
 } from "./devin";
+import { ownershipOfIds } from "./registry";
 import type { NativeTarget } from "./types";
 
 const SLUG = "private-parsnip";
@@ -125,24 +126,25 @@ describe("devinAdapter", () => {
 
 describe("isDevinEphemeralCandidate", () => {
   const now = 1_000_000;
-  const active = new Set(["owned-slug"]);
+  const active = ownershipOfIds(["owned-slug"]);
+  const isOwned = (id: string) => active.has("devin", id);
   const title = `${DEVIN_TITLE_GENERATION_PREFIX} a cool feature`;
 
   test("matches an idle title-generation session (121s > 120s)", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 121 }, active, now),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 121 }, isOwned, now),
     ).toBe(true);
   });
 
   test("rejects a session idle only 119s (below the default 120s)", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 119 }, active, now),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 119 }, isOwned, now),
     ).toBe(false);
   });
 
   test("rejects exactly at the 120s boundary (strictly greater)", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 120 }, active, now),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 120 }, isOwned, now),
     ).toBe(false);
   });
 
@@ -150,7 +152,7 @@ describe("isDevinEphemeralCandidate", () => {
     expect(
       isDevinEphemeralCandidate(
         { id: SLUG, title: "Regular work session", lastActivityAt: now - 300 },
-        active,
+        isOwned,
         now,
       ),
     ).toBe(false);
@@ -158,28 +160,28 @@ describe("isDevinEphemeralCandidate", () => {
 
   test("rejects an active/owned session", () => {
     expect(
-      isDevinEphemeralCandidate({ id: "owned-slug", title, lastActivityAt: now - 300 }, active, now),
+      isDevinEphemeralCandidate({ id: "owned-slug", title, lastActivityAt: now - 300 }, isOwned, now),
     ).toBe(false);
   });
 
   test("rejects a non-finite lastActivityAt", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: Number.NaN }, active, now),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: Number.NaN }, isOwned, now),
     ).toBe(false);
   });
 
   test("rejects a null title", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title: null, lastActivityAt: now - 300 }, active, now),
+      isDevinEphemeralCandidate({ id: SLUG, title: null, lastActivityAt: now - 300 }, isOwned, now),
     ).toBe(false);
   });
 
   test("honors a custom idleSeconds threshold", () => {
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 121 }, active, now, 200),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 121 }, isOwned, now, 200),
     ).toBe(false);
     expect(
-      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 201 }, active, now, 200),
+      isDevinEphemeralCandidate({ id: SLUG, title, lastActivityAt: now - 201 }, isOwned, now, 200),
     ).toBe(true);
   });
 });
@@ -203,7 +205,7 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
     const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: appdata },
-      activeNativeSessionIds: new Set(["owned-gen"]),
+      activeNativeSessionIds: ownershipOfIds(["owned-gen"]),
     });
     expect(result.warnings).toEqual([]);
     expect(result.items).toHaveLength(1);
@@ -218,7 +220,7 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
     const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: path.join(root, "AppData", "Roaming") },
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result).toEqual({ items: [], warnings: [] });
   });
@@ -228,7 +230,7 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
       home: root,
       env: {},
       platform: "linux",
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result).toEqual({ items: [], warnings: [] });
   });
@@ -241,7 +243,7 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
     const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: appdata },
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result.items).toEqual([]);
     expect(result.warnings).toHaveLength(1);
@@ -258,7 +260,7 @@ describe("devinAdapter.scanEphemeralOrphans", () => {
     const result = await devinAdapter.scanEphemeralOrphans!({
       home: root,
       env: { APPDATA: appdata },
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result.items).toEqual([]);
     expect(result.warnings).toHaveLength(1);

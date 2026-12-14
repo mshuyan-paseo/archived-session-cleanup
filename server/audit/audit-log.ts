@@ -4,10 +4,10 @@
  *
  * Every native/Paseo deletion executed by the cleanup RPC or the consistency
  * repair appends one JSON line here, as does every executed consistency repair
- * (orphan-workspace and cross-host archiving included) and every unarchive, so
- * no state change ever happens without a durable manifest. Appends are
- * serialized per file path and use O_APPEND (`appendFile`), which keeps each
- * small line write atomic on local disks.
+ * (orphan-workspace and cross-host archiving included) and every automatic
+ * cross-host reclaim, so no state change ever happens without a durable
+ * manifest. Appends are serialized per file path and use O_APPEND
+ * (`appendFile`), which keeps each small line write atomic on local disks.
  *
  * P2-A hardening: the log is size-bounded (rotate at 5 MiB, keep 2 archived
  * copies) and the free-form `error` field is sanitized before it is persisted
@@ -24,9 +24,7 @@ export type DeletionAuditSource =
   | "cleanup_rpc"
   | "consistency_repair"
   /** Task K: automatic cross-host child reclaim on parent archive. */
-  | "cross_host_reclaim"
-  /** P2-F: explicit unarchive (restore) is a state change and is audited too. */
-  | "unarchive_rpc";
+  | "cross_host_reclaim";
 
 export type DeletionAuditStatus = "deleted" | "repaired" | "skipped" | "failed" | "missing";
 

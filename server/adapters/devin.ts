@@ -1,9 +1,12 @@
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
+import { unwrapNativeSessionId } from "./extract";
+import { allRows, openReadOnlySqlite } from "./sqlite";
 import type {
   AdapterDependencies,
   EphemeralScanContext,
@@ -26,41 +29,20 @@ const SAFE_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/;
 
 /**
  * Pure predicate for Devin ephemeral orphan candidates: a title-generation
- * session, not owned by any Paseo record, with a finite last-activity timestamp
- * that has been idle strictly longer than idleSeconds (epoch seconds).
+ * session, not owned by any Paseo record of the Devin family, with a finite
+ * last-activity timestamp that has been idle strictly longer than idleSeconds
+ * (epoch seconds).
  */
 export function isDevinEphemeralCandidate(
   session: { id: string; title: string | null; lastActivityAt: number },
-  activeNativeSessionIds: ReadonlySet<string>,
+  isOwned: (nativeSessionId: string) => boolean,
   nowSeconds: number,
   idleSeconds: number = DEFAULT_IDLE_SECONDS,
 ): boolean {
   if (!session.title || !session.title.startsWith(DEVIN_TITLE_GENERATION_PREFIX)) return false;
-  if (activeNativeSessionIds.has(session.id)) return false;
+  if (isOwned(session.id)) return false;
   if (!Number.isFinite(session.lastActivityAt)) return false;
   return nowSeconds - session.lastActivityAt > idleSeconds;
-}
-
-/**
- * Minimal structural contract for the node:sqlite surface this adapter uses.
- * The repo's @types/node predates node:sqlite, so the module is loaded through
- * an indirect dynamic import and typed structurally; a literal
- * `import("node:sqlite")` would not typecheck here. When the database file
- * exists but the module/open/query fails, the error is surfaced as a scan
- * warning — never silently swallowed.
- */
-interface SqliteRow {
-  [column: string]: unknown;
-}
-interface SqliteStatement {
-  all(): SqliteRow[];
-}
-interface SqliteDatabase {
-  prepare(sql: string): SqliteStatement;
-  close(): void;
-}
-interface SqliteModule {
-  DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => SqliteDatabase;
 }
 
 /**
@@ -72,7 +54,10 @@ export const devinAdapter: ProviderLifecycleAdapter = {
   matches: (provider) => provider === "devin",
   capabilities: { hardDelete: true, detectEphemeral: true },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
-    return record.persistence?.nativeHandle ?? record.persistence?.sessionId ?? null;
+    return (
+      unwrapNativeSessionId(record.persistence?.nativeHandle) ??
+      unwrapNativeSessionId(record.persistence?.sessionId)
+    );
   },
   async deleteNative(
     target: NativeTarget,
@@ -125,12 +110,10 @@ export const devinAdapter: ProviderLifecycleAdapter = {
       };
     }
 
-    let db: SqliteDatabase | null = null;
+    let db: DatabaseSync | null = null;
     try {
-      const specifier: string = "node:sqlite";
-      const { DatabaseSync } = (await import(specifier)) as SqliteModule;
-      db = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = db.prepare("SELECT id, title, last_activity_at FROM sessions").all();
+      db = await openReadOnlySqlite(dbPath);
+      const rows = allRows(db.prepare("SELECT id, title, last_activity_at FROM sessions"));
       const nowSeconds = Math.floor(Date.now() / 1000);
       const items: EphemeralScanResult["items"] = [];
       for (const row of rows) {
@@ -140,7 +123,11 @@ export const devinAdapter: ProviderLifecycleAdapter = {
         const lastActivityAt =
           typeof row.last_activity_at === "number" ? row.last_activity_at : Number.NaN;
         const session = { id, title, lastActivityAt };
-        if (!isDevinEphemeralCandidate(session, context.activeNativeSessionIds, nowSeconds)) {
+        if (!isDevinEphemeralCandidate(
+          session,
+          (nativeSessionId) => context.activeNativeSessionIds.has("devin", nativeSessionId),
+          nowSeconds,
+        )) {
           continue;
         }
         items.push({

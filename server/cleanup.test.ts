@@ -27,7 +27,6 @@ function dependencies(
   return {
     deleteProviderSession: async () => "deleted",
     deletePaseoAgent: async () => {},
-    paseoRecordExists: async () => false,
     ...overrides,
   };
 }
@@ -143,23 +142,6 @@ describe("cleanupArchivedAgent", () => {
     expect(result.status).toBe("deleted");
     expect(paseoDeleteCalled).toBe(true);
   });
-
-  test("does not report success when the Paseo record remains after deletion", async () => {
-    const result = await cleanupArchivedAgent({
-      record: record(),
-      allRecords: [record()],
-      dependencies: dependencies({
-        paseoRecordExists: async () => true,
-      }),
-    });
-
-    expect(result).toMatchObject({
-      status: "paseo_failed",
-      providerDeleted: true,
-      paseoDeleted: false,
-      error: "Paseo agent record still exists after deletion",
-    });
-  });
 });
 
 describe("cross-alias shared session protection", () => {
@@ -173,25 +155,6 @@ describe("cross-alias shared session protection", () => {
       persistence: { provider, sessionId },
     });
   }
-
-  test("antigravity-forms live record protects a historical antigravity record with the same native conversation", async () => {
-    let providerDeleteCalled = false;
-    const result = await cleanupArchivedAgent({
-      record: agRecord("old-ag", "antigravity", wrapped),
-      allRecords: [
-        agRecord("old-ag", "antigravity", wrapped),
-        agRecord("live-forms", "antigravity-forms", wrapped),
-      ],
-      dependencies: dependencies({
-        deleteProviderSession: async () => {
-          providerDeleteCalled = true;
-          return "deleted";
-        },
-      }),
-    });
-    expect(result.status).toBe("provider_shared");
-    expect(providerDeleteCalled).toBe(false);
-  });
 
   test("dsh-managed live record protects a historical dsh record with the same native session", async () => {
     const result = await cleanupArchivedAgent({
@@ -234,7 +197,7 @@ describe("cross-alias shared session protection", () => {
     const broken = "plugin:{broken-json";
     const result = await cleanupArchivedAgent({
       record: agRecord("a1", "antigravity", broken),
-      allRecords: [agRecord("a1", "antigravity", broken), agRecord("a2", "antigravity-forms", broken)],
+      allRecords: [agRecord("a1", "antigravity", broken), agRecord("a2", "antigravity", broken)],
       dependencies: dependencies(),
     });
     expect(result.status).toBe("provider_shared");

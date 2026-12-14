@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { RunCommand } from "../run-command";
 import { antigravityAdapter } from "./antigravity";
+import { ownershipOfIds } from "./registry";
 import type { NativeTarget } from "./types";
 
 const UUID = "123e4567-e89b-42d3-a456-426614174000";
@@ -63,9 +64,9 @@ async function openFixtureDb(dbPath: string): Promise<FixtureDb> {
 }
 
 describe("antigravityAdapter", () => {
-  test("matches antigravity and antigravity-forms only", () => {
+  test("matches antigravity only (the legacy antigravity-forms alias was retired)", () => {
     expect(antigravityAdapter.matches("antigravity")).toBe(true);
-    expect(antigravityAdapter.matches("antigravity-forms")).toBe(true);
+    expect(antigravityAdapter.matches("antigravity-forms")).toBe(false);
     expect(antigravityAdapter.matches("codex")).toBe(false);
     expect(antigravityAdapter.capabilities).toEqual({
       hardDelete: true,
@@ -184,7 +185,7 @@ describe("antigravityAdapter", () => {
 
     const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
-      activeNativeSessionIds: new Set([zeroOwned]),
+      activeNativeSessionIds: ownershipOfIds([zeroOwned]),
     });
     expect(result).toEqual({
       items: [
@@ -217,7 +218,7 @@ describe("antigravityAdapter", () => {
 
     const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result).toEqual({
       items: [
@@ -235,7 +236,7 @@ describe("antigravityAdapter", () => {
   test("scan returns a clean empty result when the database is missing", async () => {
     const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result).toEqual({ items: [], warnings: [] });
   });
@@ -246,7 +247,7 @@ describe("antigravityAdapter", () => {
     await writeFile(path.join(dbDir, "conversation_summaries.db"), "this is not a sqlite file");
     const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result.items).toEqual([]);
     expect(result.warnings).toHaveLength(1);
@@ -261,7 +262,7 @@ describe("antigravityAdapter", () => {
     db.close();
     const result = await antigravityAdapter.scanEphemeralOrphans!({
       home: root,
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result.items).toEqual([]);
     expect(result.warnings).toHaveLength(1);

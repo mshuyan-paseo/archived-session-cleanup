@@ -3,10 +3,13 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import type { ArchivedAgentRecord } from "../cleanup";
+import { resolveCommand } from "../command-resolution";
 import { assertSafeId } from "../safe-id";
+import { unwrapNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
   NativeTarget,
+  OpenCodeVersionProbe,
   ProviderLifecycleAdapter,
 } from "./types";
 import { isMissingSessionError, runProviderCommand } from "./util";
@@ -17,7 +20,7 @@ export const opencodeAdapter: ProviderLifecycleAdapter = {
   matches: (provider) => provider === "opencode",
   capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
-    return record.persistence?.sessionId ?? null;
+    return unwrapNativeSessionId(record.persistence?.sessionId);
   },
   async deleteNative(
     target: NativeTarget,
@@ -40,6 +43,55 @@ export const opencodeAdapter: ProviderLifecycleAdapter = {
     }
   },
 };
+
+/**
+ * v0.6.0: `opencode --version` is probed once per process window instead of
+ * once per deleted session (a 200-item batch no longer spawns 200 extra
+ * subprocesses). Only a SUCCESSFUL probe is cached, for a bounded TTL, so an
+ * upgraded CLI (v1 -> v2) is picked up within minutes and a transient failure
+ * is retried on the very next delete instead of being frozen for the process.
+ */
+export const OPENCODE_VERSION_CACHE_TTL_MS = 10 * 60_000;
+
+export function createOpenCodeVersionProbe(
+  options: { ttlMs?: number; now?: () => number } = {},
+): OpenCodeVersionProbe {
+  const ttlMs = options.ttlMs ?? OPENCODE_VERSION_CACHE_TTL_MS;
+  const now = options.now ?? (() => Date.now());
+  let cached: { key: string; value: boolean; expiresAt: number } | null = null;
+  return {
+    async supportsStandalone(dependencies, cwd) {
+      const key = probeKey(dependencies);
+      if (cached && cached.key === key && now() < cached.expiresAt) return cached.value;
+      const probed = await probeOpenCodeVersion(dependencies, cwd);
+      // Only a SUCCESSFUL probe is cached (a genuine v1 answer too); a failed
+      // spawn/timeout is retried on the very next delete instead of being
+      // frozen for the whole process.
+      if (probed.ok) cached = { key, value: probed.supports, expiresAt: now() + ttlMs };
+      else if (cached?.key === key) cached = null;
+      return probed.ok ? probed.supports : false;
+    },
+  };
+}
+
+/** Process-level default probe shared by every batch that injects none. */
+const defaultVersionProbe = createOpenCodeVersionProbe();
+
+/** The probe identity: the resolved executable plus the PATH it resolves on. */
+function probeKey(dependencies: AdapterDependencies): string {
+  const command = dependencies.launchResolver
+    ? "config:opencode"
+    : resolveCommand("opencode", dependencies.env);
+  return `${command}|${dependencies.env?.PATH ?? process.env.PATH ?? ""}`;
+}
+
+async function openCodeSupportsStandalone(
+  dependencies: AdapterDependencies,
+  cwd: string,
+): Promise<boolean> {
+  const probe = dependencies.openCodeVersion ?? defaultVersionProbe;
+  return probe.supportsStandalone(dependencies, cwd);
+}
 
 function isCliSpawnMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -65,15 +117,16 @@ async function openCodeDbAbsent(dependencies: AdapterDependencies): Promise<bool
   }
 }
 
-async function openCodeSupportsStandalone(
+/** One `opencode --version` subprocess; `ok: false` when the CLI could not run. */
+async function probeOpenCodeVersion(
   dependencies: AdapterDependencies,
   cwd: string,
-): Promise<boolean> {
+): Promise<{ ok: true; supports: boolean } | { ok: false }> {
   try {
     const result = await runProviderCommand(dependencies, ["opencode"], "opencode", ["--version"], cwd);
     const version = result.stdout.match(/(\d+)\.(\d+)\.(\d+)/);
-    return version ? Number(version[1]) >= 2 : false;
+    return { ok: true, supports: version ? Number(version[1]) >= 2 : false };
   } catch {
-    return false;
+    return { ok: false };
   }
 }

@@ -393,17 +393,24 @@ test("budget truncation: remainder banner and continuation stay structure clean"
   await unmountStructure(renderer);
 });
 
-test("restore failure: structure clean after a rejected unarchive RPC", async () => {
-  stubList(1);
-  harness.rpcImpls["archived-cleanup.unarchive"] = async () => {
-    throw new Error("restore rpc down");
+test("per-session delete confirmation: structure clean while confirming and after a rejected cleanup RPC", async () => {
+  stubList(2);
+  harness.rpcImpls["archived-cleanup.cleanup"] = async () => {
+    throw new Error("cleanup rpc down");
   };
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "恢复 Title 0" }).props.onPress();
+    renderer.root.findByProps({ accessibilityLabel: "永久删除 Title 0" }).props.onPress();
   });
   assertCleanStructure(renderer.toJSON());
-  expect(harness.toastCalls.some((call) => call.kind === "error" && call.message === "restore rpc down")).toBe(true);
+  expect(
+    hostAll(renderer, (props) => props.label === "确认永久删除"),
+  ).toHaveLength(1);
+  await act(async () => {
+    renderer.root.findByProps({ label: "确认永久删除" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(harness.toastCalls.some((call) => call.kind === "error" && call.message === "cleanup rpc down")).toBe(true);
   await unmountStructure(renderer);
 });
 

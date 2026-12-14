@@ -6,7 +6,7 @@ import { devinAdapter } from "./devin";
 import { dshAdapter } from "./dsh";
 import { extractNativeSessionId as extractGeneric } from "./extract";
 import { opencodeAdapter } from "./opencode";
-import type { AdapterDependencies, ProviderLifecycleAdapter } from "./types";
+import type { AdapterDependencies, NativeSessionOwnership, ProviderLifecycleAdapter } from "./types";
 import { isMissingSessionError } from "./util";
 
 export type { AdapterDependencies, ProviderLifecycleAdapter } from "./types";
@@ -27,8 +27,10 @@ export function getAdapter(provider: string): ProviderLifecycleAdapter | null {
 
 /**
  * Normalize provider aliases to their adapter family so ownership checks
- * treat e.g. `antigravity`/`antigravity-forms` and `dsh`/`dsh-managed` as the
- * same native session namespace. Unknown providers stay themselves.
+ * treat e.g. `dsh`/`dsh-managed` as the same native session namespace. Unknown
+ * providers stay themselves. (The legacy `antigravity-forms` alias was retired
+ * in v0.6.0 after every online host was confirmed to hold zero sessions under
+ * it; `antigravity` is the only Antigravity provider id now.)
  */
 export function resolveProviderFamily(provider: string): string {
   return getAdapter(provider)?.id ?? provider;
@@ -64,8 +66,53 @@ export function sameNativeSessionId(provider: string, left: string, right: strin
 }
 
 /**
- * Delete a provider's native session. Backward-compatible entry point used by
- * the cleanup service and the thin `server/provider-delete.ts` facade.
+ * Build the family-scoped ownership index every ephemeral scan reads: one
+ * canonical id set per provider family, so a raw id shared by two unrelated
+ * providers only protects the family that really owns it.
+ */
+export function createNativeSessionOwnership(
+  agents: readonly ArchivedAgentRecord[],
+): NativeSessionOwnership {
+  const byFamily = new Map<string, Set<string>>();
+  for (const agent of agents) {
+    const nativeSessionId = extractNativeSessionId(agent);
+    if (!nativeSessionId) continue;
+    const family = resolveProviderFamily(agent.provider);
+    const canonical = normalizeNativeSessionId(family, nativeSessionId);
+    const set = byFamily.get(family);
+    if (set) set.add(canonical);
+    else byFamily.set(family, new Set([canonical]));
+  }
+  return {
+    has: (provider, nativeSessionId) =>
+      byFamily
+        .get(resolveProviderFamily(provider))
+        ?.has(normalizeNativeSessionId(provider, nativeSessionId)) === true,
+    forFamily: (provider) => byFamily.get(resolveProviderFamily(provider)) ?? new Set(),
+  };
+}
+
+/**
+ * Family-agnostic ownership for adapters' unit fixtures: the listed ids count
+ * as owned for EVERY provider family (the pre-v0.6.0 flat-set semantics), each
+ * compared in the queried family's canonical spelling so `session-<uuid>` and
+ * `<uuid>` still match for dsh.
+ */
+export function ownershipOfIds(ids: Iterable<string>): NativeSessionOwnership {
+  const owned = [...ids];
+  const forFamily = (provider: string): ReadonlySet<string> =>
+    new Set(owned.map((id) => normalizeNativeSessionId(provider, id)));
+  return {
+    has: (provider, nativeSessionId) =>
+      forFamily(provider).has(normalizeNativeSessionId(provider, nativeSessionId)),
+    forFamily,
+  };
+}
+
+/**
+ * Delete a provider's native session. The one entry point used by the cleanup
+ * service and the consistency repair (the former `server/provider-delete.ts`
+ * facade was removed in v0.6.0).
  */
 export async function deleteProviderSession(
   record: ArchivedAgentRecord,

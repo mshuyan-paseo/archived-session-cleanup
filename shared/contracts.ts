@@ -2,10 +2,11 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /**
- * P2-C: one cleanup/unarchive RPC carries at most this many agent ids. A large
- * selection is split into batches by the client so a single request can never
- * become an unbounded, timeout-prone mega-call. The server contract rejects an
- * over-limit batch outright.
+ * P2-C: one cleanup RPC carries at most this many agent ids. A large
+ * selection is split into batches by the client (CLIENT_BATCH_SIZE=25) so a
+ * single request can never become an unbounded, timeout-prone mega-call. The
+ * server contract rejects an over-limit batch outright; the consistency repair
+ * RPC applies the same cap to its confirmed hard-delete targets.
  */
 export const MAX_BATCH_SIZE = 200;
 
@@ -62,25 +63,8 @@ export const cleanupArchivedSessions = defineRpc({
   }),
 });
 
-export const unarchiveResultSchema = z.object({
-  agentId: z.string(),
-  status: z.enum(["unarchived", "not_found", "failed"]),
-  error: z.string().nullable(),
-});
-
-export const unarchiveArchivedSessions = defineRpc({
-  name: "archived-cleanup.unarchive",
-  input: z.object({
-    agentIds: z.array(z.string()).min(1).max(MAX_BATCH_SIZE),
-  }),
-  output: z.object({
-    results: z.array(unarchiveResultSchema),
-  }),
-});
-
 export type ArchivedSessionItem = z.output<typeof archivedSessionItemSchema>;
 export type CleanupResult = z.output<typeof cleanupResultSchema>;
-export type UnarchiveResult = z.output<typeof unarchiveResultSchema>;
 
 // ---------------------------------------------------------------------------
 // Consistency audit & repair (4 categories after task K)
@@ -183,9 +167,11 @@ export const consistencyRepairRpc = defineRpc({
       /**
        * P4 hard-delete gate: required (non-empty) when executing irreversible
        * categories (`ephemeralOrphans`, `uncleanedNativeResiduals`) with
-       * `dryRun: false`. Only targetIds in this set may be deleted.
+       * `dryRun: false`. Only targetIds in this set may be deleted. The list
+       * is capped at MAX_BATCH_SIZE so one repair RPC stays within the same
+       * time budget as a cleanup batch (the client splits larger previews).
        */
-      confirmTargetIds: z.array(z.string()).optional(),
+      confirmTargetIds: z.array(z.string()).max(MAX_BATCH_SIZE).optional(),
     })
     .superRefine((value, ctx) => {
       const irreversible =

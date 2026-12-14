@@ -40,12 +40,26 @@ export interface EphemeralScanResult {
   warnings: string[];
 }
 
+/**
+ * Family-scoped ownership index (v0.6.0). A native session id counts as
+ * owned only for its OWN provider family (canonical adapter id), so two
+ * providers that happen to use the same raw id never hide each other's
+ * orphans. Ids are compared in the family's canonical spelling.
+ */
+export interface NativeSessionOwnership {
+  /** True when a live Paseo agent of `provider`'s family owns `nativeSessionId`. */
+  has(provider: string, nativeSessionId: string): boolean;
+  /** Every owned id of `provider`'s family, in that family's canonical spelling. */
+  forFamily(provider: string): ReadonlySet<string>;
+}
+
 export interface EphemeralScanContext {
   /**
-   * Unwrapped native session ids owned by Paseo records (archived included).
-   * Anything in this set is never an orphan.
+   * Native session ids owned by Paseo records (archived included), scoped to
+   * each provider family. Anything owned for the scanned provider is never an
+   * orphan.
    */
-  activeNativeSessionIds: ReadonlySet<string>;
+  activeNativeSessionIds: NativeSessionOwnership;
   /** Provider storage root override for tests; defaults to the real home. */
   home?: string;
   env?: NodeJS.ProcessEnv;
@@ -75,6 +89,17 @@ export interface DirectoryIndex {
   transcriptsFor(projectsRoot: string, sessionId: string): Promise<readonly string[]>;
 }
 
+/**
+ * Per-batch `opencode --version` probe (v0.6.0). The caller may create ONE per
+ * RPC batch so a 200-item cleanup spawns the version check at most once
+ * instead of once per session; without an injection the opencode adapter uses
+ * a process-level probe with a bounded TTL (failures are never cached).
+ */
+export interface OpenCodeVersionProbe {
+  /** Resolves true when the CLI reports a v2+ version; never throws. */
+  supportsStandalone(dependencies: AdapterDependencies, cwd: string): Promise<boolean>;
+}
+
 export interface AdapterDependencies {
   runCommand?: RunCommand;
   env?: NodeJS.ProcessEnv;
@@ -90,6 +115,8 @@ export interface AdapterDependencies {
   launchResolver?: ProviderLaunchResolver;
   /** Shared per-batch directory index (see `DirectoryIndex`); optional. */
   claudeProjects?: DirectoryIndex;
+  /** Shared `opencode --version` probe (see `OpenCodeVersionProbe`); optional. */
+  openCodeVersion?: OpenCodeVersionProbe;
 }
 
 export interface ProviderLifecycleAdapter {

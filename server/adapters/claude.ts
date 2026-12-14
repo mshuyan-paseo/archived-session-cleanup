@@ -5,6 +5,7 @@ import path from "node:path";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
+import { unwrapNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
   DirectoryIndex,
@@ -33,7 +34,7 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
   matches: (provider) => provider === "claude",
   capabilities: { hardDelete: true, detectEphemeral: false },
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
-    return record.persistence?.sessionId ?? null;
+    return unwrapNativeSessionId(record.persistence?.sessionId);
   },
   async deleteNative(
     target: NativeTarget,

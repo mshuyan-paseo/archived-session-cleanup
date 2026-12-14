@@ -1,3 +1,4 @@
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 import {
@@ -5,7 +6,6 @@ import {
   consistencyAuditRpc,
   consistencyRepairRpc,
   listArchivedSessions,
-  unarchiveArchivedSessions,
   type CleanupResult,
 } from "./shared/contracts";
 import { runConsistencyAudit, runConsistencyRepair } from "./server/audit/reconciler";
@@ -22,7 +22,6 @@ import { createSessionObserver } from "./server/state/session-observer";
 import {
   cleanupArchivedSessions as cleanupArchivedSessionsService,
   listArchivedSessions as listArchivedSessionsService,
-  unarchiveArchivedSessions as unarchiveArchivedSessionsService,
 } from "./server/service";
 
 function cleanupAuditStatus(status: CleanupResult["status"]): DeletionAuditStatus {
@@ -41,28 +40,32 @@ function cleanupAuditStatus(status: CleanupResult["status"]): DeletionAuditStatu
 }
 
 export default function contribute(server: PluginServerContext) {
-  // One managed gateway connection for delete/restore/observation; read-only
-  // queries use the official context.paseo passed into each RPC handler.
+  // One managed gateway connection for delete + observation; read-only
+  // queries use the official context.paseo passed into each RPC handler and
+  // lifecycle hook (v0.6.0: no separate background API any more).
   const gateway = createPaseoGateway();
   const pendingStore = createPendingNativeCleanupStore();
   const guard = createArchiveGuard();
 
   // Task K: when a LOCAL parent transitions to archived, reclaim its children
   // on every registered online remote host through the same fail-closed guard.
-  // The only trigger is the archive transition — never a child's finished turn.
+  // v0.6.0: the ONLY trigger is the official `agent.archive.after` hook, which
+  // hands the plugin the daemon-backed `context.paseo` for hosts.list /
+  // hosts.client. The hook is the authoritative archive signal (it fires on
+  // every archive transition, including ones the subscription stream may miss
+  // during a reconnect), so the observer no longer dispatches reclaim work.
+  let hookApi: PaseoApi | null = null;
   const reclaimer = createCrossHostReclaimer({
-    getLocalApi: () => gateway.getBackgroundApi(),
+    getLocalApi: async () => {
+      if (!hookApi) {
+        throw new Error("agent.archive.after hook has not provided a Paseo API yet");
+      }
+      return hookApi;
+    },
     gateway,
     guard,
   });
-  const observer = createSessionObserver({
-    pendingStore,
-    onArchived: (agentId) => {
-      void reclaimer.reclaimChildrenOfArchivedParent(agentId).catch((error) =>
-        console.warn("[archived-session-cleanup] cross-host reclaim failed", agentId, error),
-      );
-    },
-  });
+  const observer = createSessionObserver({ pendingStore });
 
   // Startup reconciliation: whichever of the queue load and the initial
   // gateway snapshot finishes first, reconcile once BOTH are ready so a
@@ -86,6 +89,16 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.open.before", async ({ request }) => {
       observer.noteOpened(request);
       return undefined;
+    }),
+    // Cross-host child reclaim: the hook's `paseo` is recorded for the
+    // debounced merged pass, which runs asynchronously after this handler
+    // returns (the daemon keeps the hook's AbortController alive until the
+    // plugin is disposed, and the reclaimer fails closed on its own dispose).
+    server.addHook("agent.archive.after", async ({ agent }, context) => {
+      hookApi = context.paseo;
+      void reclaimer.reclaimChildrenOfArchivedParent(agent.id).catch((error) =>
+        console.warn("[archived-session-cleanup] cross-host reclaim failed", agent.id, error),
+      );
     }),
   ];
 
@@ -141,34 +154,6 @@ export default function contribute(server: PluginServerContext) {
     // A2-4.2: truncated/remainingIds travel with the completed part so the
     // client can queue the never-started ids for a user-visible continue.
     return { results, truncated, remainingIds };
-  });
-
-  server.handle(unarchiveArchivedSessions, async ({ agentIds }, context) => {
-    const results = await unarchiveArchivedSessionsService(agentIds, {
-      paseo: context.paseo,
-      gateway,
-      // P2-F: every unarchive outcome lands in the same durable audit trail as
-      // cleanup/repair, including the workspace it restored.
-      appendAudit: async (entry) => {
-        await appendDeletionAuditEntry(
-          {
-            timestamp: new Date().toISOString(),
-            source: "unarchive_rpc",
-            category: "archivedSessions",
-            targetId: entry.targetId,
-            provider: entry.provider,
-            nativeSessionId: entry.nativeSessionId,
-            workspaceId: entry.workspaceId,
-            status: entry.status,
-            error: entry.error,
-          },
-          {},
-        ).catch((error) =>
-          console.warn("[archived-session-cleanup] unarchive audit log write failed", error),
-        );
-      },
-    });
-    return { results };
   });
 
   server.handle(consistencyAuditRpc, async (_input, context) =>

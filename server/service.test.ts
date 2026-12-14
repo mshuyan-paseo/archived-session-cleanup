@@ -1,4 +1,3 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vitest";
@@ -7,18 +6,8 @@ import type { PaseoApi } from "@getpaseo/client";
 
 import type { ArchivedAgentRecord } from "./cleanup";
 import type { AdapterDependencies } from "./adapters/types";
-import {
-  createPaseoGateway,
-  type GatewayDaemonClient,
-  type PaseoAgentRecord,
-  type PaseoGateway,
-} from "./paseo/gateway";
-import {
-  cleanupArchivedSessions,
-  listArchivedSessions,
-  unarchiveArchivedSessions,
-  type UnarchiveAuditRecord,
-} from "./service";
+import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
+import { cleanupArchivedSessions, listArchivedSessions } from "./service";
 import type {
   PendingNativeCleanupItem,
   PendingNativeCleanupStore,
@@ -26,12 +15,13 @@ import type {
 import { createSessionObserver } from "./state/session-observer";
 
 // Task K: the default provider-delete path must forward the launch resolver to
-// the registry facade. The mock only affects the DEFAULT path; every other
-// test injects its own deleteProviderSession and never touches the facade.
-vi.mock("./provider-delete", () => ({
+// the registry. The partial mock only replaces `deleteProviderSession`; every
+// other test injects its own and `extractNativeSessionId` stays real.
+vi.mock("./adapters/registry", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./adapters/registry")>()),
   deleteProviderSession: vi.fn(async () => "deleted"),
 }));
-import { deleteProviderSession as facadeMock } from "./provider-delete";
+import { deleteProviderSession as facadeMock } from "./adapters/registry";
 
 /** Task G module 5: services run exclusively on the gateway + official API. */
 
@@ -69,20 +59,9 @@ beforeEach(() => {
   });
   gateway = {
     listAgents: vi.fn(async () => records),
-    reloadAgent: vi.fn(async (_paseo: PaseoApi, agentId: string) => {
-      order.push(`reload:${agentId}`);
-      const current = records.find((candidate) => candidate.id === agentId);
-      if (!current) return null;
-      const refreshed = { ...current, archivedAt: null };
-      records = records.map((candidate) => (candidate.id === agentId ? refreshed : candidate));
-      return refreshed;
-    }),
     deleteAgent: vi.fn(async (agentId: string) => {
       order.push(`paseo-delete:${agentId}`);
       records = records.filter((candidate) => candidate.id !== agentId);
-    }),
-    restoreWorkspace: vi.fn(async (workspaceId: string) => {
-      order.push(`restore:${workspaceId}`);
     }),
     startObservation: vi.fn(() => () => {}),
     dispose: vi.fn(async () => {}),
@@ -226,9 +205,9 @@ describe("cleanupArchivedSessions", () => {
     records = [
       record("archived-ag", { provider: "antigravity", persistence: { provider: "antigravity", sessionId: "shared" } }),
       record("live-forms", {
-        provider: "antigravity-forms",
+        provider: "antigravity",
         archivedAt: null,
-        persistence: { provider: "antigravity-forms", sessionId: "shared" },
+        persistence: { provider: "antigravity", sessionId: "shared" },
       }),
     ];
     const { results } = await cleanupArchivedSessions(["archived-ag"], {
@@ -253,266 +232,6 @@ describe("cleanupArchivedSessions", () => {
       providerDeleted: true,
       error: "daemon denied",
     });
-  });
-});
-
-describe("unarchiveArchivedSessions", () => {
-  test("restores the workspace before reloading and verifying the snapshot", async () => {
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-    expect(results).toEqual([{ agentId: "agent-1", status: "unarchived", error: null }]);
-    expect(order).toEqual(["restore:workspace-1", "reload:agent-1"]);
-  });
-
-  test("sessions without a workspace skip the restore step", async () => {
-    records = [record("agent-1", { workspaceId: null })];
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-    expect(results[0]!.status).toBe("unarchived");
-    expect(order).toEqual(["reload:agent-1"]);
-    expect(gateway.restoreWorkspace).not.toHaveBeenCalled();
-  });
-
-  test("restore failure skips reload and keeps batch items independent", async () => {
-    records.push(record("agent-2", { workspaceId: null }));
-    (gateway.restoreWorkspace as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-      new Error("Workspace recovery denied"),
-    );
-    const results = await unarchiveArchivedSessions(["agent-1", "agent-2"], { paseo, gateway });
-    expect(results).toEqual([
-      { agentId: "agent-1", status: "failed", error: "Workspace recovery denied" },
-      { agentId: "agent-2", status: "unarchived", error: null },
-    ]);
-    expect(order).toEqual(["reload:agent-2"]);
-  });
-
-  test("a snapshot still archived after reload is reported as failed", async () => {
-    (gateway.reloadAgent as ReturnType<typeof vi.fn>).mockImplementation(async () => record("agent-1"));
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-    expect(results).toEqual([
-      { agentId: "agent-1", status: "failed", error: "Paseo returned the session as archived" },
-    ]);
-  });
-
-  test("a null reload snapshot is reported as failed", async () => {
-    (gateway.reloadAgent as ReturnType<typeof vi.fn>).mockResolvedValue(null);
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-    expect(results).toEqual([
-      { agentId: "agent-1", status: "failed", error: "Paseo returned no snapshot after reload" },
-    ]);
-  });
-
-  test("missing sessions trigger neither restore nor reload", async () => {
-    const results = await unarchiveArchivedSessions(["missing"], { paseo, gateway });
-    expect(results).toEqual([{ agentId: "missing", status: "not_found", error: null }]);
-    expect(order).toEqual([]);
-  });
-});
-
-describe("unarchive audit trail (P2-F)", () => {
-  test("every outcome is audited with provider/native id/workspace, aligned with cleanup", async () => {
-    records = [record("agent-1"), record("agent-2", { workspaceId: null })];
-    (gateway.restoreWorkspace as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-      new Error("restore denied"),
-    );
-    const audited: UnarchiveAuditRecord[] = [];
-    const results = await unarchiveArchivedSessions(["agent-1", "agent-2", "missing"], {
-      paseo,
-      gateway,
-      appendAudit: async (entry) => {
-        audited.push(entry);
-      },
-    });
-
-    expect(results.map((result) => result.status)).toEqual(["failed", "unarchived", "not_found"]);
-    expect(audited).toEqual([
-      {
-        targetId: "agent-1",
-        provider: "codex",
-        nativeSessionId: "thread-agent-1",
-        workspaceId: "workspace-1",
-        status: "failed",
-        error: "restore denied",
-      },
-      {
-        targetId: "agent-2",
-        provider: "codex",
-        nativeSessionId: "thread-agent-2",
-        workspaceId: null,
-        status: "repaired",
-        error: null,
-      },
-      {
-        targetId: "missing",
-        provider: null,
-        nativeSessionId: null,
-        workspaceId: null,
-        status: "missing",
-        error: null,
-      },
-    ]);
-  });
-
-  test("an audit sink failure never breaks the restore batch", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const results = await unarchiveArchivedSessions(["agent-1"], {
-        paseo,
-        gateway,
-        appendAudit: async () => {
-          throw new Error("disk full");
-        },
-      });
-      expect(results).toEqual([{ agentId: "agent-1", status: "unarchived", error: null }]);
-    } finally {
-      warn.mockRestore();
-    }
-  });
-});
-
-/**
- * Contract regression for the real bug: the daemon's `restoreWorkspace`
- * throws on every unavailable state, including a workspace that is already
- * active. These tests run `unarchiveArchivedSessions` on the REAL
- * `createPaseoGateway` against a stateful fake daemon instead of the
- * always-succeeding mock above.
- */
-describe("unarchiveArchivedSessions through the real gateway (recovery contract)", () => {
-  const NOT_ARCHIVED_MESSAGE =
-    "This workspace is not archived, but it is unavailable from the host.";
-  const DIRECTORY_MISSING_MESSAGE = "Workspace directory is missing";
-  type WorkspaceState = "archived" | "active" | "directory-missing";
-
-  let home: string;
-
-  /** Stateful daemon mirroring workspace-recovery-service: restore flips the workspace to active. */
-  function makeRecoveringDaemon(initial: WorkspaceState) {
-    let workspace: WorkspaceState = initial;
-    const daemon = {
-      isConnected: false,
-      connect: vi.fn(async () => {
-        daemon.isConnected = true;
-      }),
-      close: vi.fn(async () => {
-        daemon.isConnected = false;
-      }),
-      deleteAgent: vi.fn(async (_agentId: string) => {}),
-      subscribe: vi.fn(() => () => {}),
-      inspectWorkspaceRecovery: vi.fn(
-        async (workspaceId: string): Promise<Record<string, unknown>> => {
-          if (workspace === "archived") {
-            return {
-              kind: "recoverable",
-              workspaceId,
-              workspaceName: "Workspace 1",
-              action: "unarchive",
-              branch: null,
-            };
-          }
-          if (workspace === "active") {
-            return {
-              kind: "unavailable",
-              workspaceId,
-              reason: "workspace_not_archived",
-              message: NOT_ARCHIVED_MESSAGE,
-            };
-          }
-          return {
-            kind: "unavailable",
-            workspaceId,
-            reason: "workspace_directory_missing",
-            message: DIRECTORY_MISSING_MESSAGE,
-          };
-        },
-      ),
-      restoreWorkspace: vi.fn(async (_workspaceId: string) => {
-        if (workspace !== "archived") throw new Error(NOT_ARCHIVED_MESSAGE);
-        workspace = "active";
-      }),
-    };
-    return daemon;
-  }
-
-  /** Minimal official API: list returns the current snapshots, ref.reload clears archivedAt. */
-  function makePaseo(initial: PaseoAgentRecord[]) {
-    let current = initial;
-    const reload = vi.fn(async (agentId: string) => {
-      const existing = current.find((candidate) => candidate.id === agentId);
-      if (!existing) return null;
-      const refreshed = { ...existing, archivedAt: null };
-      current = current.map((candidate) => (candidate.id === agentId ? refreshed : candidate));
-      return { agent: refreshed, project: null };
-    });
-    const list = vi.fn(async () => ({
-      requestId: "req-1",
-      subscriptionId: null,
-      entries: current.map((agent) => ({ agent, project: null })),
-      pageInfo: { prevCursor: null, hasMore: false, nextCursor: null },
-    }));
-    const paseo = {
-      agents: { list, ref: vi.fn((agentId: string) => ({ reload: () => reload(agentId) })) },
-    } as unknown as PaseoApi;
-    return { paseo, reload };
-  }
-
-  function makeRealGateway(daemon: ReturnType<typeof makeRecoveringDaemon>) {
-    return createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-    });
-  }
-
-  beforeEach(async () => {
-    home = await mkdtemp(path.join(tmpdir(), "paseo-service-test-"));
-    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
-    await writeFile(path.join(home, "local-credential"), "x".repeat(43), "utf8");
-  });
-
-  afterEach(async () => {
-    await rm(home, { recursive: true, force: true });
-  });
-
-  test("an archived session in an already-active workspace skips the restore and still reloads", async () => {
-    const daemon = makeRecoveringDaemon("active");
-    const { paseo, reload } = makePaseo([record("agent-1")]);
-    const gateway = makeRealGateway(daemon);
-
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-
-    expect(results).toEqual([{ agentId: "agent-1", status: "unarchived", error: null }]);
-    expect(daemon.restoreWorkspace).not.toHaveBeenCalled();
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(reload).toHaveBeenCalledWith("agent-1");
-    await gateway.dispose();
-  });
-
-  test("two sessions of one archived workspace both unarchive; the restore runs only once", async () => {
-    const daemon = makeRecoveringDaemon("archived");
-    const { paseo, reload } = makePaseo([record("agent-1"), record("agent-2")]);
-    const gateway = makeRealGateway(daemon);
-
-    const results = await unarchiveArchivedSessions(["agent-1", "agent-2"], { paseo, gateway });
-
-    expect(results).toEqual([
-      { agentId: "agent-1", status: "unarchived", error: null },
-      { agentId: "agent-2", status: "unarchived", error: null },
-    ]);
-    expect(daemon.restoreWorkspace).toHaveBeenCalledTimes(1);
-    expect(daemon.restoreWorkspace).toHaveBeenCalledWith("workspace-1");
-    expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(2);
-    expect(reload).toHaveBeenCalledTimes(2);
-    await gateway.dispose();
-  });
-
-  test("a workspace that is really unavailable fails with the daemon message and skips the reload", async () => {
-    const daemon = makeRecoveringDaemon("directory-missing");
-    const { paseo, reload } = makePaseo([record("agent-1")]);
-    const gateway = makeRealGateway(daemon);
-
-    const results = await unarchiveArchivedSessions(["agent-1"], { paseo, gateway });
-
-    expect(results).toEqual([{ agentId: "agent-1", status: "failed", error: DIRECTORY_MISSING_MESSAGE }]);
-    expect(daemon.restoreWorkspace).not.toHaveBeenCalled();
-    expect(reload).not.toHaveBeenCalled();
-    await gateway.dispose();
   });
 });
 

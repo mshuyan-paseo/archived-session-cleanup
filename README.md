@@ -333,3 +333,55 @@ consistency-audit behavior is unchanged.
   cleanup removes the command before the settings screen, and the registered
   component renders cleanly with the settings-page `PluginSurfaceProps`
   contract.
+
+2026-12-14 (v0.6.0, post-audit batch B2): the restore (unarchive) flow was
+removed by decision and the remaining cleanup/audit path was modernised. The
+four-category consistency audit, the ghost-session archive repairs
+(`orphanWorkspaceAgents`, `crossHostOrphanChildren`) and the six provider
+hard-delete adapters are unchanged in behaviour.
+
+- Restore removal: `archived-cleanup.unarchive` RPC, `unarchiveArchivedSessions`
+  service, the gateway's `reloadAgent` / `restoreWorkspace`, the
+  `unarchive_rpc` audit source, the screen's restore button and its tests are
+  gone. Paseo core owns unarchiving. The retired `antigravity-forms` provider
+  alias (zero archived sessions on every online host) was removed from the
+  adapter, registry comments and fixtures; `antigravity` is the only
+  Antigravity provider id (the daemon config may still carry the alias for
+  executable resolution).
+- Cross-host reclaim is driven by the official `agent.archive.after` hook
+  (`index.server.ts`), which hands the plugin the daemon-backed
+  `context.paseo`; `SessionObserver` lost its `onArchived` callback and the
+  gateway lost `getBackgroundApi()` (one less `PaseoApi` instance).
+- Consistency repair is bounded like a cleanup batch: at most
+  `MAX_BATCH_SIZE` (200) confirmed hard deletes and a 90s budget per RPC
+  (`confirmTargetIds` is capped by the schema). The layer-3 shared-session
+  guard reads the request's entry snapshot of the live list once instead of
+  re-paginating before every item; the `uncleanedNativeResiduals` branch
+  short-circuits when that list is unavailable.
+- Ephemeral ownership is scoped per provider family
+  (`NativeSessionOwnership`, built by `createNativeSessionOwnership`): a raw
+  session id reused by an unrelated provider no longer hides a real orphan.
+- `opencode --version` is probed once per process window
+  (`createOpenCodeVersionProbe`, 10-minute TTL, failures never cached) instead
+  of once per deleted session.
+- Shared `server/adapters/sqlite.ts` replaces the duplicated `node:sqlite`
+  type stubs (the repo is on `@types/node@^24`, which declares the module).
+  Codex/OpenCode/Claude/Devin extract their native ids through
+  `unwrapNativeSessionId`. The thin `server/provider-delete.ts` facade and
+  the unused `paseoRecordExists` hook were deleted; the cleanup service calls
+  the registry directly.
+- Client: the 991-line screen is split into `client/cleanup-screen.tsx`
+  (orchestrator), `client/audit-section.tsx`, `client/archived-list.tsx` and
+  `client/batch.ts` (`CLIENT_BATCH_SIZE = 25`). The nested `ScrollView` was
+  replaced by a plain `View`: the host settings page already wraps plugin
+  settings screens in its own scroll container (`PageLayout`,
+  `settings-detail-scroll-body`). The live subscription reloads the list only
+  when a session's `archivedAt` changes or a record is removed; streaming
+  updates of active sessions are ignored.
+- Not done (reported to main control): reusing the SDK's
+  `resolveSpawnInvocation` in `server/run-command.ts` is blocked by the
+  canonical UI-structure test gate, which only doubles `@getpaseo/plugin` and
+  `@getpaseo/plugin/client` and rejects any runtime import of
+  `@getpaseo/plugin/server` from server code (CANON-V3-R2 §2.4). The
+  hand-written Windows `.cmd`/`.bat` quoting, POSIX process-group kill and
+  `taskkill /T /F` therefore stay as they were.

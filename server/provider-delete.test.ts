@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, test } from "vitest";
 
-import { deleteProviderSession, type RunCommand } from "./provider-delete";
+import { createOpenCodeVersionProbe } from "./adapters/opencode";
+import { deleteProviderSession } from "./adapters/registry";
+import type { RunCommand } from "./run-command";
 
 describe("deleteProviderSession", () => {
   test("deletes Codex sessions through the Codex CLI", async () => {
@@ -52,7 +54,7 @@ describe("deleteProviderSession", () => {
           sessionId: "ses_123",
         },
       },
-      { runCommand },
+      { runCommand, openCodeVersion: createOpenCodeVersionProbe() },
     );
 
     expect(result).toBe("deleted");
@@ -80,7 +82,7 @@ describe("deleteProviderSession", () => {
           sessionId: "ses_123",
         },
       },
-      { runCommand },
+      { runCommand, openCodeVersion: createOpenCodeVersionProbe() },
     );
 
     expect(result).toBe("deleted");
@@ -248,4 +250,59 @@ describe("provider CLI timeout classification (P1-A)", () => {
       ).rejects.toMatchObject({ code: "TIMEOUT" });
     },
   );
+});
+
+describe("opencode --version probe cache (v0.6.0)", () => {
+  const record = {
+    id: "agent-1",
+    provider: "opencode",
+    cwd: "/workspace/project",
+    archivedAt: "2026-10-22T00:00:00.000Z",
+    persistence: { provider: "opencode", sessionId: "ses_123" },
+  };
+
+  function versionCountingRunCommand(version: string | null) {
+    let versionCalls = 0;
+    const runCommand: RunCommand = async (_command, args) => {
+      if (args[0] === "--version") {
+        versionCalls += 1;
+        if (version === null) throw new Error("spawn opencode ENOENT");
+        return { stdout: version, stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    };
+    return { runCommand, versionCalls: () => versionCalls };
+  }
+
+  test("one successful probe serves a whole batch: two deletes, one --version", async () => {
+    const { runCommand, versionCalls } = versionCountingRunCommand("opencode v2.0.32");
+    const probe = createOpenCodeVersionProbe();
+    const dependencies = { runCommand, openCodeVersion: probe };
+    expect(await deleteProviderSession(record, dependencies)).toBe("deleted");
+    expect(await deleteProviderSession({ ...record, id: "agent-2" }, dependencies)).toBe("deleted");
+    expect(versionCalls()).toBe(1);
+  });
+
+  test("a failed probe is never cached: the next delete retries --version", async () => {
+    const { runCommand, versionCalls } = versionCountingRunCommand(null);
+    const probe = createOpenCodeVersionProbe();
+    const dependencies = { runCommand, openCodeVersion: probe };
+    expect(await deleteProviderSession(record, dependencies)).toBe("deleted");
+    expect(await deleteProviderSession({ ...record, id: "agent-2" }, dependencies)).toBe("deleted");
+    expect(versionCalls()).toBe(2);
+  });
+
+  test("a cached answer expires after the TTL so a CLI upgrade is picked up", async () => {
+    let clock = 1_000_000;
+    const { runCommand, versionCalls } = versionCountingRunCommand("1.19.3");
+    const probe = createOpenCodeVersionProbe({ ttlMs: 1_000, now: () => clock });
+    const dependencies = { runCommand, openCodeVersion: probe };
+    await deleteProviderSession(record, dependencies);
+    clock += 500;
+    await deleteProviderSession(record, dependencies);
+    expect(versionCalls()).toBe(1);
+    clock += 1_000;
+    await deleteProviderSession(record, dependencies);
+    expect(versionCalls()).toBe(2);
+  });
 });

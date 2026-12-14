@@ -5,7 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 
-import { deleteProviderSession, type RunCommand } from "./provider-delete";
+import { deleteProviderSession } from "./adapters/registry";
+import type { RunCommand } from "./run-command";
 import { runCommandWithDefault } from "./run-command";
 
 const execute = promisify(execFile);

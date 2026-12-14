@@ -54,13 +54,12 @@ export interface CleanupArchivedAgentDependencies {
   deleteProviderSession(
     record: ArchivedAgentRecord,
   ): Promise<"deleted" | "missing" | "unsupported">;
-  deletePaseoAgent(agentId: string): Promise<void>;
   /**
-   * Optional existence verification. The gateway's `deleteAgent` resolves only
-   * after the daemon's `agent_deleted` ack, so the service trusts synchronous
-   * completion and injects nothing here (no former 3s disk polling).
+   * Hard-deletes the Paseo record. The gateway's `deleteAgent` resolves only
+   * after the daemon's `agent_deleted` ack, so no post-delete existence poll
+   * is needed (the former `paseoRecordExists` hook was removed in v0.6.0).
    */
-  paseoRecordExists?(agentId: string): Promise<boolean>;
+  deletePaseoAgent(agentId: string): Promise<void>;
 }
 
 export interface CleanupArchivedAgentInput {
@@ -117,12 +116,6 @@ export async function cleanupArchivedAgent(
 
   try {
     await dependencies.deletePaseoAgent(record.id);
-    if (dependencies.paseoRecordExists && (await dependencies.paseoRecordExists(record.id))) {
-      return result(record, "paseo_failed", {
-        providerDeleted: Boolean(persistence),
-        error: "Paseo agent record still exists after deletion",
-      });
-    }
   } catch (error) {
     return result(record, "paseo_failed", {
       providerDeleted: Boolean(persistence),

@@ -68,19 +68,6 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
-/** Default daemon recovery state: an archived workspace that can be unarchived. */
-const RECOVERABLE_UNARCHIVE = {
-  kind: "recoverable",
-  workspaceId: "ws-1",
-  workspaceName: "Workspace 1",
-  action: "unarchive",
-  branch: null,
-} as const;
-
-function unavailable(reason: string, message = `Workspace unavailable: ${reason}`) {
-  return { kind: "unavailable", workspaceId: "ws-1", reason, message } as const;
-}
-
 function makeFakeDaemon() {
   const client = {
     isConnected: false,
@@ -101,10 +88,6 @@ function makeFakeDaemon() {
         hasMore: false,
       }),
     ),
-    inspectWorkspaceRecovery: vi.fn(
-      async (_workspaceId: string): Promise<Record<string, unknown>> => RECOVERABLE_UNARCHIVE,
-    ),
-    restoreWorkspace: vi.fn(async (_workspaceId: string) => {}),
     subscribe: vi.fn((_handler: (event: unknown) => void) => () => {}),
   };
   return client;
@@ -224,43 +207,6 @@ describe("listAgents pagination", () => {
   });
 });
 
-describe("reloadAgent", () => {
-  test("uses ref.reload() and maps the refreshed snapshot", async () => {
-    const reload = vi.fn(async () => ({
-      agent: agentSnapshot("a1", { archivedAt: null, status: "closed" }),
-      project: null,
-    }));
-    const ref = vi.fn(() => ({ reload }));
-    const paseo = { agents: { ref } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-
-    const record = await gateway.reloadAgent(paseo, "a1");
-
-    expect(ref).toHaveBeenCalledWith("a1");
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(record).toMatchObject({ id: "a1", archivedAt: null, status: "closed" });
-    await gateway.dispose();
-  });
-
-  test("returns null when reload yields no snapshot", async () => {
-    const paseo = {
-      agents: { ref: () => ({ reload: async () => null }) },
-    } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    expect(await gateway.reloadAgent(paseo, "a1")).toBeNull();
-    await gateway.dispose();
-  });
-
-  test("refuses an unsafe agent id before touching the API", async () => {
-    const ref = vi.fn();
-    const paseo = { agents: { ref } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    await expect(gateway.reloadAgent(paseo, "../evil")).rejects.toThrow(/unsafe/);
-    expect(ref).not.toHaveBeenCalled();
-    await gateway.dispose();
-  });
-});
-
 describe("managed local connection", () => {
   test("deleteAgent lazily connects once with the gateway client identity", async () => {
     const daemon = makeFakeDaemon();
@@ -314,22 +260,6 @@ describe("managed local connection", () => {
     await gateway.dispose();
   });
 
-  test("restoreWorkspace reuses the same connection (no per-call connect/close)", async () => {
-    const daemon = makeFakeDaemon();
-    const gateway = createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-    });
-
-    await gateway.deleteAgent("agent-1");
-    await gateway.restoreWorkspace("workspace-1");
-
-    expect(daemon.connect).toHaveBeenCalledTimes(1);
-    expect(daemon.close).not.toHaveBeenCalled();
-    expect(daemon.restoreWorkspace).toHaveBeenCalledWith("workspace-1");
-    await gateway.dispose();
-  });
-
   test("reconnects on demand after the connection dropped", async () => {
     const daemon = makeFakeDaemon();
     const gateway = createPaseoGateway({
@@ -363,8 +293,8 @@ describe("managed local connection", () => {
     expect(freshDaemon.deleteAgent).toHaveBeenCalledWith("agent-1");
     expect(failedDaemon.deleteAgent).not.toHaveBeenCalled();
 
-    // The fresh instance stays managed: restore reuses it without reconnecting.
-    await gateway.restoreWorkspace("workspace-1");
+    // The fresh instance stays managed: the next delete reuses it without reconnecting.
+    await gateway.deleteAgent("agent-2");
     expect(factory).toHaveBeenCalledTimes(2);
     expect(freshDaemon.connect).toHaveBeenCalledTimes(1);
     await gateway.dispose();
@@ -385,7 +315,7 @@ describe("managed local connection", () => {
     const gateway = createPaseoGateway({ paseoHome: home, createDaemonClient: factory });
 
     const first = gateway.deleteAgent("agent-1");
-    const second = gateway.restoreWorkspace("workspace-1");
+    const second = gateway.deleteAgent("agent-2");
     await flush(2);
     expect(factory).toHaveBeenCalledTimes(1);
     releaseConnect();
@@ -403,7 +333,6 @@ describe("managed local connection", () => {
     const factory = vi.fn(() => daemon as unknown as GatewayDaemonClient);
     const gateway = createPaseoGateway({ paseoHome: home, createDaemonClient: factory });
     await expect(gateway.deleteAgent(badId)).rejects.toThrow(/unsafe/);
-    await expect(gateway.restoreWorkspace(badId)).rejects.toThrow(/unsafe/);
     expect(factory).not.toHaveBeenCalled();
     await gateway.dispose();
   });
@@ -471,120 +400,6 @@ describe("managed local connection", () => {
     const gateway = createPaseoGateway({ paseoHome: home, createDaemonClient: factory });
     await expect(gateway.deleteAgent("agent-1")).rejects.toThrow(/loopback/);
     expect(factory).not.toHaveBeenCalled();
-    await gateway.dispose();
-  });
-});
-
-describe("restoreWorkspace recovery inspection", () => {
-  type FakeDaemon = ReturnType<typeof makeFakeDaemon>;
-  type InspectResult = Promise<Record<string, unknown>>;
-
-  function makeGateway(daemon: FakeDaemon) {
-    return createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-    });
-  }
-
-  test.each(["unarchive", "restore"] as const)(
-    "inspects first, then restores a recoverable workspace (action %s)",
-    async (action) => {
-      const daemon = makeFakeDaemon();
-      daemon.inspectWorkspaceRecovery.mockResolvedValue({ ...RECOVERABLE_UNARCHIVE, action });
-      const gateway = makeGateway(daemon);
-
-      await expect(gateway.restoreWorkspace("workspace-1")).resolves.toBeUndefined();
-
-      expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(1);
-      expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledWith("workspace-1");
-      expect(daemon.restoreWorkspace).toHaveBeenCalledTimes(1);
-      expect(daemon.restoreWorkspace).toHaveBeenCalledWith("workspace-1");
-      expect(daemon.inspectWorkspaceRecovery.mock.invocationCallOrder[0]!).toBeLessThan(
-        daemon.restoreWorkspace.mock.invocationCallOrder[0]!,
-      );
-      await gateway.dispose();
-    },
-  );
-
-  test("an already-active workspace (workspace_not_archived) skips the restore", async () => {
-    const daemon = makeFakeDaemon();
-    daemon.inspectWorkspaceRecovery.mockResolvedValue(unavailable("workspace_not_archived"));
-    const gateway = makeGateway(daemon);
-
-    await expect(gateway.restoreWorkspace("workspace-1")).resolves.toBeUndefined();
-
-    expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(1);
-    expect(daemon.restoreWorkspace).not.toHaveBeenCalled();
-    await gateway.dispose();
-  });
-
-  test.each([
-    "workspace_not_found",
-    "project_not_found",
-    "project_directory_missing",
-    "workspace_directory_missing",
-    "worktree_branch_missing",
-  ])("fails closed on unavailable reason %s without calling restore", async (reason) => {
-    const daemon = makeFakeDaemon();
-    const state = unavailable(reason);
-    daemon.inspectWorkspaceRecovery.mockResolvedValue(state);
-    const gateway = makeGateway(daemon);
-
-    await expect(gateway.restoreWorkspace("workspace-1")).rejects.toThrow(state.message);
-
-    expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(1);
-    expect(daemon.restoreWorkspace).not.toHaveBeenCalled();
-    await gateway.dispose();
-  });
-
-  test("an unavailable workspace without a daemon message still gets a descriptive error", async () => {
-    const daemon = makeFakeDaemon();
-    daemon.inspectWorkspaceRecovery.mockResolvedValue(unavailable("project_not_found", ""));
-    const gateway = makeGateway(daemon);
-
-    await expect(gateway.restoreWorkspace("workspace-1")).rejects.toThrow(
-      "Workspace workspace-1 is unavailable (project_not_found)",
-    );
-    expect(daemon.restoreWorkspace).not.toHaveBeenCalled();
-    await gateway.dispose();
-  });
-
-  test("a restore rejected because a concurrent caller restored it first is a success", async () => {
-    const daemon = makeFakeDaemon();
-    daemon.inspectWorkspaceRecovery
-      .mockResolvedValueOnce(RECOVERABLE_UNARCHIVE)
-      .mockResolvedValueOnce(unavailable("workspace_not_archived"));
-    daemon.restoreWorkspace.mockRejectedValue(
-      new Error("This workspace is not archived, but it is unavailable from the host."),
-    );
-    const gateway = makeGateway(daemon);
-
-    await expect(gateway.restoreWorkspace("workspace-1")).resolves.toBeUndefined();
-
-    expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(2);
-    expect(daemon.restoreWorkspace).toHaveBeenCalledTimes(1);
-    await gateway.dispose();
-  });
-
-  test.each<[string, (workspaceId: string) => InspectResult]>([
-    ["still recoverable", async () => RECOVERABLE_UNARCHIVE],
-    ["another unavailable reason", async () => unavailable("workspace_directory_missing")],
-    ["a failing re-inspect", async () => {
-      throw new Error("inspect failed");
-    }],
-  ])("rethrows the original restore error when the re-inspect reports %s", async (_label, reinspect) => {
-    const daemon = makeFakeDaemon();
-    daemon.inspectWorkspaceRecovery
-      .mockResolvedValueOnce(RECOVERABLE_UNARCHIVE)
-      .mockImplementationOnce(reinspect);
-    const original = new Error("restore blew up");
-    daemon.restoreWorkspace.mockRejectedValue(original);
-    const gateway = makeGateway(daemon);
-
-    await expect(gateway.restoreWorkspace("workspace-1")).rejects.toBe(original);
-
-    expect(daemon.restoreWorkspace).toHaveBeenCalledTimes(1);
-    expect(daemon.inspectWorkspaceRecovery).toHaveBeenCalledTimes(2);
     await gateway.dispose();
   });
 });
@@ -843,65 +658,6 @@ describe("startObservation", () => {
     // The scheduled retry was cancelled: no further connect attempts.
     expect(daemon.connect).toHaveBeenCalledTimes(1);
     expect(callbacks.onError).toHaveBeenCalledTimes(1);
-    await gateway.dispose();
-  });
-});
-
-describe("getBackgroundApi (task K)", () => {
-  test("lazily connects once and reuses ONE api across callers", async () => {
-    const daemon = makeFakeDaemon();
-    const apiDispose = vi.fn(async () => {});
-    const api = { dispose: apiDispose } as unknown as PaseoApi;
-    const createApi = vi.fn((_client: GatewayDaemonClient, _signal: AbortSignal) => api);
-    const factory = vi.fn(() => daemon as unknown as GatewayDaemonClient);
-    const gateway = createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: factory,
-      createApi,
-    });
-    const first = await gateway.getBackgroundApi();
-    const second = await gateway.getBackgroundApi();
-    expect(first).toBe(second);
-    expect(factory).toHaveBeenCalledTimes(1);
-    expect(createApi).toHaveBeenCalledTimes(1);
-    expect(createApi.mock.calls[0]![0]).toBe(daemon);
-    expect(daemon.connect).toHaveBeenCalledTimes(1);
-    await gateway.dispose();
-    expect(apiDispose).toHaveBeenCalledTimes(1);
-  });
-
-  test("dispose aborts the background signal; later calls reject", async () => {
-    const daemon = makeFakeDaemon();
-    let capturedSignal: AbortSignal | null = null;
-    const api = { dispose: vi.fn(async () => {}) } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-      createApi: (_client, signal) => {
-        capturedSignal = signal;
-        return api;
-      },
-    });
-    await gateway.getBackgroundApi();
-    expect(capturedSignal!.aborted).toBe(false);
-    await gateway.dispose();
-    expect(capturedSignal!.aborted).toBe(true);
-    await expect(gateway.getBackgroundApi()).rejects.toThrow(/disposed/);
-  });
-
-  test("a failed connect leaves no stale background api; the next call reconnects", async () => {
-    const daemon = makeFakeDaemon();
-    daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));
-    const api = { dispose: vi.fn(async () => {}) } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({
-      paseoHome: home,
-      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-      createApi: () => api,
-      logger: { warn: () => {} },
-    });
-    await expect(gateway.getBackgroundApi()).rejects.toThrow("daemon offline");
-    const recovered = await gateway.getBackgroundApi();
-    expect(recovered).toBe(api);
     await gateway.dispose();
   });
 });

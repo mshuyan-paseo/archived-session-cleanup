@@ -21,23 +21,31 @@
  * Shared-native protection keeps its full 3-layer defense:
  *   layer 1 — session-observer refuses to enqueue shared sessions;
  *   layer 2 — the audit filters queued items still shared with live agents;
- *   layer 3 — repair re-fetches the LIVE agent list right before EVERY
- *             irreversible deleteNative call (ephemeralOrphans and
- *             uncleanedNativeResiduals share one guard) and skips shared
- *             sessions, failing closed when the live list is unavailable.
+ *   layer 3 — repair checks EVERY irreversible deleteNative call (ephemeral
+ *             orphans and uncleanedNativeResiduals share one guard) against
+ *             the live agent list and skips shared sessions, failing closed
+ *             when the list is unavailable. Since v0.6.0 one repair RPC is
+ *             bounded (at most MAX_BATCH_SIZE confirmed targets and the same
+ *             90s budget as a cleanup batch) and re-reads the live list once
+ *             per batch instead of once per item: the snapshot is taken at RPC
+ *             entry, so the window in which a sharer can appear unobserved is
+ *             bounded by that budget, and the client re-runs the audit before
+ *             the next batch.
  */
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import type {
-  AuditCategory,
-  ConsistencyAuditReport,
-  ConsistencyRepairReport,
-  EphemeralOrphanItem,
-  RepairResult,
+import {
+  MAX_BATCH_SIZE,
+  type AuditCategory,
+  type ConsistencyAuditReport,
+  type ConsistencyRepairReport,
+  type EphemeralOrphanItem,
+  type RepairResult,
 } from "../../shared/contracts";
 import {
   allAdapters,
+  createNativeSessionOwnership,
   extractNativeSessionId,
   getAdapter as registryGetAdapter,
   resolveProviderFamily,
@@ -88,6 +96,8 @@ export interface AuditDependencies {
   now?: () => Date;
   /** Audit sink override for tests; defaults to the persistent audit log. */
   appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
+  /** v0.6.0: injectable hard-delete batch time budget; defaults to 90s. */
+  repairBudgetMs?: number;
 }
 
 const HARD_DELETE_CONFIRM_ERROR =
@@ -104,6 +114,17 @@ const LIVE_LIST_UNAVAILABLE_ERROR =
  */
 const LIVE_LIST_UNAVAILABLE_PREVIEW =
   "Live Paseo agent list unavailable; cannot verify ownership, preview withheld (fail-closed)";
+
+/**
+ * v0.6.0: one repair RPC executes at most MAX_BATCH_SIZE confirmed hard
+ * deletes (the same cap as a cleanup batch) and stops starting new deletes once
+ * the 90s budget is spent, so a single call can never become an unbounded
+ * mega-call (200 items x 30s provider CLI worst case).
+ */
+export const DEFAULT_REPAIR_BUDGET_MS = 90_000;
+export const REPAIR_BATCH_LIMIT = MAX_BATCH_SIZE;
+const REPAIR_BUDGET_EXHAUSTED = "Repair batch time budget exhausted; rerun the repair to continue";
+const REPAIR_BATCH_LIMIT_REACHED = `Repair batch limit of ${MAX_BATCH_SIZE} targets reached; rerun the repair to continue`;
 
 /**
  * Layer 2/3 helper: is this native session still owned by another live agent?
@@ -147,35 +168,28 @@ type HardDeleteLiveGuard =
 /**
  * Shared-native protection layer 3 (defense in depth), the ONE guard every
  * irreversible `deleteNative` path goes through — `ephemeralOrphans` and
- * `uncleanedNativeResiduals` alike, so the protection is symmetric. Re-fetch the
- * LIVE agent list right before the delete in case a sharer appeared after the
- * audit snapshot: fail closed when the list is unavailable, skip when another
- * live agent still owns the native session. Ownerless targets (ephemeral
- * shells) OMIT `excludeAgentId`, so the sharing check excludes nobody and ANY
- * live holder counts as a sharer; residuals pass their owning agent id. The
- * caller settles (push + audit) with its own targetId semantics; the guard
- * never deletes.
+ * `uncleanedNativeResiduals` alike, so the protection is symmetric. The live
+ * agent list is the repair batch's entry snapshot (read ONCE per RPC through
+ * `gateway.listAgents`, full pagination): fail closed when that list was
+ * unavailable, skip when another live agent still owns the native session.
+ * Ownerless targets (ephemeral shells) OMIT `excludeAgentId`, so the sharing
+ * check excludes nobody and ANY live holder counts as a sharer; residuals pass
+ * their owning agent id. The caller settles (push + audit) with its own
+ * targetId semantics; the guard never deletes.
  */
-async function verifyLiveBeforeHardDelete(
-  dependencies: AuditDependencies,
+function verifyLiveBeforeHardDelete(
+  snapshot: ConsistencySnapshot,
   target: { provider: string; nativeSessionId: string; excludeAgentId?: string },
-): Promise<HardDeleteLiveGuard> {
-  let liveAgents: PaseoAgentRecord[];
-  try {
-    liveAgents = await dependencies.gateway.listAgents(dependencies.paseo);
-  } catch (error) {
-    return {
-      ok: false,
-      status: "failed",
-      error: `${LIVE_LIST_UNAVAILABLE_ERROR}: ${errorMessage(error, "unknown error")}`,
-    };
+): HardDeleteLiveGuard {
+  if (!snapshot.agentsAvailable) {
+    return { ok: false, status: "failed", error: LIVE_LIST_UNAVAILABLE_ERROR };
   }
   if (
     isNativeSessionSharedWithLiveAgents(
       target.provider,
       target.nativeSessionId,
       target.excludeAgentId,
-      liveAgents,
+      snapshot.agents,
     )
   ) {
     return {
@@ -268,11 +282,10 @@ async function collectConsistencySnapshot(
   const crossHostOrphanChildren = crossHostResult.items;
   warnings.push(...crossHostResult.warnings);
 
-  const activeNativeSessionIds = new Set<string>();
-  for (const agent of agents) {
-    const nativeSessionId = extractNativeSessionId(agent);
-    if (nativeSessionId) activeNativeSessionIds.add(nativeSessionId);
-  }
+  // v0.6.0: ownership is scoped per provider family (canonical id spelling),
+  // so an unrelated provider that reuses the same raw session id never hides
+  // another family's real orphan.
+  const activeNativeSessionIds = createNativeSessionOwnership(agents);
   const ephemeralOrphans: EphemeralOrphanItem[] = [];
   for (const adapter of adapters) {
     if (!adapter.capabilities.detectEphemeral || !adapter.scanEphemeralOrphans) continue;
@@ -341,7 +354,7 @@ async function collectConsistencySnapshot(
   return { report, agents, agentsAvailable };
 }
 
-/** Read-only consistency audit across the three invariant classes. */
+/** Read-only consistency audit across the four invariant classes. */
 export async function runConsistencyAudit(
   dependencies: AuditDependencies,
 ): Promise<ConsistencyAuditReport> {
@@ -384,6 +397,7 @@ export async function runConsistencyRepair(
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
   const now = dependencies.now ?? (() => new Date());
+  const repairBudgetMs = dependencies.repairBudgetMs ?? DEFAULT_REPAIR_BUDGET_MS;
   const results: RepairResult[] = [];
   // One directory walk per repair run for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
@@ -411,6 +425,19 @@ export async function runConsistencyRepair(
     status: RepairResult["status"],
     error: string | null = null,
   ) => results.push({ category, targetId, action, status, error });
+
+  // v0.6.0 hard-delete batch gate: every executed irreversible delete passes
+  // here BEFORE touching the provider. Dry runs and reversible archiving are
+  // not counted; the first target is always attempted (never swallowed).
+  const repairStartedAt = now().getTime();
+  let hardDeletesStarted = 0;
+  const hardDeleteGate = (): string | null => {
+    if (hardDeletesStarted >= REPAIR_BATCH_LIMIT) return REPAIR_BATCH_LIMIT_REACHED;
+    if (hardDeletesStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
+      return REPAIR_BUDGET_EXHAUSTED;
+    }
+    return null;
+  };
 
   for (const category of input.categories) {
     if (category === "orphanWorkspaceAgents") {
@@ -550,10 +577,15 @@ export async function runConsistencyRepair(
           push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
+        const gate = hardDeleteGate();
+        if (gate) {
+          push(category, item.nativeSessionId, action, "skipped", gate);
+          continue;
+        }
         // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
         // The shell is ownerless: omit excludeAgentId so the guard's ownerless
         // branch treats ANY live holder of this native session as a sharer.
-        const guard = await verifyLiveBeforeHardDelete(dependencies, {
+        const guard = verifyLiveBeforeHardDelete(snapshot, {
           provider: item.provider,
           nativeSessionId: item.nativeSessionId,
         });
@@ -569,6 +601,7 @@ export async function runConsistencyRepair(
           });
           continue;
         }
+        hardDeletesStarted += 1;
         try {
           const result = await adapter.deleteNative(
             {
@@ -640,6 +673,12 @@ export async function runConsistencyRepair(
           );
           continue;
         }
+        if (!snapshot.agentsAvailable) {
+          // v0.6.0: the pre-delete guard can only fail closed here, so stop
+          // before the queue/adapter work instead of repeating a doomed check.
+          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          continue;
+        }
         if (!confirmIds.has(item.agentId)) {
           push(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
@@ -654,8 +693,13 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
-        // Layer 3: the shared pre-delete live re-check (same guard as ephemeral).
-        const guard = await verifyLiveBeforeHardDelete(dependencies, {
+        const gate = hardDeleteGate();
+        if (gate) {
+          push(category, item.agentId, action, "skipped", gate);
+          continue;
+        }
+        // Layer 3: the shared pre-delete live check (same guard as ephemeral).
+        const guard = verifyLiveBeforeHardDelete(snapshot, {
           provider: entry.provider,
           nativeSessionId: entry.nativeSessionId,
           excludeAgentId: entry.agentId,
@@ -672,6 +716,7 @@ export async function runConsistencyRepair(
           });
           continue;
         }
+        hardDeletesStarted += 1;
         try {
           const result = await adapter.deleteNative(
             {

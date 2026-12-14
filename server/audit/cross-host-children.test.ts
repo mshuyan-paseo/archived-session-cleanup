@@ -14,7 +14,7 @@ import { collectCrossHostOrphanChildren } from "./cross-host-children";
 function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
   return {
     id,
-    provider: "antigravity-forms",
+    provider: "antigravity",
     cwd: "C:\\project",
     workspaceId: "ws-1",
     title: null,
@@ -116,7 +116,7 @@ describe("orphan classification (verified parent)", () => {
     expect(result.items).toEqual([
       {
         agentId: "child-1",
-        provider: "antigravity-forms",
+        provider: "antigravity",
         title: null,
         parentAgentId: "parent-1",
         parentServerId: "srv_remote",

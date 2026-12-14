@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeDshSessionId, dshAdapter, normalizeDshSessionId, resolveDshRoot } from "./dsh";
+import { ownershipOfIds } from "./registry";
 import type { AdapterDependencies, NativeTarget } from "./types";
 
 /**
@@ -313,7 +314,7 @@ describe("scanEphemeralOrphans", () => {
     expect(size).toBeLessThan(500);
 
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       home,
     });
     expect(result).toEqual({
@@ -337,7 +338,7 @@ describe("scanEphemeralOrphans", () => {
     expect(
       (
         await dshAdapter.scanEphemeralOrphans!({
-          activeNativeSessionIds: new Set([uuid]),
+          activeNativeSessionIds: ownershipOfIds([uuid]),
           home,
         })
       ).items,
@@ -345,7 +346,7 @@ describe("scanEphemeralOrphans", () => {
     expect(
       (
         await dshAdapter.scanEphemeralOrphans!({
-          activeNativeSessionIds: new Set([`session-${uuid}`]),
+          activeNativeSessionIds: ownershipOfIds([`session-${uuid}`]),
           home,
         })
       ).items,
@@ -364,7 +365,7 @@ describe("scanEphemeralOrphans", () => {
     await writeTranscript(home, SLUG, randomUUID(), Buffer.from("definitely not zstd data"));
 
     expect(
-      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home })).items,
+      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: ownershipOfIds([]), home })).items,
     ).toEqual([]);
   });
 
@@ -382,7 +383,7 @@ describe("scanEphemeralOrphans", () => {
     expect(size).toBeGreaterThanOrEqual(500);
 
     expect(
-      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home })).items,
+      (await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: ownershipOfIds([]), home })).items,
     ).toEqual([]);
   });
 
@@ -391,7 +392,7 @@ describe("scanEphemeralOrphans", () => {
     const uuid = randomUUID();
     await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}\n\n'));
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       home,
     });
     expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
@@ -400,11 +401,11 @@ describe("scanEphemeralOrphans", () => {
   it("returns an empty result when the sessions root is missing", async () => {
     const home = await makeHome();
     expect(
-      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
+      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: ownershipOfIds([]), home }),
     ).toEqual({ items: [], warnings: [] });
     await mkdir(dshDir(home), { recursive: true });
     expect(
-      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: new Set(), home }),
+      await dshAdapter.scanEphemeralOrphans!({ activeNativeSessionIds: ownershipOfIds([]), home }),
     ).toEqual({ items: [], warnings: [] });
   });
 
@@ -430,7 +431,7 @@ describe("scanEphemeralOrphans", () => {
     const before = await snapshotDsh(home);
     const hitBytes = await readFile(hitFile);
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set([`session-${active}`]),
+      activeNativeSessionIds: ownershipOfIds([`session-${active}`]),
       home,
     });
     expect(result.items.map((item) => item.nativeSessionId)).toEqual([hit]);
@@ -450,7 +451,7 @@ describe("scanEphemeralOrphans", () => {
 
     const result = await dshAdapter.scanEphemeralOrphans!({
       home,
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
     });
     expect(result.items.map((item) => item.nativeSessionId).sort()).toEqual([uuid, workerId].sort());
   });
@@ -466,7 +467,7 @@ describe("scanEphemeralOrphans", () => {
       const home = await makeHome();
       await writeTranscript(home, SLUG, randomUUID(), Buffer.from("placeholder"));
       const result = await freshAdapter.scanEphemeralOrphans!({
-        activeNativeSessionIds: new Set(),
+        activeNativeSessionIds: ownershipOfIds([]),
         home,
       });
       expect(result.items).toEqual([]);
@@ -651,7 +652,7 @@ describe("scanEphemeralOrphans: symmetric session- exclusion (G2-B)", () => {
     const uuid = randomUUID();
     await writeTranscript(home, SLUG, `session-${uuid}`, compress('{"type":"session"}'));
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set([uuid]),
+      activeNativeSessionIds: ownershipOfIds([uuid]),
       home,
     });
     expect(result.items).toEqual([]);
@@ -662,7 +663,7 @@ describe("scanEphemeralOrphans: symmetric session- exclusion (G2-B)", () => {
     const uuid = randomUUID();
     await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set([`session-${uuid}`]),
+      activeNativeSessionIds: ownershipOfIds([`session-${uuid}`]),
       home,
     });
     expect(result.items).toEqual([]);
@@ -675,7 +676,7 @@ describe("scanEphemeralOrphans: symmetric session- exclusion (G2-B)", () => {
     await writeTranscript(home, SLUG, `session-${owned}`, compress('{"type":"session"}'));
     await writeTranscript(home, SLUG, `session-${unowned}`, compress('{"type":"session"}'));
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set([`session-${owned}`]),
+      activeNativeSessionIds: ownershipOfIds([`session-${owned}`]),
       home,
     });
     expect(result.items.map((item) => item.nativeSessionId)).toEqual([`session-${unowned}`]);
@@ -692,14 +693,14 @@ describe("DSH_HOME custom root: scan and delete follow the same resolution", () 
     await writeTranscript(home, SLUG, decoy, compress('{"type":"session"}'));
 
     const viaEnv = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       env: { DSH_HOME: root },
     });
     expect(viaEnv.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
 
     // env wins over an explicit home.
     const viaBoth = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       home,
       env: { DSH_HOME: root },
     });
@@ -707,7 +708,7 @@ describe("DSH_HOME custom root: scan and delete follow the same resolution", () 
 
     // home-only still reads the sandbox (never the host env).
     const viaHome = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       home,
     });
     expect(viaHome.items.map((item) => item.nativeSessionId)).toEqual([decoy]);
@@ -718,7 +719,7 @@ describe("DSH_HOME custom root: scan and delete follow the same resolution", () 
     const uuid = randomUUID();
     await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
     const result = await dshAdapter.scanEphemeralOrphans!({
-      activeNativeSessionIds: new Set(),
+      activeNativeSessionIds: ownershipOfIds([]),
       env: { dsh_home: root },
       platform: "win32",
     });
