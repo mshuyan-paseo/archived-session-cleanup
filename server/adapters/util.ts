@@ -47,12 +47,19 @@ export async function runProviderCommand(
   );
 }
 
+/**
+ * stat() failures meaning "this recorded cwd cannot be used here": missing, not a directory, no
+ * permission (EPERM/EACCES, e.g. a locked or foreign-OS path), malformed (EINVAL), too long or a
+ * symlink loop. All of them fall back to the user directory; other errors (EIO, ...) still throw.
+ */
+const UNUSABLE_CWD_CODES: ReadonlySet<string> = new Set(["ENOENT", "ENOTDIR", "EPERM", "EACCES", "EINVAL", "ENAMETOOLONG", "ELOOP"]);
+
 export async function providerCommandCwd(cwd: string): Promise<string> {
   try {
     if ((await stat(cwd)).isDirectory()) return cwd;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+    if (!UNUSABLE_CWD_CODES.has(code ?? "")) throw error;
   }
   // These CLI operations address global sessions by ID. A moved project must
   // not prevent spawning, and must not be recreated or used as a delete target.

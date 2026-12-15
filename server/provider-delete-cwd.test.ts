@@ -1,11 +1,12 @@
 import { execFile } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, test } from "vitest";
 
 import { deleteProviderSession } from "./adapters/registry";
+import { providerCommandCwd } from "./adapters/util";
 import type { RunCommand } from "./run-command";
 import { runCommandWithDefault } from "./run-command";
 
@@ -86,5 +87,17 @@ describe("provider cleanup after a workspace is moved or removed", () => {
         return result;
       } });
     } finally { await rm(fixture, { recursive: true, force: true }); }
+  });
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("falls back to the user directory when the saved cwd cannot be accessed (EACCES)", async () => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "paseo-cleanup-locked-"));
+    const locked = path.join(fixture, "locked");
+    await mkdir(path.join(locked, "project"), { recursive: true });
+    await chmod(locked, 0o000);
+    try {
+      expect(await providerCommandCwd(path.join(locked, "project"))).toBe(homedir());
+    } finally {
+      await chmod(locked, 0o700);
+      await rm(fixture, { recursive: true, force: true });
+    }
   });
 });
