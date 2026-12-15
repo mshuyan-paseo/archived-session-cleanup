@@ -16,6 +16,15 @@ import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-targ
  * every address form the daemon can record in `paseo.pid` is understood, while
  * non-local remote targets (LAN IPs, hostnames, SSH, relay/pairing offers) are
  * strictly refused.
+ *
+ * v0.6.3 (#13415): `paseo.pid` may carry an `ownerEndpoint` — the daemon's
+ * private local IPC channel (a Windows named pipe with a fresh random name on
+ * every daemon start, or a 0600 Unix socket). A valid local ownerEndpoint is
+ * preferred (`isOwnerIpc: true`): owner sockets are pre-admitted by the daemon,
+ * so no `local-credential` is read and no hello credential is sent. Without it
+ * the legacy track resolves `paseo.pid.listen` → `config.json daemon.listen` →
+ * `127.0.0.1:6767` exactly as before, and the credential read stays tolerant
+ * of a missing file (new daemons no longer write `local-credential`).
  */
 
 function unavailable(reason: string): Error {
@@ -24,20 +33,75 @@ function unavailable(reason: string): Error {
   );
 }
 
-export function resolveLocalDaemonAddress(home: string): string {
-  let rawListen: string | undefined;
+/**
+ * Validates the optional #13415 `ownerEndpoint`. Only genuine local IPC is
+ * accepted: a Windows named pipe (`\\.\pipe\…` / `pipe://…`) or an absolute
+ * Unix socket path (`/…` / `unix:///…`). Remote UNC hosts, directory
+ * traversal, relative paths, TCP/relay/SSH targets and malformed values return
+ * `null` so the caller falls back to the legacy listen track — a non-local
+ * endpoint is never dialed.
+ */
+export function resolveOwnerIpcAddress(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let target;
+  try {
+    target = parseHostTarget(trimmed);
+  } catch {
+    return null;
+  }
+  if (target.kind !== "socket" || !target.socketPath || target.offer) return null;
+  const socketPath = target.socketPath;
+  if (target.url === "ws://localhost/ws") {
+    // Windows named pipe: strip the optional \\.\pipe\ prefix, then refuse an
+    // empty name, traversal, slashes and UNC-like shapes.
+    const prefix = "\\\\.\\pipe\\";
+    const name = socketPath.startsWith(prefix) ? socketPath.slice(prefix.length) : socketPath;
+    if (!name || name.includes("/") || name.includes("..") || name.startsWith("\\\\")) return null;
+  } else {
+    // Unix domain socket: an absolute POSIX path without traversal segments.
+    if (!socketPath.startsWith("/") || socketPath.split("/").includes("..")) return null;
+  }
+  return trimmed;
+}
+
+interface PidInfo {
+  listen?: string;
+  ownerEndpoint?: string;
+}
+
+function readPidInfo(home: string): PidInfo {
   try {
     const lock = JSON.parse(readFileSync(path.join(home, "paseo.pid"), "utf8")) as {
       listen?: unknown;
+      ownerEndpoint?: unknown;
     };
-    if (typeof lock.listen === "string" && lock.listen.trim()) {
-      rawListen = lock.listen.trim();
-    }
+    return {
+      ...(typeof lock.listen === "string" && lock.listen.trim() ? { listen: lock.listen.trim() } : {}),
+      ...(typeof lock.ownerEndpoint === "string" && lock.ownerEndpoint.trim()
+        ? { ownerEndpoint: lock.ownerEndpoint.trim() }
+        : {}),
+    };
   } catch {
-    // Missing or unreadable pid file falls back to the default loopback daemon port.
+    // Missing or unreadable pid file falls back to config / the default loopback port.
+    return {};
   }
-  if (!rawListen) return "127.0.0.1:6767";
+}
 
+function readConfigListen(home: string): string | undefined {
+  try {
+    const config = JSON.parse(readFileSync(path.join(home, "config.json"), "utf8")) as {
+      daemon?: { listen?: unknown };
+    };
+    const listen = config?.daemon?.listen;
+    return typeof listen === "string" && listen.trim() ? listen.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Validates a legacy listen value; throws for anything non-local or undialable. */
+function validateListen(rawListen: string): string {
   // Wildcard listens are dialed through their loopback counterpart.
   const mapped = rawListen
     .replace(/^0\.0\.0\.0:(\d{1,5})$/, "127.0.0.1:$1")
@@ -60,6 +124,49 @@ export function resolveLocalDaemonAddress(home: string): string {
     }
   }
   return mapped;
+}
+
+export interface LocalDaemonEndpoint {
+  /** The address to dial: a local IPC ownerEndpoint or a legacy local listen. */
+  address: string;
+  /** True for the #13415 private IPC channel (owner pre-admission, no credential). */
+  isOwnerIpc: boolean;
+  /**
+   * The validated legacy listen to try ONCE when a stale ownerEndpoint is
+   * transport-unreachable (ENOENT / ECONNREFUSED). Only present with owner IPC.
+   */
+  fallbackAddress?: string;
+}
+
+/**
+ * Dual-track local daemon resolution (#13415). Fresh on every call: Windows
+ * daemons bind a NEW random named pipe on each start, so long-lived connections
+ * must re-read `paseo.pid` on every connect/reconnect attempt instead of
+ * caching the endpoint.
+ */
+export function resolveLocalDaemonEndpoint(home: string): LocalDaemonEndpoint {
+  const pid = readPidInfo(home);
+  const owner = pid.ownerEndpoint ? resolveOwnerIpcAddress(pid.ownerEndpoint) : null;
+  const rawFallback = pid.listen ?? readConfigListen(home);
+  let fallback: string | undefined;
+  try {
+    fallback = rawFallback ? validateListen(rawFallback) : "127.0.0.1:6767";
+  } catch {
+    // A non-local/invalid listen never becomes a dial target. With a valid
+    // owner IPC endpoint it is simply not offered as a fallback; without one
+    // the resolution fails closed below.
+    fallback = undefined;
+  }
+  if (owner) {
+    return { address: owner, isOwnerIpc: true, ...(fallback ? { fallbackAddress: fallback } : {}) };
+  }
+  if (!fallback) throw unavailable("only loopback daemon connections are allowed");
+  return { address: fallback, isOwnerIpc: false };
+}
+
+/** Legacy string form kept for callers/tests: the dial address of the resolution. */
+export function resolveLocalDaemonAddress(home: string): string {
+  return resolveLocalDaemonEndpoint(home).address;
 }
 
 export function readLocalCredentialToken(home: string): string | null {

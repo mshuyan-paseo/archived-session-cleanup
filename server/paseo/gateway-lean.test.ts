@@ -84,6 +84,35 @@ describe("default lean client wiring", () => {
     expect(daemon.close).toHaveBeenCalledTimes(1);
   });
 
+  test("#13415: ownerEndpoint is dialed with a re-resolving transportFactory and NO credential wiring", async () => {
+    const pipe = "\\\\.\\pipe\\paseo-owner-test-abc";
+    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ ownerEndpoint: pipe, listen: "127.0.0.1:7777" }), "utf8");
+    const daemon = makeFakeDaemon();
+    lean.createLeanHostClient.mockReturnValue(daemon);
+    const gateway = createPaseoGateway({ paseoHome: home });
+
+    await gateway.deleteAgent(SAFE_ID);
+
+    const [address, config] = lean.createLeanHostClient.mock.calls[0] as [string, Record<string, unknown>];
+    expect(address).toBe(pipe);
+    // The credential callback is per-attempt: while the resolution is owner IPC
+    // it returns undefined WITHOUT reading the credential file (which exists here).
+    expect(typeof config.localCredential).toBe("function");
+    expect((config.localCredential as () => string | undefined)()).toBeUndefined();
+    // A public transportFactory re-resolves paseo.pid on every attempt.
+    expect(typeof config.transportFactory).toBe("function");
+
+    // Forward contract: once the pid loses ownerEndpoint, the SAME callback
+    // switches to the tolerant legacy credential read.
+    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
+    expect((config.localCredential as () => string | undefined)()).toBe("x".repeat(43));
+    // And with the credential file gone (new daemon), it stays undefined — no ENOENT.
+    await rm(path.join(home, "local-credential"), { force: true });
+    expect((config.localCredential as () => string | undefined)()).toBeUndefined();
+
+    await gateway.dispose();
+  });
+
   test("a failed first connect releases the lean instance; the next attempt re-creates it", async () => {
     const failed = makeFakeDaemon();
     failed.connect.mockRejectedValueOnce(new Error("daemon offline"));

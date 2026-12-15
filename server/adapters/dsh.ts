@@ -42,9 +42,10 @@ const DSH_SESSION_ID_SHAPE = new RegExp(
 );
 
 /**
- * node:zlib gained zstd in Node 23.8 while the repo still types against Node 20.
- * Bind through a feature-detected cast so older runtimes degrade gracefully
- * instead of failing the module load with a missing named export.
+ * node:zlib gained zstd in Node 23.8. The repo types against @types/node@^24
+ * (which declares zstd), but the plugin may still run on older Node runtimes;
+ * bind through a feature-detected cast so those degrade gracefully instead of
+ * failing the module load with a missing named export.
  */
 const zstdDecompressSync = (
   zlib as unknown as { zstdDecompressSync?: (data: NodeJS.ArrayBufferView) => Buffer }

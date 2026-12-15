@@ -18,7 +18,13 @@
  *    validator up front: lower cold-start memory, and responses that carry
  *    `projectId: null` (Paseo 0.21.4 projectless workspaces, e.g.
  *    `workspace.archive.list.response`) are not rejected by strict schema
- *    validation. `DaemonClientCore` exposes the same public surface as
+ *    validation. Since v0.6.3 (#13415) the managed connection prefers the
+ *    daemon's private `ownerEndpoint` IPC (owner pre-admission: no
+ *    local-credential read, no hello credential) and re-resolves `paseo.pid`
+ *    on every connect/reconnect attempt via a custom public transportFactory,
+ *    so a Windows daemon restart's new random pipe name is always picked up;
+ *    a stale ownerEndpoint falls back once to the validated local listen.
+ *    `DaemonClientCore` exposes the same public surface as
  *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
  *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
  *    `GatewayDaemonEvent` types are unchanged. Background work that needs a
@@ -59,7 +65,11 @@ import { errorMessage } from "../adapters/util";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
-import { readLocalCredentialToken, resolveLocalDaemonAddress } from "./local-daemon";
+import { readLocalCredentialToken, resolveLocalDaemonEndpoint } from "./local-daemon";
+import {
+  createLocalDaemonTransportFactory,
+  type LocalDaemonTransportFactory,
+} from "./local-transport";
 
 /** Public SDK type derivation without importing internal entry points. */
 export type GatewayDaemonClient = ReturnType<typeof createLeanHostClient>;
@@ -162,10 +172,23 @@ export interface GatewayObservationCallbacks {
 export interface GatewayClientConfig {
   clientId: string;
   clientType: "cli";
+  /**
+   * Legacy-track credential callback (#13415): re-resolves the endpoint on
+   * every call and returns `undefined` while the current resolution is owner
+   * IPC — the credential file is then never read and the hello carries no
+   * `localCredential`. On the legacy track a missing/invalid file yields
+   * `undefined` (tolerant read), never an exception.
+   */
   localCredential: () => string | undefined;
   connectTimeoutMs: number;
   reconnect: { enabled: boolean };
   suppressSendErrors: boolean;
+  /**
+   * Re-resolves `paseo.pid` on EVERY connect/reconnect attempt (Windows binds
+   * a new random owner pipe per daemon start) and falls back once from a stale
+   * ownerEndpoint to the validated local listen.
+   */
+  transportFactory?: LocalDaemonTransportFactory;
 }
 
 export type GatewayClientFactory = (
@@ -233,14 +256,22 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     if (client && client.isConnected) return client;
     if (!connectPromise) {
       if (!client) {
-        const address = resolveLocalDaemonAddress(paseoHome);
-        client = clientFactory(address, {
+        const endpoint = resolveLocalDaemonEndpoint(paseoHome);
+        client = clientFactory(endpoint.address, {
           clientId: "archived-session-cleanup-gateway",
           clientType: "cli",
-          localCredential: () => readLocalCredentialToken(paseoHome) ?? undefined,
+          localCredential: () => {
+            // Per-attempt decision: owner IPC is pre-admitted (no credential
+            // read, no hello auth); only the legacy track reads the file, and
+            // tolerantly — new daemons no longer write local-credential.
+            const current = resolveLocalDaemonEndpoint(paseoHome);
+            if (current.isOwnerIpc) return undefined;
+            return readLocalCredentialToken(paseoHome) ?? undefined;
+          },
           connectTimeoutMs: 5_000,
           reconnect: { enabled: true },
           suppressSendErrors: true,
+          transportFactory: createLocalDaemonTransportFactory(paseoHome),
         });
       }
       const instance = client;
@@ -249,9 +280,10 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         .then(() => instance)
         .catch((error) => {
           // Connect failed: release the stale instance so the NEXT attempt
-          // re-runs resolveLocalDaemonAddress / clientFactory and picks up an
+          // re-runs resolveLocalDaemonEndpoint / clientFactory and picks up an
           // updated paseo.pid / local-credential (daemon restart may change
-          // the port or credential). Never stay stuck on a failed instance.
+          // the port, the random owner pipe name or the credential). Never
+          // stay stuck on a failed instance.
           if (client === instance) client = null;
           void instance.close().catch(() => {});
           throw error;

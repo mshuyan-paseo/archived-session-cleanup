@@ -1,7 +1,12 @@
 import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
-import { readLocalCredentialToken, resolveLocalDaemonAddress } from "./local-daemon";
+import {
+  readLocalCredentialToken,
+  resolveLocalDaemonAddress,
+  resolveLocalDaemonEndpoint,
+  resolveOwnerIpcAddress,
+} from "./local-daemon";
 
 /**
  * Migrated from the former workspace-restore.test.ts (task G module 1): the
@@ -97,6 +102,99 @@ describe("resolveLocalDaemonAddress", () => {
   ])("refuses remote, tunneled or malformed target %s", (rawListen) => {
     harness.files.set(pidFile, JSON.stringify({ listen: rawListen }));
     expect(() => resolveLocalDaemonAddress(home)).toThrow(/loopback/);
+  });
+});
+
+describe("resolveLocalDaemonEndpoint (#13415 dual-track)", () => {
+  const configFile = path.join(home, "config.json");
+
+  test("a valid local ownerEndpoint wins and keeps the validated listen as fallback", () => {
+    harness.files.set(pidFile, JSON.stringify({
+      ownerEndpoint: "\\\\.\\pipe\\paseo-owner-0123abcd",
+      listen: "127.0.0.1:7777",
+    }));
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({
+      address: "\\\\.\\pipe\\paseo-owner-0123abcd",
+      isOwnerIpc: true,
+      fallbackAddress: "127.0.0.1:7777",
+    });
+    expect(resolveLocalDaemonAddress(home)).toBe("\\\\.\\pipe\\paseo-owner-0123abcd");
+  });
+
+  test("pipe:// and Unix socket ownerEndpoints are accepted; wildcard fallback maps to loopback", () => {
+    harness.files.set(pidFile, JSON.stringify({ ownerEndpoint: "pipe://paseo-owner-abc", listen: "0.0.0.0:6768" }));
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({
+      address: "pipe://paseo-owner-abc",
+      isOwnerIpc: true,
+      fallbackAddress: "127.0.0.1:6768",
+    });
+    harness.files.set(pidFile, JSON.stringify({ ownerEndpoint: "unix:///tmp/paseo/owner-abc.sock" }));
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({
+      address: "unix:///tmp/paseo/owner-abc.sock",
+      isOwnerIpc: true,
+      fallbackAddress: "127.0.0.1:6767",
+    });
+    harness.files.set(pidFile, JSON.stringify({ ownerEndpoint: "/tmp/paseo/owner-abc.sock" }));
+    expect(resolveLocalDaemonEndpoint(home).isOwnerIpc).toBe(true);
+  });
+
+  test("an invalid or remote ownerEndpoint is never dialed: the legacy track answers", () => {
+    for (const ownerEndpoint of [
+      "\\\\other-host\\pipe\\paseo",
+      "pipe://../evil",
+      "pipe://a/b",
+      "unix://relative.sock",
+      "/tmp/../etc/passwd",
+      "192.168.1.20:6767",
+      "ws://example.com/ws",
+      "ssh://user@127.0.0.1:22",
+      "   ",
+    ]) {
+      harness.files.set(pidFile, JSON.stringify({ ownerEndpoint, listen: "127.0.0.1:7777" }));
+      expect(resolveLocalDaemonEndpoint(home)).toEqual({
+        address: "127.0.0.1:7777",
+        isOwnerIpc: false,
+      });
+    }
+  });
+
+  test("a non-local listen is not offered as an owner fallback", () => {
+    harness.files.set(pidFile, JSON.stringify({
+      ownerEndpoint: "\\\\.\\pipe\\paseo-owner-abc",
+      listen: "192.168.1.5:6767",
+    }));
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({
+      address: "\\\\.\\pipe\\paseo-owner-abc",
+      isOwnerIpc: true,
+    });
+  });
+
+  test("without ownerEndpoint the fallback chain is pid.listen → config.daemon.listen → default", () => {
+    harness.files.delete(pidFile);
+    harness.files.set(configFile, JSON.stringify({ daemon: { listen: "localhost:6768" } }));
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({ address: "localhost:6768", isOwnerIpc: false });
+
+    harness.files.set(configFile, "{ corrupt");
+    expect(resolveLocalDaemonEndpoint(home)).toEqual({ address: "127.0.0.1:6767", isOwnerIpc: false });
+
+    harness.files.set(pidFile, JSON.stringify({ listen: "127.0.0.1:7777" }));
+    expect(resolveLocalDaemonEndpoint(home).address).toBe("127.0.0.1:7777");
+  });
+
+  test("a remote config.daemon.listen without pid listen still fails closed", () => {
+    harness.files.delete(pidFile);
+    harness.files.set(configFile, JSON.stringify({ daemon: { listen: "192.168.1.5:6767" } }));
+    expect(() => resolveLocalDaemonEndpoint(home)).toThrow(/loopback/);
+  });
+
+  test("resolveOwnerIpcAddress accepts genuine local IPC and refuses everything else", () => {
+    expect(resolveOwnerIpcAddress("\\\\.\\pipe\\paseo-owner-abc")).toBe("\\\\.\\pipe\\paseo-owner-abc");
+    expect(resolveOwnerIpcAddress("pipe://paseo-owner-abc")).toBe("pipe://paseo-owner-abc");
+    expect(resolveOwnerIpcAddress("/tmp/owner.sock")).toBe("/tmp/owner.sock");
+    expect(resolveOwnerIpcAddress("unix:///tmp/owner.sock")).toBe("unix:///tmp/owner.sock");
+    for (const raw of ["\\\\other\\pipe\\x", "pipe://..", "pipe://a/b", "relative.sock", "/tmp/../x", "127.0.0.1:6767", ""]) {
+      expect(resolveOwnerIpcAddress(raw)).toBeNull();
+    }
   });
 });
 
