@@ -104,17 +104,23 @@ const harness = vi.hoisted(() => {
             })),
           };
         }
+        // A2-ASC-1: faithfully mirror the server's single-RPC contract — it answers
+        // with the FULL category snapshot: this batch's confirmTargetIds are
+        // repaired, every other snapshot target is skipped with the exact
+        // "Not in confirmTargetIds; skipped" reason. The client must filter these
+        // per batch so multi-batch totals stay exact (no inflated skipped rows).
         return {
           dryRun: false,
-          results: targets
-            .filter((targetId) => confirmed.includes(targetId))
-            .map((targetId) => ({
+          results: targets.map((targetId) => {
+            const isConfirmed = confirmed.includes(targetId);
+            return {
               category,
               targetId,
               action: "delete",
-              status: "repaired" as const,
-              error: null,
-            })),
+              status: isConfirmed ? ("repaired" as const) : ("skipped" as const),
+              error: isConfirmed ? null : "Not in confirmTargetIds; skipped",
+            };
+          }),
         };
       }
       return {
@@ -1045,10 +1051,11 @@ test("hard-delete confirmation submits >200 targets in bounded serial batches", 
   }
   // Every previewed target is submitted exactly once, in preview order.
   expect(executions.flatMap((input) => input.confirmTargetIds!)).toEqual(harness.state.hardTargets);
-  // All batch results are aggregated into ONE rendered summary.
-  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toBe(
-    `执行结果（共 ${total} 项）`,
-  );
+  // All batch results are aggregated into ONE rendered summary: exactly N repaired,
+  // zero spurious skipped/failed rows from the other batches' snapshot targets.
+  const summary405 = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary405.props.label).toBe(`执行结果（共 ${total} 项）`);
+  expect(summary405.props.hint).toBe(`已修复 ${total} · 计划 0 · 跳过 0 · 失败 0`);
   expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
   expect(harness.toastError).not.toHaveBeenCalled();
 
@@ -1079,15 +1086,21 @@ test("a failed hard-delete batch keeps the already-applied results visible and r
       }
       executions += 1;
       if (executions === 2) throw new Error("daemon went offline");
+      // Faithful full-snapshot answer: this batch repaired, every other target
+      // skipped — so `applied` must contain ONLY the 25 already-applied targets.
+      const confirmed = input.confirmTargetIds ?? [];
       return {
         dryRun: false,
-        results: (input.confirmTargetIds ?? []).map((targetId) => ({
-          category,
-          targetId,
-          action: "delete",
-          status: "repaired" as const,
-          error: null,
-        })),
+        results: harness.state.hardTargets.map((targetId) => {
+          const isConfirmed = confirmed.includes(targetId);
+          return {
+            category,
+            targetId,
+            action: "delete",
+            status: isConfirmed ? ("repaired" as const) : ("skipped" as const),
+            error: isConfirmed ? null : "Not in confirmTargetIds; skipped",
+          };
+        }),
       };
     },
   );
@@ -1103,10 +1116,11 @@ test("a failed hard-delete batch keeps the already-applied results visible and r
   });
 
   expect(harness.toastError).toHaveBeenCalledWith("daemon went offline");
-  // The first batch (25 targets) already applied server-side: it stays rendered.
-  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toBe(
-    "执行结果（共 25 项）",
-  );
+  // The first batch (25 targets) already applied server-side: it stays rendered,
+  // with NO spurious skipped rows from the other 35 snapshot targets.
+  const summary60 = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary60.props.label).toBe("执行结果（共 25 项）");
+  expect(summary60.props.hint).toBe("已修复 25 · 计划 0 · 跳过 0 · 失败 0");
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
   // The re-audit makes the remaining 35 targets visible again.
   expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);

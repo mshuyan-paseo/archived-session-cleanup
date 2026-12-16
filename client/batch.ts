@@ -63,13 +63,25 @@ export async function submitInBatches<TResult>(
   ids: string[],
   onBatch?: (results: TResult[]) => void,
   batchSize: number = CLIENT_BATCH_SIZE,
+  targetIdOf?: (result: TResult) => string,
 ): Promise<TResult[]> {
   const size = Math.max(1, Math.min(Math.floor(batchSize), MAX_BATCH_SIZE));
   const results: TResult[] = [];
   for (let start = 0; start < ids.length; start += size) {
-    const response = await submit(ids.slice(start, start + size));
-    results.push(...response.results);
-    onBatch?.(response.results);
+    const batch = ids.slice(start, start + size);
+    const response = await submit(batch);
+    // A2-ASC-1: the repair RPC returns a result for EVERY snapshot target in the
+    // category — repaired/failed for this batch's confirmTargetIds, plus
+    // "Not in confirmTargetIds; skipped" for every other target. When `targetIdOf`
+    // is supplied, keep only this batch's targets so multi-batch aggregation is
+    // exactly N results and a partial failure never carries other batches'
+    // spurious skipped rows into `onBatch` / the rendered summary.
+    const batchSet = new Set(batch);
+    const batchResults = targetIdOf
+      ? response.results.filter((result) => batchSet.has(targetIdOf(result)))
+      : response.results;
+    results.push(...batchResults);
+    onBatch?.(batchResults);
   }
   return results;
 }

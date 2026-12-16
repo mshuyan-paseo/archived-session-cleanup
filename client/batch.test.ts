@@ -68,6 +68,57 @@ describe("submitInBatches", () => {
     expect(await submitInBatches(submit, [])).toEqual([]);
     expect(submit).not.toHaveBeenCalled();
   });
+
+  test("A2-ASC-1: keeps only the current batch's targets when the RPC returns the full snapshot", async () => {
+    const ids = Array.from({ length: 60 }, (_, index) => `id-${index}`);
+    const results = await submitInBatches(
+      async (batch) => ({
+        // Faithful server: a result for EVERY snapshot target — repaired for this
+        // batch's confirmTargetIds, "Not in confirmTargetIds; skipped" for the rest.
+        results: ids.map((id) => ({
+          id,
+          status: batch.includes(id) ? "repaired" : "skipped",
+          error: batch.includes(id) ? null : "Not in confirmTargetIds; skipped",
+        })),
+      }),
+      ids,
+      undefined,
+      CLIENT_BATCH_SIZE,
+      (result) => result.id,
+    );
+    // Exactly N results in selection order, all repaired, no spurious skipped rows.
+    expect(results).toHaveLength(ids.length);
+    expect(results.map((result) => result.id)).toEqual(ids);
+    expect(results.every((result) => result.status === "repaired")).toBe(true);
+  });
+
+  test("A2-ASC-1: onBatch only observes the current batch's targets on a mid-run failure", async () => {
+    const ids = Array.from({ length: 50 }, (_, index) => `id-${index}`);
+    const observed: Array<{ id: string; status: string }> = [];
+    let calls = 0;
+    await expect(
+      submitInBatches(
+        async (batch) => {
+          calls += 1;
+          if (calls === 2) throw new Error("batch failed");
+          return {
+            results: ids.map((id) => ({
+              id,
+              status: batch.includes(id) ? "repaired" : "skipped",
+            })),
+          };
+        },
+        ids,
+        (results) => observed.push(...results),
+        25,
+        (result) => result.id,
+      ),
+    ).rejects.toThrow("batch failed");
+    // Only the first batch's 25 targets were applied/observed — no other-batch skips.
+    expect(observed).toHaveLength(25);
+    expect(observed.map((result) => result.id)).toEqual(ids.slice(0, 25));
+    expect(observed.every((result) => result.status === "repaired")).toBe(true);
+  });
 });
 
 describe("callInBatches (cleanup truncation semantics, unchanged)", () => {

@@ -1,7 +1,7 @@
 {
   "name": "paseo-archived-cleanup",
   "private": true,
-  "version": "0.6.3",
+  "version": "0.6.4",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -19,7 +19,7 @@
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.21.4",
+    "@getpaseo/plugin": "0.21.5",
     "@types/node": "^24.19.4",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
@@ -32,8 +32,8 @@
     "zod": "4.6.7"
   },
   "dependencies": {
-    "@getpaseo/client": "0.21.4",
-    "@getpaseo/protocol": "0.21.4",
+    "@getpaseo/client": "0.21.5",
+    "@getpaseo/protocol": "0.21.5",
     "ws": "8.23.2"
   }
 }

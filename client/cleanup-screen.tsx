@@ -418,6 +418,13 @@ export function ArchivedCleanupScreen({
           }),
         targets,
         (batchResults) => applied.push(...batchResults),
+        CLIENT_BATCH_SIZE,
+        // A2-ASC-1: the repair RPC answers with the FULL category snapshot (this
+        // batch's targets repaired/failed, every other target "Not in
+        // confirmTargetIds; skipped"). Keep only this batch's targets so the
+        // aggregated summary is exactly N results and `applied` never carries
+        // other batches' spurious skipped rows on a mid-run failure.
+        (result) => result.targetId,
       );
       setHardConfirm(null);
       setRepairResults(results);
