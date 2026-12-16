@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile, access } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
 import { createOpenCodeVersionProbe } from "./adapters/opencode";
 import { deleteProviderSession } from "./adapters/registry";
@@ -36,6 +36,9 @@ describe("deleteProviderSession", () => {
   });
 
   test("deletes OpenCode 2 sessions through the standalone OpenCode CLI", async () => {
+    // RED LINE: the post-delete DB/storage verification must stay inside a
+    // temp sandbox home — never the real user data root.
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
     const calls: Array<{ command: string; args: string[] }> = [];
     const runCommand: RunCommand = async (command, args) => {
       calls.push({ command, args });
@@ -43,27 +46,32 @@ describe("deleteProviderSession", () => {
       return { stdout: "", stderr: "" };
     };
 
-    const result = await deleteProviderSession(
-      {
-        id: "agent-1",
-        provider: "opencode",
-        cwd: "/workspace/project",
-        archivedAt: "2026-10-22T00:00:00.000Z",
-        persistence: {
+    try {
+      const result = await deleteProviderSession(
+        {
+          id: "agent-1",
           provider: "opencode",
-          sessionId: "ses_123",
+          cwd: "/workspace/project",
+          archivedAt: "2026-10-22T00:00:00.000Z",
+          persistence: {
+            provider: "opencode",
+            sessionId: "ses_123",
+          },
         },
-      },
-      { runCommand, openCodeVersion: createOpenCodeVersionProbe() },
-    );
+        { home, runCommand, openCodeVersion: createOpenCodeVersionProbe() },
+      );
 
-    expect(result).toBe("deleted");
-    expect(path.basename(calls[0]!.command)).toMatch(/^opencode(\.cmd|\.exe)?$/);
-    expect(calls[0]!.args).toEqual(["--version"]);
-    expect(calls[1]!.args).toEqual(["session", "delete", "ses_123", "--standalone"]);
+      expect(result).toBe("deleted");
+      expect(path.basename(calls[0]!.command)).toMatch(/^opencode(\.cmd|\.exe)?$/);
+      expect(calls[0]!.args).toEqual(["--version"]);
+      expect(calls[1]!.args).toEqual(["session", "delete", "ses_123", "--standalone"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   test("deletes OpenCode 1 sessions through the legacy OpenCode CLI", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
     const calls: Array<{ command: string; args: string[] }> = [];
     const runCommand: RunCommand = async (command, args) => {
       calls.push({ command, args });
@@ -71,22 +79,26 @@ describe("deleteProviderSession", () => {
       return { stdout: "", stderr: "" };
     };
 
-    const result = await deleteProviderSession(
-      {
-        id: "agent-1",
-        provider: "opencode",
-        cwd: "/workspace/project",
-        archivedAt: "2026-10-22T00:00:00.000Z",
-        persistence: {
+    try {
+      const result = await deleteProviderSession(
+        {
+          id: "agent-1",
           provider: "opencode",
-          sessionId: "ses_123",
+          cwd: "/workspace/project",
+          archivedAt: "2026-10-22T00:00:00.000Z",
+          persistence: {
+            provider: "opencode",
+            sessionId: "ses_123",
+          },
         },
-      },
-      { runCommand, openCodeVersion: createOpenCodeVersionProbe() },
-    );
+        { home, runCommand, openCodeVersion: createOpenCodeVersionProbe() },
+      );
 
-    expect(result).toBe("deleted");
-    expect(calls[1]!.args).toEqual(["session", "delete", "ses_123"]);
+      expect(result).toBe("deleted");
+      expect(calls[1]!.args).toEqual(["session", "delete", "ses_123"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   test("deletes Claude transcript and sidechain data", async () => {
@@ -332,6 +344,16 @@ describe("opencode --version probe cache (v0.6.0)", () => {
     persistence: { provider: "opencode", sessionId: "ses_123" },
   };
 
+  // RED LINE: every successful delete now verifies DB/storage state; keep it
+  // inside a temp sandbox home.
+  let home: string;
+  beforeEach(async () => {
+    home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-probe-"));
+  });
+  afterEach(async () => {
+    await rm(home, { recursive: true, force: true });
+  });
+
   function versionCountingRunCommand(version: string | null) {
     let versionCalls = 0;
     const runCommand: RunCommand = async (_command, args) => {
@@ -348,7 +370,7 @@ describe("opencode --version probe cache (v0.6.0)", () => {
   test("one successful probe serves a whole batch: two deletes, one --version", async () => {
     const { runCommand, versionCalls } = versionCountingRunCommand("opencode v2.0.32");
     const probe = createOpenCodeVersionProbe();
-    const dependencies = { runCommand, openCodeVersion: probe };
+    const dependencies = { home, runCommand, openCodeVersion: probe };
     expect(await deleteProviderSession(record, dependencies)).toBe("deleted");
     expect(await deleteProviderSession({ ...record, id: "agent-2" }, dependencies)).toBe("deleted");
     expect(versionCalls()).toBe(1);
@@ -357,7 +379,7 @@ describe("opencode --version probe cache (v0.6.0)", () => {
   test("a failed probe is never cached: the next delete retries --version", async () => {
     const { runCommand, versionCalls } = versionCountingRunCommand(null);
     const probe = createOpenCodeVersionProbe();
-    const dependencies = { runCommand, openCodeVersion: probe };
+    const dependencies = { home, runCommand, openCodeVersion: probe };
     expect(await deleteProviderSession(record, dependencies)).toBe("deleted");
     expect(await deleteProviderSession({ ...record, id: "agent-2" }, dependencies)).toBe("deleted");
     expect(versionCalls()).toBe(2);
@@ -367,7 +389,7 @@ describe("opencode --version probe cache (v0.6.0)", () => {
     let clock = 1_000_000;
     const { runCommand, versionCalls } = versionCountingRunCommand("1.19.3");
     const probe = createOpenCodeVersionProbe({ ttlMs: 1_000, now: () => clock });
-    const dependencies = { runCommand, openCodeVersion: probe };
+    const dependencies = { home, runCommand, openCodeVersion: probe };
     await deleteProviderSession(record, dependencies);
     clock += 500;
     await deleteProviderSession(record, dependencies);

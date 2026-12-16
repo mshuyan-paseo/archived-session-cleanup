@@ -7,6 +7,8 @@ import {
   cleanupResultSchema,
   consistencyRepairRpc,
   crossHostOrphanChildSchema,
+  isManualOnlyOrphanReason,
+  MANUAL_ONLY_ORPHAN_REASONS,
   MAX_BATCH_SIZE,
   uncleanedNativeResidualSchema,
 } from "./contracts";
@@ -23,6 +25,17 @@ describe("auditCategorySchema", () => {
     ]);
     expect(auditCategorySchema.safeParse("unsyncedNativeArchives").success).toBe(false);
     expect(auditCategorySchema.safeParse("pendingDeleteRetries").success).toBe(false);
+  });
+});
+
+describe("manual-only orphan reasons (CL-F4)", () => {
+  test("exactly the Antigravity brain/jetbox orphan reasons are manual-only", () => {
+    expect([...MANUAL_ONLY_ORPHAN_REASONS]).toEqual(["brain_orphan", "jetbox_tmp_orphan"]);
+    expect(isManualOnlyOrphanReason("brain_orphan")).toBe(true);
+    expect(isManualOnlyOrphanReason("jetbox_tmp_orphan")).toBe(true);
+    expect(isManualOnlyOrphanReason("zero_step_conversation")).toBe(false);
+    expect(isManualOnlyOrphanReason("header_only_session")).toBe(false);
+    expect(isManualOnlyOrphanReason("")).toBe(false);
   });
 });
 

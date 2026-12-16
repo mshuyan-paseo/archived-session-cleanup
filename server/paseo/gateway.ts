@@ -109,6 +109,8 @@ export interface PaseoAgentRecord {
   runtimeInfo: ArchivedAgentRuntimeInfo | null;
   labels: Record<string, string> | null;
   background: boolean;
+  /** Plugin data stored on the agent (CL-F4 manual-only orphan routing). */
+  metadata?: Record<string, unknown> | null;
   status: PaseoAgentStatus;
   /**
    * Number of live background-work items the agent is waiting on (protocol
@@ -132,6 +134,7 @@ export function agentRecordFromSnapshot(agent: PaseoAgent): PaseoAgentRecord {
     runtimeInfo: agent.runtimeInfo ?? null,
     labels: agent.labels ?? null,
     background: agent.background === true,
+    metadata: agent.metadata ?? null,
     status: agent.status,
     waitingOn: agent.waitingOn ?? null,
     backgroundWork: agent.backgroundWork ?? null,
@@ -213,6 +216,15 @@ export interface PaseoGatewayOptions {
 export interface PaseoGateway {
   /** Full paginated agent list through the official plugin-context API. */
   listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]>;
+  /**
+   * CL-F1: read-only live refresh of ONE agent through the public
+   * `paseo.agents.ref(id).refresh()` contract (the SDK's fetchAgent path).
+   * NEVER `reload()`: reload reopens the provider session and unarchives the
+   * agent. Resolves to the normalized fresh record, or null when the host
+   * reports no such agent. A refresh failure propagates so the caller can
+   * fail closed before any irreversible delete.
+   */
+  refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
   /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
   deleteAgent(agentId: string): Promise<void>;
   /**
@@ -316,6 +328,18 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       cursor = result.pageInfo.nextCursor;
     }
     throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
+  }
+
+  /**
+   * CL-F1: the same read-only per-target refresh the archive guard uses
+   * (archive-guard.ts `ref.refresh()`), exposed for the cleanup batch's
+   * pre-delete live re-check. `refresh()` only fetches the current snapshot;
+   * it never reopens the session and never clears `archivedAt`.
+   */
+  async function refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null> {
+    const id = assertSafeId(agentId, "Paseo agent");
+    const refreshed = await paseo.agents.ref(id).refresh();
+    return refreshed?.agent ? agentRecordFromSnapshot(refreshed.agent) : null;
   }
 
   /**
@@ -612,6 +636,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
   return {
     listAgents,
+    refreshAgent,
     resolveWorkspaceStatuses,
     deleteAgent,
     startObservation,

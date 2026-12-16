@@ -1078,7 +1078,7 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     expect(entries[0]).toMatchObject({ status: "skipped", targetId: "header-shell" });
   });
 
-  test("the guard passes an unowned shell: one live read, then one audited delete", async () => {
+  test("the guard passes an unowned shell: entry read + pre-delete live re-read, then one audited delete", async () => {
     ephemeralItems.push(shell);
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
@@ -1089,7 +1089,9 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     // The delete call is labelled with the ONE synthetic record id helper;
     // that label never participates in the sharing decision.
     expect(dshDeleteNative.mock.calls[0]![0].record.id).toBe("ephemeral-header-shell");
-    expect(gateway.listAgents).toHaveBeenCalledTimes(1);
+    // CL-F1 unified guard: the entry snapshot PLUS the real-time re-read
+    // immediately before the irreversible delete.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
     const entries = await readAuditEntries();
     expect(entries[0]).toMatchObject({ status: "deleted", targetId: "header-shell" });
   });
@@ -1434,15 +1436,34 @@ describe("A2-ASC-4: bounded archive repair (batch limit + shared time budget)", 
 describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)", () => {
   function realGuardDeps(
     archive: Mock<(id: string) => Promise<{ archivedAt: string }>>,
+    liveOverrides: Record<string, { status?: string; archivedAt?: string | null }> = {},
   ): AuditDependencies {
     const fakePaseo = {
       agents: {
         ref: (id: string) => ({
-          // The live per-target refresh answers "idle" even when the batch
-          // snapshot still reads a protected status (the session finished
-          // after the snapshot was taken).
-          refresh: async () => ({ agent: { id, status: "idle" }, project: null }),
-          archive: () => archive(id),
+          // CL-F11: the live refresh answers the CURRENT fixture state (plus
+          // explicit per-id overrides), so a mid-batch state switch is visible
+          // to the guard's direct-descendant refresh.
+          refresh: async () => {
+            const base = agents.find((agent) => agent.id === id);
+            return {
+              agent: {
+                id,
+                status: base?.status ?? "idle",
+                archivedAt: base?.archivedAt ?? null,
+                waitingOn: base?.waitingOn ?? null,
+                backgroundWork: base?.backgroundWork ?? null,
+                ...liveOverrides[id],
+              },
+              project: null,
+            };
+          },
+          archive: async () => {
+            const result = await archive(id);
+            const target = agents.find((agent) => agent.id === id);
+            if (target) target.archivedAt = result.archivedAt;
+            return result;
+          },
         }),
       },
     } as unknown as PaseoApi;
@@ -1531,7 +1552,7 @@ describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)",
     const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
     const report = await runConsistencyRepair(
       { categories: ["orphanWorkspaceAgents"], dryRun: false },
-      realGuardDeps(archive),
+      realGuardDeps(archive, { "stale-running-child": { status: "idle" } }),
     );
     expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
       ["stale-running-child", "repaired"],
@@ -1539,5 +1560,143 @@ describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)",
     ]);
     expect(archive.mock.calls.map((call) => call[0])).toEqual(["stale-running-child", "orphan-parent"]);
     expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+  });
+
+  test("CL-F11: a child that started running MID-BATCH blocks its parent's archive", async () => {
+    // The batch snapshot reads the child idle; by the time the parent is
+    // attempted the child is running live. The guard's direct-descendant
+    // refresh must see the switch and refuse the parent.
+    agents.push(
+      record("orphan-parent", { workspaceId: "ws-archived" }),
+      record("late-busy-child", {
+        workspaceId: "ws-live",
+        status: "idle",
+        labels: { "paseo.parent-agent-id": "orphan-parent" },
+      }),
+    );
+    const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      realGuardDeps(archive, { "late-busy-child": { status: "running" } }),
+    );
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-parent", status: "skipped" });
+    expect(report.results[0]!.error).toContain("late-busy-child");
+    expect(archive).not.toHaveBeenCalled();
+  });
+});
+
+describe("CL-F1 unified pre-delete live re-check (hard-delete channels)", () => {
+  const shell: EphemeralOrphanItem = {
+    provider: "dsh",
+    nativeSessionId: "header-shell",
+    reason: "header_only_session",
+    detail: "120 bytes",
+  };
+
+  test("a sharer appearing AFTER the entry snapshot withholds the ephemeral delete", async () => {
+    ephemeralItems.push(shell);
+    const lateSharer = record("late-sharer", {
+      persistence: { provider: "dsh", sessionId: "header-shell" },
+    });
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(agents) // entry snapshot: no sharer yet
+      .mockImplementation(async () => [...agents, lateSharer]); // pre-delete re-read
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "header-shell",
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "skipped", targetId: "header-shell" });
+  });
+
+  test("a sharer appearing AFTER the entry snapshot withholds the residual delete and keeps it queued", async () => {
+    pendingItems.set("retry-agent", residual("retry-agent"));
+    const lateSharer = record("late-sharer", {
+      persistence: { provider: "dsh", sessionId: "native-retry-agent" },
+    });
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(agents)
+      .mockImplementation(async () => [...agents, lateSharer]);
+
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "retry-agent",
+      status: "skipped",
+      error: "Native session is shared with another active Paseo agent",
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(pendingItems.has("retry-agent")).toBe(true);
+  });
+
+  test("a pre-delete live list failure fails the ephemeral delete closed", async () => {
+    ephemeralItems.push(shell);
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(agents) // entry snapshot succeeds
+      .mockRejectedValue(new Error("daemon offline")); // pre-delete re-read fails
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "header-shell",
+      status: "failed",
+      error: expect.stringContaining("fail-closed"),
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    const entries = await readAuditEntries();
+    expect(entries[0]).toMatchObject({ status: "failed", targetId: "header-shell" });
+  });
+
+  test("a pre-delete live list failure fails the residual delete closed and keeps it queued", async () => {
+    pendingItems.set("retry-agent", residual("retry-agent"));
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(agents)
+      .mockRejectedValue(new Error("daemon offline"));
+
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
+      deps,
+    );
+
+    expect(report.results[0]).toMatchObject({
+      targetId: "retry-agent",
+      status: "failed",
+      error: expect.stringContaining("fail-closed"),
+    });
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(pendingItems.has("retry-agent")).toBe(true);
+  });
+
+  test("CL-F4: manual-only orphan reasons travel to deleteNative as a metadata marker", async () => {
+    const brainId = "99999999-9999-4999-8999-999999999999";
+    const jetboxId = "88888888-8888-4888-8888-888888888888";
+    ephemeralItems.push(
+      { provider: "antigravity", nativeSessionId: brainId, reason: "brain_orphan", detail: "stale" },
+      { provider: "antigravity", nativeSessionId: jetboxId, reason: "jetbox_tmp_orphan", detail: "stale" },
+      { provider: "antigravity", nativeSessionId: "77777777-7777-4777-8777-777777777777", reason: "zero_step_conversation", detail: null },
+    );
+    await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [brainId, jetboxId, "77777777-7777-4777-8777-777777777777"] },
+      deps,
+    );
+    const markers = antigravityDeleteNative.mock.calls.map(
+      (call) => (call[0].record.metadata as Record<string, unknown> | null)?.cleanupOrphanReason ?? null,
+    );
+    expect(markers).toEqual(["brain_orphan", "jetbox_tmp_orphan", null]);
   });
 });

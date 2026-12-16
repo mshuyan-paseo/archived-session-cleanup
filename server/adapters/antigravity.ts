@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { existsSync, type Dirent } from "node:fs";
+import { lstat, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -25,7 +25,63 @@ import {
 
 // Antigravity conversation ids are plain UUID text. Validate the shape before
 // any CLI call so a corrupted record can never reach `agy conversations clean`.
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_CORE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const UUID_PATTERN = new RegExp(`^${UUID_CORE}$`, "i");
+
+/**
+ * CL-F4: root-level `jetbox_summaries_proto.pb.<uuid>.tmp` orphans. The uuid
+ * group is the conversation id; only regular files (never symlinks) qualify.
+ */
+const JETBOX_TMP_PATTERN = new RegExp(`^jetbox_summaries_proto\\.pb\\.(${UUID_CORE})\\.tmp$`, "i");
+
+/** CL-F4: an orphan must be recursively stale for MORE than 7 days. */
+const ORPHAN_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * CL-F4: recursive staleness probe for a brain orphan candidate. Returns the
+ * MAX mtimeMs over the directory itself and every descendant (any recent file
+ * disqualifies the orphan), plus file/byte aggregates for the audit detail.
+ * Symlinks are never followed (their own lstat mtime/size counts), so cycles
+ * and out-of-root traversal are impossible. Read-only: no content is read.
+ */
+async function directoryStaleness(dir: string): Promise<{ maxMs: number; files: number; bytes: number }> {
+  const self = await lstat(dir);
+  let maxMs = self.mtimeMs;
+  let files = 0;
+  let bytes = 0;
+  async function walk(current: string): Promise<void> {
+    const entries = await readdir(current, { withFileTypes: true });
+    for (const entry of entries) {
+      const childPath = path.join(current, entry.name);
+      const info = await lstat(childPath);
+      if (info.mtimeMs > maxMs) maxMs = info.mtimeMs;
+      if (entry.isDirectory()) {
+        await walk(childPath);
+      } else {
+        files += 1;
+        bytes += info.size;
+      }
+    }
+  }
+  await walk(dir);
+  return { maxMs, files, bytes };
+}
+
+function isFileMissing(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** True when the path exists; ENOENT/ENOTDIR is false, any other error throws. */
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch (error) {
+    if (isFileMissing(error)) return false;
+    throw error;
+  }
+}
 
 /**
  * Provider ids this adapter owns. v0.6.0: the legacy `antigravity-forms` alias
@@ -62,6 +118,22 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       throw new Error(
         `Refusing non-UUID Antigravity conversation ID: ${JSON.stringify(id).slice(0, 80)}`,
       );
+    }
+
+    // CL-F4: brain/jetbox orphans have NO conversation_summaries row, so
+    // `agy conversations clean` would answer "not found" and never remove
+    // them. The manual repair flow marks them through record.metadata; route
+    // them to the guarded root-contained rm path, which RE-VERIFIES the full
+    // orphan signature before deleting anything. This marker is only ever set
+    // by the consistency repair's confirmed manual flow — never by an
+    // automatic sweep.
+    const orphanReason = (record.metadata as Record<string, unknown> | null | undefined)
+      ?.cleanupOrphanReason;
+    if (orphanReason === "brain_orphan") {
+      return deleteBrainOrphan(id, dependencies);
+    }
+    if (orphanReason === "jetbox_tmp_orphan") {
+      return deleteJetboxTmpOrphan(id, dependencies);
     }
 
     const maxAttempts = LOCK_RETRY_DELAYS_MS.length + 1;
@@ -116,6 +188,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
         db.prepare("SELECT conversation_id FROM conversation_summaries WHERE step_count = 0"),
       );
       const items: EphemeralScanResult["items"] = [];
+      const warnings: string[] = [];
       for (const row of rows) {
         const id = row.conversation_id;
         // Strict signature: a well-formed UUID with zero steps, not owned by
@@ -136,7 +209,92 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           detail: null,
         });
       }
-      return { items, warnings: [] };
+
+      // CL-F4: brain orphans — UUID directories under brain/ with NO summary
+      // row, NO conversations/<id>.db|.pb, not owned by any Paseo record, and
+      // recursively stale for more than 7 days (ANY recent file disqualifies).
+      // Reported for the MANUAL "audit → click repair" flow only; the repair
+      // re-verifies every signature element and the UI warns that brain
+      // directories may contain `.user_uploaded/` / `scratch/` user files.
+      const summaryIds = new Set<string>();
+      for (const row of allRows(db.prepare("SELECT conversation_id FROM conversation_summaries"))) {
+        if (typeof row.conversation_id === "string") summaryIds.add(row.conversation_id);
+      }
+      const brainDir = path.join(baseDir, "brain");
+      let brainEntries: Dirent[] = [];
+      try {
+        brainEntries = await readdir(brainDir, { withFileTypes: true });
+      } catch (error) {
+        if (!isFileMissing(error)) throw error;
+      }
+      const realBrainDir = brainEntries.length > 0 ? await realpath(brainDir) : null;
+      for (const entry of brainEntries) {
+        const id = entry.name;
+        // Dirent.isDirectory() is false for symlinks; lstat re-checks below.
+        if (!entry.isDirectory() || !UUID_PATTERN.test(id)) continue;
+        if (summaryIds.has(id)) continue;
+        if (context.activeNativeSessionIds.has("antigravity", id)) continue;
+        if (
+          existsSync(path.join(conversationsDir, `${id}.db`)) ||
+          existsSync(path.join(conversationsDir, `${id}.pb`))
+        ) {
+          continue;
+        }
+        const dirPath = path.join(brainDir, id);
+        try {
+          const info = await lstat(dirPath);
+          if (info.isSymbolicLink() || !info.isDirectory()) continue;
+          const real = await realpath(dirPath);
+          if (!realBrainDir || !real.startsWith(realBrainDir + path.sep)) continue;
+          const stale = await directoryStaleness(dirPath);
+          if (Date.now() - stale.maxMs <= ORPHAN_STALE_MS) continue;
+          items.push({
+            provider: "antigravity",
+            nativeSessionId: id,
+            reason: "brain_orphan",
+            detail: `${stale.files} files, ${stale.bytes} bytes, no summary row, stale > 7 days`,
+          });
+        } catch (error) {
+          warnings.push(
+            `antigravity brain orphan scan: cannot verify ${id}: ${errorMessage(error, "unknown error")}`,
+          );
+        }
+      }
+
+      // CL-F4: stale root-level jetbox_summaries_proto.pb.<uuid>.tmp orphans
+      // (regular files only, mtime > 7 days). Same manual-only repair flow.
+      let rootEntries: Dirent[] = [];
+      try {
+        rootEntries = await readdir(baseDir, { withFileTypes: true });
+      } catch (error) {
+        if (!isFileMissing(error)) throw error;
+      }
+      const seenJetboxIds = new Set<string>();
+      for (const entry of rootEntries) {
+        const match = JETBOX_TMP_PATTERN.exec(entry.name);
+        if (!match || !entry.isFile()) continue;
+        const id = match[1]!;
+        if (seenJetboxIds.has(id)) continue;
+        if (context.activeNativeSessionIds.has("antigravity", id)) continue;
+        const filePath = path.join(baseDir, entry.name);
+        try {
+          const info = await lstat(filePath);
+          if (!info.isFile()) continue;
+          if (Date.now() - info.mtimeMs <= ORPHAN_STALE_MS) continue;
+          seenJetboxIds.add(id);
+          items.push({
+            provider: "antigravity",
+            nativeSessionId: id,
+            reason: "jetbox_tmp_orphan",
+            detail: `${entry.name}, ${info.size} bytes, stale > 7 days`,
+          });
+        } catch (error) {
+          warnings.push(
+            `antigravity jetbox tmp scan: cannot verify ${entry.name}: ${errorMessage(error, "unknown error")}`,
+          );
+        }
+      }
+      return { items, warnings };
     } catch (error) {
       // The database exists but the scan failed (module unavailable, locked,
       // permission denied, corrupt, schema change): surface the exact error.
@@ -155,3 +313,129 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
     }
   },
 };
+
+/**
+ * CL-F4: guarded manual repair of a brain orphan. Re-verifies the FULL scan
+ * signature at delete time (regular non-symlink UUID directory, realpath
+ * inside brain/, no summary row, no conversations/<id>.db|.pb, recursively
+ * stale > 7 days), then removes it root-contained and verifies the deletion
+ * on disk. Any signature element that no longer holds throws (fail-closed);
+ * an already-gone directory reports "missing". NEVER calls the agy CLI.
+ */
+async function deleteBrainOrphan(
+  id: string,
+  dependencies: AdapterDependencies,
+): Promise<"deleted" | "missing"> {
+  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const brainDir = path.join(baseDir, "brain");
+  const dirPath = path.join(brainDir, id);
+  let info;
+  try {
+    info = await lstat(dirPath);
+  } catch (error) {
+    if (isFileMissing(error)) return "missing";
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: ${id} is not a regular directory`,
+    );
+  }
+  const realBrainDir = await realpath(brainDir);
+  const realDir = await realpath(dirPath);
+  if (!realDir.startsWith(realBrainDir + path.sep)) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: ${id} resolves outside the brain root`,
+    );
+  }
+  if (
+    existsSync(path.join(baseDir, "conversations", `${id}.db`)) ||
+    existsSync(path.join(baseDir, "conversations", `${id}.pb`))
+  ) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: conversation files reappeared for ${id} (fail-closed)`,
+    );
+  }
+  const dbPath = path.join(baseDir, "conversation_summaries.db");
+  try {
+    await stat(dbPath);
+  } catch (error) {
+    if (isFileMissing(error)) {
+      throw new Error(
+        `Refusing Antigravity brain orphan delete: conversation_summaries.db is unavailable, cannot re-verify the no-summary-row signature for ${id} (fail-closed)`,
+      );
+    }
+    throw error;
+  }
+  let db: DatabaseSync;
+  try {
+    db = await openReadOnlySqlite(dbPath);
+  } catch (error) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: cannot open conversation_summaries.db read-only (${errorMessage(error, "unknown error")}); fail-closed`,
+    );
+  }
+  try {
+    const rows = db
+      .prepare("SELECT conversation_id FROM conversation_summaries WHERE conversation_id = ?")
+      .all(id);
+    if (rows.length > 0) {
+      throw new Error(
+        `Refusing Antigravity brain orphan delete: a summary row reappeared for ${id} (fail-closed)`,
+      );
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Best-effort close.
+    }
+  }
+  const stale = await directoryStaleness(dirPath);
+  if (Date.now() - stale.maxMs <= ORPHAN_STALE_MS) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: recent activity detected in ${id} (fail-closed)`,
+    );
+  }
+  // fs.rm never follows symlinks: contained entries are unlinked, not chased.
+  await rm(dirPath, { recursive: true, force: true });
+  if (await pathExists(dirPath)) {
+    throw new Error(`Antigravity brain orphan ${id} deletion did not take effect on disk`);
+  }
+  return "deleted";
+}
+
+/**
+ * CL-F4: guarded manual repair of a stale jetbox tmp orphan. Re-verifies the
+ * regular-file + staleness signature, removes the exact root-level file and
+ * verifies it is gone. NEVER calls the agy CLI.
+ */
+async function deleteJetboxTmpOrphan(
+  id: string,
+  dependencies: AdapterDependencies,
+): Promise<"deleted" | "missing"> {
+  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const filePath = path.join(baseDir, `jetbox_summaries_proto.pb.${id}.tmp`);
+  let info;
+  try {
+    info = await lstat(filePath);
+  } catch (error) {
+    if (isFileMissing(error)) return "missing";
+    throw error;
+  }
+  if (!info.isFile()) {
+    throw new Error(
+      `Refusing Antigravity jetbox tmp delete: ${filePath} is not a regular file`,
+    );
+  }
+  if (Date.now() - info.mtimeMs <= ORPHAN_STALE_MS) {
+    throw new Error(
+      `Refusing Antigravity jetbox tmp delete: recent activity detected for ${id} (fail-closed)`,
+    );
+  }
+  await rm(filePath, { force: true });
+  if (await pathExists(filePath)) {
+    throw new Error(`Antigravity jetbox tmp orphan ${id} deletion did not take effect on disk`);
+  }
+  return "deleted";
+}

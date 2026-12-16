@@ -1,4 +1,7 @@
+import type { PaseoApi } from "@getpaseo/client";
+
 import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
+import type { PaseoGateway } from "./paseo/gateway";
 
 export interface ArchivedAgentPersistence {
   provider: string;
@@ -26,10 +29,19 @@ export interface ArchivedAgentRecord {
   labels?: Record<string, string> | null;
   /** Hidden helper agents fixed at creation. */
   background?: boolean;
+  /**
+   * Plugin data stored on the agent. CL-F4: the consistency repair marks
+   * manual-only Antigravity orphans with `cleanupOrphanReason` so the adapter
+   * routes them to their guarded rm path instead of the agy CLI.
+   */
+  metadata?: Record<string, unknown> | null;
 }
 
 export type CleanupStatus =
   | "deleted"
+  /** Service-level outcomes of the CL-F1 pre-delete live re-check. */
+  | "not_found"
+  | "not_archived"
   | "provider_unsupported"
   | "provider_shared"
   | "provider_failed"
@@ -64,6 +76,11 @@ export interface CleanupArchivedAgentDependencies {
 
 export interface CleanupArchivedAgentInput {
   record: ArchivedAgentRecord;
+  /**
+   * CL-F1: the REAL-TIME full agent list re-read immediately before this
+   * item's irreversible delete (never a stale batch snapshot), so a sharer
+   * that appeared mid-batch is still seen by the shared-session check.
+   */
   allRecords: ArchivedAgentRecord[];
   dependencies: CleanupArchivedAgentDependencies;
 }
@@ -149,4 +166,77 @@ function result(
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim()) return error.message;
   return fallback;
+}
+
+/** Outcome of the CL-F1 pre-delete live re-check. */
+export type LiveDeleteRecheckOutcome =
+  | { ok: true; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] }
+  | { ok: false; result: CleanupResult };
+
+/**
+ * CL-F1: read-only live re-check of ONE cleanup target immediately before its
+ * irreversible `deleteProviderSession` call, converging the race window where
+ * a batch-head snapshot goes stale (any client can unarchive a session by
+ * prompting it, or create a new record sharing the same native session).
+ *
+ * Production guard: when the official API exposes `agents.ref`, a live
+ * `gateway.refreshAgent` (public read-only `ref.refresh()` — NEVER `reload()`,
+ * which unarchives) is MANDATORY; a refresh failure, a vanished record or a
+ * cleared `archivedAt` fails closed. Legacy unit fixtures without `agents.ref`
+ * skip only that per-target refresh; the real-time full-list re-check below
+ * still applies to them.
+ *
+ * The real-time full list is then re-read through `gateway.listAgents` and
+ * becomes the shared-protection input; a failed read fails closed. The
+ * freshest full-list copy of the target is the delete candidate. NOTHING is
+ * deleted here — every refusal returns a result that keeps both the native
+ * session and the Paseo record.
+ */
+export async function recheckLiveBeforeDelete(input: {
+  paseo: PaseoApi;
+  gateway: Pick<PaseoGateway, "listAgents" | "refreshAgent">;
+  record: ArchivedAgentRecord;
+}): Promise<LiveDeleteRecheckOutcome> {
+  const { paseo, gateway, record } = input;
+  const hasRef = typeof paseo.agents?.ref === "function";
+  if (hasRef) {
+    let refreshed;
+    try {
+      refreshed = await gateway.refreshAgent(paseo, record.id);
+    } catch (error) {
+      return {
+        ok: false,
+        result: result(record, "provider_failed", {
+          error: `Pre-delete live refresh failed; refusing delete (fail-closed): ${errorMessage(error, "unknown error")}`,
+        }),
+      };
+    }
+    if (!refreshed) {
+      return { ok: false, result: result(record, "not_found") };
+    }
+    if (!refreshed.archivedAt) {
+      // Unarchived elsewhere (e.g. the user prompted the session) after the
+      // batch snapshot: the native data now belongs to a live session.
+      return { ok: false, result: result(refreshed, "not_archived") };
+    }
+  }
+  let liveRecords;
+  try {
+    liveRecords = await gateway.listAgents(paseo);
+  } catch (error) {
+    return {
+      ok: false,
+      result: result(record, "provider_failed", {
+        error: `Pre-delete live agent list failed; refusing delete (fail-closed): ${errorMessage(error, "unknown error")}`,
+      }),
+    };
+  }
+  const liveTarget = liveRecords.find((candidate) => candidate.id === record.id) ?? null;
+  if (!liveTarget) {
+    return { ok: false, result: result(record, "not_found") };
+  }
+  if (!liveTarget.archivedAt) {
+    return { ok: false, result: result(liveTarget, "not_archived") };
+  }
+  return { ok: true, record: liveTarget, allRecords: liveRecords };
 }

@@ -1,11 +1,24 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import path from "node:path";
+
+/**
+ * CL-F13: an executable candidate must be a REGULAR FILE — a same-named
+ * directory (or any special file) can never be spawned and must not satisfy
+ * the PATH search. Any stat error counts as "not usable here".
+ */
+export function isExecutableFile(candidate: string): boolean {
+  try {
+    return statSync(candidate).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export function resolveCommand(
   command: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
-  exists: (candidate: string) => boolean = existsSync,
+  exists: (candidate: string) => boolean = isExecutableFile,
 ): string {
   const platformPath = platform === "win32" ? path.win32 : path.posix;
   if (platformPath.isAbsolute(command) || command.includes("/") || command.includes("\\")) {

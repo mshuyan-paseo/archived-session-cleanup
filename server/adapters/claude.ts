@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { readdir, rm, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -28,6 +28,17 @@ const TRANSCRIPT_SUFFIX = ".jsonl";
  * globally unique UUIDs, so the adapter now ENUMERATES the project directories
  * and matches by session id — exactly like the DSH adapter enumerates opaque
  * project slugs — and verifies the deletion really took effect on disk.
+ *
+ * CL-F2 (Claude Code 2.1.348): the session-UUID-keyed byproducts
+ * `<configDir>/file-history/<sid>/` and `<configDir>/tasks/<sid>/` are cleaned
+ * after the transcript + sibling deletion is disk-verified. Global/shared
+ * directories (shell-snapshots, paste-cache, statsig, image-cache, daemon,
+ * backups, projects/<cwd>/memory/) are never touched.
+ *
+ * CL-F10: symlinked project directories are followed only after realpath
+ * proves the target is a directory inside the real projects root; an
+ * unresolvable or outside-root link makes a zero-match lookup fail closed
+ * (throw) instead of silently reporting "missing".
  */
 export const claudeAdapter: ProviderLifecycleAdapter = {
   id: "claude",
@@ -50,10 +61,30 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
       env.CLAUDE_CONFIG_DIR ?? path.join(dependencies.home ?? homedir(), ".claude");
     const projectsRoot = path.join(configDir, "projects");
 
-    const matches = dependencies.claudeProjects
-      ? await dependencies.claudeProjects.transcriptsFor(projectsRoot, sessionId)
-      : await findTranscripts(projectsRoot, sessionId);
-    if (matches.length === 0) return "missing";
+    let matches: readonly string[];
+    let unverified: readonly string[];
+    if (dependencies.claudeProjects) {
+      matches = await dependencies.claudeProjects.transcriptsFor(projectsRoot, sessionId);
+      unverified =
+        matches.length === 0 && dependencies.claudeProjects.unverifiedProjectEntries
+          ? await dependencies.claudeProjects.unverifiedProjectEntries(projectsRoot)
+          : [];
+    } else {
+      const located = await findTranscripts(projectsRoot, sessionId);
+      matches = located.matches;
+      unverified = located.unverified;
+    }
+    if (matches.length === 0) {
+      // CL-F10: a transcript may hide behind a project symlink that could not
+      // be verified. Reporting "missing" here would delete the Paseo record
+      // and leave the native data invisible — fail closed instead.
+      if (unverified.length > 0) {
+        throw new Error(
+          `Refusing to report Claude session ${sessionId} missing: ${unverified.length} project entry(ies) under ${projectsRoot} could not be verified (symlink resolution failed or target outside the projects root); fail-closed`,
+        );
+      }
+      return "missing";
+    }
     if (matches.length > 1) {
       // Ambiguous target: never guess which copy to delete. The caller audits
       // this thrown failure (status "failed") so the ambiguity stays visible.
@@ -75,6 +106,46 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
       throw new Error(
         `Claude session ${sessionId} deletion did not take effect on disk`,
       );
+    }
+
+    // CL-F2: session-UUID-keyed byproducts (Claude Code 2.1.348+). Delete only
+    // when present, never through a symlink, strictly inside each byproduct
+    // root, and verify the deletion really took effect — otherwise throw
+    // instead of reporting a false success. No global/shared directory is
+    // ever touched.
+    for (const byproductRootName of ["file-history", "tasks"]) {
+      const byproductRoot = path.join(configDir, byproductRootName);
+      const victim = path.join(byproductRoot, sessionId);
+      let info;
+      try {
+        info = await lstat(victim);
+      } catch (error) {
+        if (isFileMissing(error)) continue; // nothing to clean for this session
+        throw error;
+      }
+      if (info.isSymbolicLink()) {
+        throw new Error(
+          `Refusing to delete Claude ${byproductRootName}/${sessionId}: entry is a symlink`,
+        );
+      }
+      if (!info.isDirectory()) {
+        throw new Error(
+          `Refusing to delete Claude ${byproductRootName}/${sessionId}: entry is not a directory`,
+        );
+      }
+      const realRoot = await realpath(byproductRoot);
+      const realVictim = await realpath(victim);
+      if (!realVictim.startsWith(realRoot + path.sep)) {
+        throw new Error(
+          `Refusing to delete Claude ${byproductRootName}/${sessionId}: resolved path escapes its root`,
+        );
+      }
+      await rm(victim, { recursive: true, force: true });
+      if (await pathExists(victim)) {
+        throw new Error(
+          `Claude ${byproductRootName}/${sessionId} deletion did not take effect on disk`,
+        );
+      }
     }
     return "deleted";
   },
@@ -98,10 +169,17 @@ async function pathExists(target: string): Promise<boolean> {
 
 /**
  * The project directories under projectsRoot (opaque on-disk names, never
- * derived from cwd). Symlinked entries are skipped (readdir Dirents do not
- * follow links). Resolves to null when the root itself is missing.
+ * derived from cwd). CL-F10: symlinked entries are followed ONLY after
+ * realpath proves the target is a directory inside the REAL projects root;
+ * anything unresolvable or outside the root is reported as `unverified` so a
+ * zero-match lookup fails closed instead of silently reporting "missing".
+ * Resolves to null when the root itself is missing.
  */
-async function listProjectDirectories(projectsRoot: string): Promise<{ resolvedRoot: string; dirs: string[] } | null> {
+async function listProjectDirectories(projectsRoot: string): Promise<{
+  resolvedRoot: string;
+  dirs: string[];
+  unverified: string[];
+} | null> {
   let entries: Dirent[];
   try {
     entries = await readdir(projectsRoot, { withFileTypes: true });
@@ -109,10 +187,33 @@ async function listProjectDirectories(projectsRoot: string): Promise<{ resolvedR
     if (isFileMissing(error)) return null;
     throw error;
   }
-  const dirs = entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => path.join(projectsRoot, entry.name));
-  return { resolvedRoot: path.resolve(projectsRoot), dirs };
+  const resolvedRoot = path.resolve(projectsRoot);
+  const dirs: string[] = [];
+  const unverified: string[] = [];
+  let realRoot: string | null = null;
+  for (const entry of entries) {
+    const candidate = path.join(projectsRoot, entry.name);
+    if (entry.isDirectory()) {
+      dirs.push(candidate);
+      continue;
+    }
+    if (!entry.isSymbolicLink()) continue;
+    try {
+      realRoot ??= await realpath(projectsRoot);
+      const real = await realpath(candidate);
+      if ((await stat(real)).isDirectory() && real.startsWith(realRoot + path.sep)) {
+        // Enumerate through the link: the target is verified inside the real
+        // root, and every candidate keeps its lexical inside-root path.
+        dirs.push(candidate);
+      } else {
+        unverified.push(candidate);
+      }
+    } catch {
+      // Dangling link, permission error, symlink loop: cannot verify.
+      unverified.push(candidate);
+    }
+  }
+  return { resolvedRoot, dirs, unverified };
 }
 
 /**
@@ -136,9 +237,12 @@ async function isTranscriptFile(candidate: string, resolvedRoot: string): Promis
  * outcome is decided (the second copy proves ambiguity, so the remaining
  * directories are never touched).
  */
-async function findTranscripts(projectsRoot: string, sessionId: string): Promise<string[]> {
+async function findTranscripts(
+  projectsRoot: string,
+  sessionId: string,
+): Promise<{ matches: string[]; unverified: string[] }> {
   const root = await listProjectDirectories(projectsRoot);
-  if (!root) return [];
+  if (!root) return { matches: [], unverified: [] };
   const fileName = `${sessionId}${TRANSCRIPT_SUFFIX}`;
   const matches: string[] = [];
   for (const dir of root.dirs) {
@@ -146,7 +250,7 @@ async function findTranscripts(projectsRoot: string, sessionId: string): Promise
     if (await isTranscriptFile(candidate, root.resolvedRoot)) matches.push(candidate);
     if (matches.length >= MATCHES_NEEDED_TO_DECIDE) break;
   }
-  return matches;
+  return { matches, unverified: root.unverified };
 }
 
 /**
@@ -158,12 +262,17 @@ async function findTranscripts(projectsRoot: string, sessionId: string): Promise
  * nothing outside the projects root can ever be selected.
  */
 export function createClaudeProjectsIndex(): DirectoryIndex {
-  const indexes = new Map<string, Promise<Map<string, string[]>>>();
+  const indexes = new Map<
+    string,
+    Promise<{ index: Map<string, string[]>; unverified: string[] }>
+  >();
 
-  const build = async (projectsRoot: string): Promise<Map<string, string[]>> => {
+  const build = async (
+    projectsRoot: string,
+  ): Promise<{ index: Map<string, string[]>; unverified: string[] }> => {
     const index = new Map<string, string[]>();
     const root = await listProjectDirectories(projectsRoot);
-    if (!root) return index;
+    if (!root) return { index, unverified: [] };
     for (const dir of root.dirs) {
       let names: string[];
       try {
@@ -182,7 +291,7 @@ export function createClaudeProjectsIndex(): DirectoryIndex {
         else index.set(sessionId, [candidate]);
       }
     }
-    return index;
+    return { index, unverified: root.unverified };
   };
 
   return {
@@ -196,13 +305,24 @@ export function createClaudeProjectsIndex(): DirectoryIndex {
         });
         indexes.set(projectsRoot, built);
       }
-      const candidates = (await built).get(sessionId) ?? [];
+      const candidates = (await built).index.get(sessionId) ?? [];
       const resolvedRoot = path.resolve(projectsRoot);
       const matches: string[] = [];
       for (const candidate of candidates) {
         if (await isTranscriptFile(candidate, resolvedRoot)) matches.push(candidate);
       }
       return matches;
+    },
+    async unverifiedProjectEntries(projectsRoot) {
+      let built = indexes.get(projectsRoot);
+      if (!built) {
+        built = build(projectsRoot).catch((error: unknown) => {
+          indexes.delete(projectsRoot);
+          throw error;
+        });
+        indexes.set(projectsRoot, built);
+      }
+      return (await built).unverified;
     },
   };
 }

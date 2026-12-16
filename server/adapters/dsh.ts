@@ -1,5 +1,5 @@
 import type { Dirent } from "node:fs";
-import { readFile, readdir, rm, stat } from "node:fs/promises";
+import { readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
@@ -14,13 +14,20 @@ import type {
   NativeTarget,
   ProviderLifecycleAdapter,
 } from "./types";
-import { isMissingSessionError } from "./util";
+import { errorMessage, isMissingSessionError } from "./util";
 
 /**
  * DSH keeps native sessions under `<home>/.dsh`. Transcripts live in
- * `sessions/<project-slug>/<sessionDir>/session.v4.jsonl.zstd` and per-session
- * projections in `storages/session_projcache/sessions/`. Project slugs are
- * opaque directory names on disk — never derived from a record's cwd.
+ * `sessions/<project-slug>/<sessionDir>/session.vN.jsonl[.zstd|.zst]` (any
+ * generation; plaintext when compression is "none") and per-session
+ * projections in `storages/session_projcache/sessions/` (including
+ * `<id>.json.bak.<stamp>` recovery copies). Project slugs are opaque
+ * directory names on disk — never derived from a record's cwd.
+ *
+ * CL-F5: rc.3's optional SQLite session backend
+ * (`sessions/.segments/sessions.sqlite`) is detected but NOT yet adapted:
+ * while it exists, deleteNative refuses (fail-closed) and the ephemeral scan
+ * is withheld with an explicit warning instead of guessing.
  *
  * Architecture convergence (task G, option A): the plugin no longer reads,
  * writes or locks DSH's private `storages/workspace.json`. Native soft-archive
@@ -28,9 +35,31 @@ import { isMissingSessionError } from "./util";
  * directories/projections and scans read-only for header-only orphan shells.
  */
 
-const SESSION_TRANSCRIPT_NAME = "session.v4.jsonl.zstd";
+/**
+ * CL-F9: transcript names span generations and compression settings —
+ * `session.vN.jsonl` (compression: "none") and `session.vN.jsonl.zstd|.zst`
+ * (default zstd). Matching the whole family keeps future vN generations and
+ * plaintext shells in scan scope instead of hardcoding one generation.
+ */
+const TRANSCRIPT_NAME_PATTERN = /^session\.v\d+\.jsonl(?:\.zstd|\.zst)?$/;
 /** Header-only shells compress to well under this; real transcripts never do. */
 const EPHEMERAL_SIZE_LIMIT_BYTES = 500;
+
+/** CL-F5: rc.3's optional SQLite session backend lives under the sessions root. */
+const DSH_SQLITE_BACKEND_REL = path.join(".segments", "sessions.sqlite");
+
+/**
+ * CL-F5: mirror upstream home-paths `expandHomePath` for DSH_HOME values:
+ * a bare `~` or a `~/`/`~\` prefix expands to the user home. Anything else
+ * is returned unchanged (already trimmed by the caller).
+ */
+function expandHomePath(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) {
+    return path.join(homedir(), value.slice(2));
+  }
+  return value;
+}
 
 const UUID_CORE =
   "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
@@ -90,13 +119,13 @@ export function resolveDshRoot(options: DshRootOptions = {}): string {
     if (platform === "win32") {
       for (const [key, candidate] of Object.entries(source)) {
         if (key.toLowerCase() === "dsh_home" && typeof candidate === "string" && candidate.trim()) {
-          return candidate.trim();
+          return expandHomePath(candidate.trim());
         }
       }
       return undefined;
     }
     const value = source.DSH_HOME;
-    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+    return typeof value === "string" && value.trim() ? expandHomePath(value.trim()) : undefined;
   };
   if (env !== undefined) {
     const fromEnv = findDshHome(env);
@@ -113,6 +142,37 @@ export function resolveDshRoot(options: DshRootOptions = {}): string {
 function isFileMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
   return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** True when the path exists; ENOENT/ENOTDIR is false, any other error throws. */
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch (error) {
+    if (isFileMissing(error)) return false;
+    throw error;
+  }
+}
+
+/**
+ * CL-F5: probe the optional SQLite session backend. Returns the backend path
+ * when it exists (any shape — fail-closed), null when provably absent
+ * (ENOENT/ENOTDIR); any other probe error propagates so callers refuse to
+ * guess. The rc.3 SQLite schema is not yet adapted: while the backend file
+ * exists, native deletion is refused and the ephemeral scan is withheld
+ * instead of silently reporting "missing" or deleting JSONL data whose
+ * session row may still live in SQLite.
+ */
+async function dshSqliteBackendPath(sessionsRoot: string): Promise<string | null> {
+  const dbPath = path.join(sessionsRoot, DSH_SQLITE_BACKEND_REL);
+  try {
+    await stat(dbPath);
+    return dbPath;
+  } catch (error) {
+    if (isFileMissing(error)) return null;
+    throw error;
+  }
 }
 
 /**
@@ -132,9 +192,12 @@ export function assertSafeDshSessionId(id: unknown): string {
 /**
  * Remove session directories whose name exactly equals a candidate, scanning
  * the two on-disk levels (opaque project slug, then session dir). Slugs are
- * enumerated, never computed from cwd. Symlinked entries are skipped because
- * readdir Dirents do not follow links, and every resolved victim must stay
- * inside the sessions root.
+ * enumerated, never computed from cwd. CL-F10: symlinked slug/session entries
+ * are followed only after realpath proves the target is a directory inside
+ * the REAL sessions root; an unresolvable or outside-root link throws
+ * (fail-closed) instead of silently reporting "missing". A verified session
+ * symlink deletes the real in-root directory and then the link itself, with
+ * post-delete disk verification.
  */
 async function removeSessionDirectories(
   sessionsRoot: string,
@@ -148,10 +211,39 @@ async function removeSessionDirectories(
     throw error;
   }
   const resolvedRoot = path.resolve(sessionsRoot);
+  let realRoot: string | null = null;
+  const requireRealRoot = async (): Promise<string> => (realRoot ??= await realpath(sessionsRoot));
   let removed = false;
   for (const slug of slugs) {
-    if (!slug.isDirectory()) continue;
-    const slugDir = path.join(sessionsRoot, slug.name);
+    let slugDir: string;
+    if (slug.isDirectory()) {
+      slugDir = path.join(sessionsRoot, slug.name);
+    } else if (slug.isSymbolicLink()) {
+      const link = path.join(sessionsRoot, slug.name);
+      let real: string;
+      try {
+        real = await realpath(link);
+      } catch (error) {
+        throw new Error(
+          `DSH sessions slug "${slug.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); refusing to report missing (fail-closed)`,
+        );
+      }
+      const root = await requireRealRoot();
+      let isDir = false;
+      try {
+        isDir = (await stat(real)).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir || !root || !real.startsWith(root + path.sep)) {
+        throw new Error(
+          `DSH sessions slug "${slug.name}" is a symlink whose target is not a directory inside the sessions root; refusing to report missing (fail-closed)`,
+        );
+      }
+      slugDir = link;
+    } else {
+      continue;
+    }
     let entries: Dirent[];
     try {
       entries = await readdir(slugDir, { withFileTypes: true });
@@ -160,12 +252,44 @@ async function removeSessionDirectories(
       throw error;
     }
     for (const entry of entries) {
-      if (!entry.isDirectory() || !candidates.includes(entry.name)) continue;
-      const victim = path.resolve(slugDir, entry.name);
-      // Defense in depth: refuse anything that resolved outside the root.
-      if (!victim.startsWith(resolvedRoot + path.sep)) continue;
-      await rm(victim, { recursive: true, force: true });
-      removed = true;
+      if (!candidates.includes(entry.name)) continue;
+      if (entry.isDirectory()) {
+        const victim = path.resolve(slugDir, entry.name);
+        // Defense in depth: refuse anything that resolved outside the root.
+        if (!victim.startsWith(resolvedRoot + path.sep)) continue;
+        await rm(victim, { recursive: true, force: true });
+        removed = true;
+      } else if (entry.isSymbolicLink()) {
+        const link = path.join(slugDir, entry.name);
+        let real: string;
+        try {
+          real = await realpath(link);
+        } catch (error) {
+          throw new Error(
+            `DSH session directory "${entry.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); refusing to report missing (fail-closed)`,
+          );
+        }
+        const root = await requireRealRoot();
+        let isDir = false;
+        try {
+          isDir = (await stat(real)).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        if (!isDir || !real.startsWith(root + path.sep)) {
+          throw new Error(
+            `DSH session directory "${entry.name}" is a symlink whose target is not a directory inside the sessions root; refusing to report missing (fail-closed)`,
+          );
+        }
+        // Delete the verified in-root real directory, then the link itself;
+        // fs.rm never follows symlinks, so both steps are explicit.
+        await rm(real, { recursive: true, force: true });
+        await rm(link, { force: true });
+        if ((await pathExists(real)) || (await pathExists(link))) {
+          throw new Error(`DSH session ${entry.name} deletion did not take effect on disk`);
+        }
+        removed = true;
+      }
     }
   }
   return removed;
@@ -190,7 +314,14 @@ async function removeProjcacheEntries(
   }
   let removed = false;
   for (const entry of entries) {
-    if (!entry.isFile() || !names.has(entry.name)) continue;
+    if (!entry.isFile()) continue;
+    // CL-F9: invalidRecords recovery leaves `<id>.json.bak.<stamp>` copies —
+    // strictly prefix-matched regular files for THIS session id only.
+    const isBackup = candidates.some((candidate) => {
+      const prefix = `${candidate}.json.bak.`;
+      return entry.name.startsWith(prefix) && entry.name.length > prefix.length;
+    });
+    if (!names.has(entry.name) && !isBackup) continue;
     await rm(path.join(projcacheDir, entry.name), { force: true });
     removed = true;
   }
@@ -217,9 +348,19 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         env: dependencies.env,
         platform: dependencies.platform,
       });
+      const sessionsRoot = path.join(root, "sessions");
+      // CL-F5: while the optional SQLite session backend exists, JSONL +
+      // projcache cleanup cannot prove the native session is gone. Refuse
+      // loudly (fail-closed) instead of reporting deleted/missing.
+      const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
+      if (sqliteBackend) {
+        throw new Error(
+          `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
+        );
+      }
       // Both on-disk spellings stay in scope (unchanged safe candidate set).
       const candidates = [...new Set([id, normalizeDshSessionId(id)])];
-      let removed = await removeSessionDirectories(path.join(root, "sessions"), candidates);
+      let removed = await removeSessionDirectories(sessionsRoot, candidates);
       removed =
         (await removeProjcacheEntries(
           path.join(root, "storages", "session_projcache", "sessions"),
@@ -243,24 +384,51 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       if (isFileMissing(error)) return { items: [], warnings: [] };
       throw error;
     }
-    // The sessions store exists but this runtime cannot decompress zstd:
-    // surface the degraded scan instead of silently reporting "no orphans".
-    if (typeof zstdDecompressSync !== "function") {
+    const warnings: string[] = [];
+    // CL-F5: the optional SQLite session backend is not adapted yet. Withhold
+    // the JSONL-shell scan (its ownership/shell semantics cannot be verified
+    // against the SQLite side) and surface an explicit warning; deleteNative
+    // refuses while the backend exists, so nothing is silently lost.
+    const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
+    if (sqliteBackend) {
       return {
         items: [],
         warnings: [
-          "dsh ephemeral scan skipped: this Node runtime has no zlib.zstdDecompressSync (requires Node >= 23.8); header-only shells cannot be inspected",
+          `dsh: SQLite session backend detected at ${sqliteBackend}; the JSONL ephemeral-shell scan is withheld and native deletion is refused until the backend is adapted (fail-closed)`,
         ],
       };
     }
+    const realRoot = await realpath(sessionsRoot);
     // Symmetric exclusion: the ownership index is already canonical for the
     // DSH family, so a `session-<uuid>` disk directory owned by a bare-`<uuid>`
     // live handle (and the reverse) is never reported as an orphan.
     const normalizedActiveIds = context.activeNativeSessionIds.forFamily("dsh");
     const items: EphemeralScanResult["items"] = [];
     for (const slug of slugs) {
-      if (!slug.isDirectory()) continue;
-      const slugDir = path.join(sessionsRoot, slug.name);
+      // CL-F10: follow a symlinked slug only into a verified in-root directory.
+      let slugDir: string;
+      if (slug.isDirectory()) {
+        slugDir = path.join(sessionsRoot, slug.name);
+      } else if (slug.isSymbolicLink()) {
+        const link = path.join(sessionsRoot, slug.name);
+        try {
+          const real = await realpath(link);
+          if (!(await stat(real)).isDirectory() || !real.startsWith(realRoot + path.sep)) {
+            warnings.push(
+              `dsh ephemeral scan: sessions slug "${slug.name}" is a symlink whose target is not a directory inside the sessions root; its sessions were not scanned`,
+            );
+            continue;
+          }
+          slugDir = link;
+        } catch (error) {
+          warnings.push(
+            `dsh ephemeral scan: sessions slug "${slug.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); its sessions were not scanned`,
+          );
+          continue;
+        }
+      } else {
+        continue;
+      }
       let entries: Dirent[];
       try {
         entries = await readdir(slugDir, { withFileTypes: true });
@@ -269,44 +437,129 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         throw error;
       }
       for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
         const dirName = entry.name;
         // Only well-formed DSH session directories can be orphan shells.
         if (!DSH_SESSION_ID_SHAPE.test(dirName)) continue;
+        let sessionDir: string;
+        if (entry.isDirectory()) {
+          sessionDir = path.join(slugDir, dirName);
+        } else if (entry.isSymbolicLink()) {
+          const link = path.join(slugDir, dirName);
+          try {
+            const real = await realpath(link);
+            if (!(await stat(real)).isDirectory() || !real.startsWith(realRoot + path.sep)) {
+              warnings.push(
+                `dsh ephemeral scan: session directory "${dirName}" is a symlink whose target is not a directory inside the sessions root; it was not scanned`,
+              );
+              continue;
+            }
+            sessionDir = link;
+          } catch (error) {
+            warnings.push(
+              `dsh ephemeral scan: session directory "${dirName}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); it was not scanned`,
+            );
+            continue;
+          }
+        } else {
+          continue;
+        }
         if (normalizedActiveIds.has(normalizeDshSessionId(dirName))) {
           continue;
         }
-        const transcriptPath = path.join(slugDir, dirName, SESSION_TRANSCRIPT_NAME);
-        let size: number;
+        // CL-F9: enumerate every session.vN.jsonl[.zstd|.zst] transcript in
+        // the directory (plaintext `compression: none` shells and future vN
+        // generations included). A directory is a header-only shell only when
+        // ALL its transcripts are single-line session headers under the size
+        // limit — a real session keeps content-bearing older generations.
+        let transcriptEntries: Dirent[];
         try {
-          const info = await stat(transcriptPath);
-          if (!info.isFile()) continue;
-          size = info.size;
-        } catch {
-          continue;
+          transcriptEntries = await readdir(sessionDir, { withFileTypes: true });
+        } catch (error) {
+          if (isFileMissing(error)) continue;
+          throw error;
         }
-        if (size >= EPHEMERAL_SIZE_LIMIT_BYTES) continue;
-        let header: unknown;
-        try {
-          const compressed = await readFile(transcriptPath);
-          const text = zstdDecompressSync(compressed).toString("utf8");
+        const transcripts = transcriptEntries.filter(
+          (candidate) => candidate.isFile() && TRANSCRIPT_NAME_PATTERN.test(candidate.name),
+        );
+        if (transcripts.length === 0) continue;
+        let shell = true;
+        let degraded = false;
+        let maxSize = 0;
+        for (const transcript of transcripts) {
+          const transcriptPath = path.join(sessionDir, transcript.name);
+          let size: number;
+          try {
+            const info = await stat(transcriptPath);
+            if (!info.isFile()) {
+              shell = false;
+              break;
+            }
+            size = info.size;
+          } catch {
+            shell = false;
+            break;
+          }
+          if (size >= EPHEMERAL_SIZE_LIMIT_BYTES) {
+            shell = false;
+            break;
+          }
+          if (size > maxSize) maxSize = size;
+          const compressed = /\.zstd?$/.test(transcript.name);
+          let text: string;
+          try {
+            const raw = await readFile(transcriptPath);
+            if (compressed) {
+              if (typeof zstdDecompressSync !== "function") {
+                // Explicit degradation: compressed shells cannot be inspected
+                // on this runtime; plaintext shells stay scannable.
+                degraded = true;
+                shell = false;
+                break;
+              }
+              text = zstdDecompressSync(raw).toString("utf8");
+            } else {
+              text = raw.toString("utf8");
+            }
+          } catch {
+            shell = false;
+            break;
+          }
           const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
           // A header-only shell holds exactly one JSON line.
-          if (lines.length !== 1) continue;
-          header = JSON.parse(lines[0]);
-        } catch {
+          if (lines.length !== 1) {
+            shell = false;
+            break;
+          }
+          let header: unknown;
+          try {
+            header = JSON.parse(lines[0]);
+          } catch {
+            shell = false;
+            break;
+          }
+          if (!(header && typeof header === "object" && (header as { type?: unknown }).type === "session")) {
+            shell = false;
+            break;
+          }
+        }
+        if (degraded) {
+          warnings.push(
+            "dsh ephemeral scan: this Node runtime has no zlib.zstdDecompressSync (requires Node >= 23.8); compressed header-only shells cannot be inspected",
+          );
           continue;
         }
-        if (header && typeof header === "object" && (header as { type?: unknown }).type === "session") {
-          items.push({
-            provider: "dsh",
-            nativeSessionId: dirName,
-            reason: "header_only_session",
-            detail: `${size} bytes compressed`,
-          });
-        }
+        if (!shell) continue;
+        items.push({
+          provider: "dsh",
+          nativeSessionId: dirName,
+          reason: "header_only_session",
+          detail:
+            transcripts.length === 1
+              ? `${maxSize} bytes ${/\.zstd?$/.test(transcripts[0]!.name) ? "compressed" : "plaintext"}`
+              : `${transcripts.length} transcripts, max ${maxSize} bytes`,
+        });
       }
     }
-    return { items, warnings: [] };
+    return { items, warnings: [...new Set(warnings)] };
   },
 };

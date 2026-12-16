@@ -435,3 +435,170 @@ test("compact layout: full scenario structure clean on a phone-sized layout", as
   expect(detailRowCount(renderer)).toBe(10);
   await unmountStructure(renderer);
 });
+
+/**
+ * CL-F12: while a cleanup batch is busy, EVERY audit/repair action button is
+ * disabled (dry-run, repair, hard-delete confirm/cancel), so no concurrent
+ * audit or repair can be triggered mid-cleanup.
+ */
+test("busy-disabled: cleanup in flight disables audit dry-run and repair buttons", async () => {
+  stubList(2);
+  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
+  const gate = deferred<any>();
+  harness.rpcImpls["archived-cleanup.cleanup"] = () => gate.promise;
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
+
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  // Before busy: the audit actions are enabled.
+  expect(renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.disabled).toBe(false);
+  expect(renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.disabled).toBe(false);
+
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "永久删除已选会话" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ label: "确认批量删除" }).props.onPress();
+  });
+
+  assertCleanStructure(renderer.toJSON());
+  expect(renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ testID: "audit-dryrun-ephemeralOrphans" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(true);
+
+  await act(async () => {
+    gate.resolve(
+      cleanupArchivedSessions.output.parse({
+        results: ["agent-0", "agent-1"].map((agentId) => ({
+          agentId,
+          status: "deleted",
+          providerDeleted: true,
+          paseoDeleted: true,
+          error: null,
+          provider: "codex",
+          nativeSessionId: `native-${agentId}`,
+        })),
+        truncated: false,
+        remainingIds: [],
+      }),
+    );
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.disabled).toBe(false);
+  expect(renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.disabled).toBe(false);
+  await unmountStructure(renderer);
+});
+
+/**
+ * CL-F4: the hard-delete confirmation for Antigravity brain orphans must warn
+ * explicitly about `.user_uploaded/` / `scratch/` user work files, and the
+ * warning stays visible in the execution results. Structure stays G2-clean.
+ */
+test("brain-orphan warning: hard confirmation and results carry the user-file warning", async () => {
+  stubList(1);
+  const brainAudit = consistencyAuditRpc.output.parse({
+    ...auditReport,
+    counts: { ...auditReport.counts, ephemeralOrphans: 1 },
+    ephemeralOrphans: [
+      {
+        provider: "antigravity",
+        nativeSessionId: "brain-1",
+        reason: "brain_orphan",
+        detail: "12 files, 4096 bytes, no summary row, stale > 7 days",
+      },
+    ],
+  });
+  harness.rpcImpls["archived-cleanup.audit"] = async () => brainAudit;
+  const execution = deferred<any>();
+  let repairCalls = 0;
+  harness.rpcImpls["archived-cleanup.repair"] = async () => {
+    repairCalls += 1;
+    if (repairCalls === 1) {
+      return consistencyRepairRpc.output.parse({
+        dryRun: true,
+        results: [
+          {
+            category: "ephemeralOrphans",
+            targetId: "brain-1",
+            action: "删除临时空壳孤儿（brain_orphan）",
+            status: "planned",
+            error: null,
+          },
+        ],
+      });
+    }
+    return execution.promise;
+  };
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+
+  // The confirmation card carries the explicit user-file warning.
+  const warning = renderer.root.findByProps({ testID: "brain-orphan-warning" });
+  expect(warning.props.error).toContain(".user_uploaded/");
+  expect(warning.props.error).toContain("scratch/");
+  expect(hostAll(renderer, (props) => props.testID === "brain-orphan-warning")).toHaveLength(1);
+
+  await act(async () => {
+    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  await act(async () => {
+    execution.resolve(
+      consistencyRepairRpc.output.parse({
+        dryRun: false,
+        results: [
+          {
+            category: "ephemeralOrphans",
+            targetId: "brain-1",
+            action: "删除临时空壳孤儿（brain_orphan）",
+            status: "repaired",
+            error: null,
+          },
+        ],
+      }),
+    );
+  });
+  assertCleanStructure(renderer.toJSON());
+  // The results card keeps the warning (action text carries the reason).
+  expect(hostAll(renderer, (props) => props.testID === "brain-orphan-warning")).toHaveLength(1);
+  await unmountStructure(renderer);
+});
+
+test("brain-orphan warning: non-brain ephemeral confirmations carry no brain warning", async () => {
+  stubList(1);
+  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
+  harness.rpcImpls["archived-cleanup.repair"] = async () =>
+    consistencyRepairRpc.output.parse({
+      dryRun: true,
+      results: [
+        {
+          category: "ephemeralOrphans",
+          targetId: "shell-1",
+          action: "删除临时空壳孤儿（zero_step_conversation）",
+          status: "planned",
+          error: null,
+        },
+      ],
+    });
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(hostAll(renderer, (props) => props.testID === "brain-orphan-warning")).toHaveLength(0);
+  await unmountStructure(renderer);
+});

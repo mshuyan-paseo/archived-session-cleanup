@@ -87,6 +87,14 @@ export interface DirectoryIndex {
    * Resolves to an empty list when nothing is indexed for the id.
    */
   transcriptsFor(projectsRoot: string, sessionId: string): Promise<readonly string[]>;
+  /**
+   * CL-F10: project entries under `projectsRoot` that could not be verified
+   * (symlink resolution failed, or the resolved target is not a directory
+   * inside the real projects root). When a session lookup finds no transcript
+   * but this list is non-empty, the adapter must refuse to report "missing"
+   * (fail-closed) instead of silently deleting the Paseo record.
+   */
+  unverifiedProjectEntries?(projectsRoot: string): Promise<readonly string[]>;
 }
 
 /**

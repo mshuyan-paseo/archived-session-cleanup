@@ -1,10 +1,14 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+
+import type { PaseoApi } from "@getpaseo/client";
 
 import {
   cleanupArchivedAgent,
+  recheckLiveBeforeDelete,
   type ArchivedAgentRecord,
   type CleanupArchivedAgentDependencies,
 } from "./cleanup";
+import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
 
 function record(overrides: Partial<ArchivedAgentRecord> = {}): ArchivedAgentRecord {
   return {
@@ -284,5 +288,139 @@ describe("dsh session- cross-form shared protection (F2 / G2-B)", () => {
     });
     expect(result.status).toBe("deleted");
     expect(providerDeleteCalled).toBe(true);
+  });
+});
+
+describe("recheckLiveBeforeDelete (CL-F1 unit contract)", () => {
+  function agentRecord(overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
+    return {
+      id: "agent-1",
+      provider: "codex",
+      cwd: "/workspace/project",
+      workspaceId: null,
+      title: null,
+      archivedAt: "2026-10-22T00:00:00.000Z",
+      persistence: { provider: "codex", sessionId: "thread-1" },
+      runtimeInfo: null,
+      labels: null,
+      background: false,
+      status: "closed",
+      waitingOn: null,
+      backgroundWork: null,
+      ...overrides,
+    };
+  }
+
+  function harness(options: {
+    refreshed?: PaseoAgentRecord | null;
+    refreshThrows?: boolean;
+    live?: PaseoAgentRecord[];
+    listThrows?: boolean;
+    withRef?: boolean;
+  } = {}) {
+    const refreshAgent = vi.fn(async () => {
+      if (options.refreshThrows) throw new Error("refresh down");
+      return options.refreshed === undefined ? agentRecord() : options.refreshed;
+    });
+    const listAgents = vi.fn(async () => {
+      if (options.listThrows) throw new Error("list down");
+      return options.live ?? [agentRecord()];
+    });
+    const gateway = { refreshAgent, listAgents } as unknown as Pick<
+      PaseoGateway,
+      "listAgents" | "refreshAgent"
+    >;
+    const paseo = (
+      options.withRef === false ? {} : { agents: { ref: () => ({}) } }
+    ) as unknown as PaseoApi;
+    return { gateway, paseo, refreshAgent, listAgents };
+  }
+
+  test("ok: returns the freshest full-list copy and the live list for sharing checks", async () => {
+    const live = [agentRecord({ title: "fresh" })];
+    const h = harness({ live });
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.record.title).toBe("fresh");
+      expect(outcome.allRecords).toBe(live);
+    }
+    expect(h.refreshAgent).toHaveBeenCalledTimes(1);
+    expect(h.listAgents).toHaveBeenCalledTimes(1);
+  });
+
+  test("refresh failure → provider_failed fail-closed", async () => {
+    const h = harness({ refreshThrows: true });
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.result.status).toBe("provider_failed");
+      expect(outcome.result.error).toContain("fail-closed");
+    }
+    expect(h.listAgents).not.toHaveBeenCalled();
+  });
+
+  test("null refresh → not_found; unarchived refresh → not_archived", async () => {
+    const gone = await recheckLiveBeforeDelete({
+      paseo: harness({ refreshed: null }).paseo,
+      gateway: harness({ refreshed: null }).gateway,
+      record: agentRecord(),
+    });
+    expect(gone.ok).toBe(false);
+    if (!gone.ok) expect(gone.result.status).toBe("not_found");
+
+    const h = harness({ refreshed: agentRecord({ archivedAt: null }) });
+    const active = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(active.ok).toBe(false);
+    if (!active.ok) expect(active.result.status).toBe("not_archived");
+  });
+
+  test("live-list failure → provider_failed fail-closed", async () => {
+    const h = harness({ listThrows: true });
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.result.status).toBe("provider_failed");
+      expect(outcome.result.error).toContain("fail-closed");
+    }
+  });
+
+  test("target missing from the live list → not_found", async () => {
+    const h = harness({ live: [] });
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.result.status).toBe("not_found");
+  });
+
+  test("without agents.ref the refresh is skipped but the live list still gates", async () => {
+    const h = harness({ withRef: false, live: [agentRecord({ archivedAt: null })] });
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: h.paseo,
+      gateway: h.gateway,
+      record: agentRecord(),
+    });
+    expect(h.refreshAgent).not.toHaveBeenCalled();
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) expect(outcome.result.status).toBe("not_archived");
   });
 });

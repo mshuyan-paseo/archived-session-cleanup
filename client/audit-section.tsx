@@ -37,7 +37,8 @@ const AUDIT_CATEGORY_HINTS: Record<AuditCategory, string> = {
   orphanWorkspaceAgents: "属于已归档或不存在工作区的未归档会话",
   crossHostOrphanChildren:
     "父会话在其他主机已归档或不存在、本机仍未归档的子会话；父主机未登记/离线/查询失败时标为未核实，不可修复",
-  ephemeralOrphans: "各家 Provider 明确可识别的无归属空壳垃圾",
+  ephemeralOrphans:
+    "各家 Provider 明确可识别的无归属空壳垃圾；Antigravity brain/jetbox 孤儿仅在体检后由你手动确认修复（brain 目录可能含 .user_uploaded/ 等用户文件）",
   uncleanedNativeResiduals: "Paseo 记录已被外部删除、底层原生会话尚未清理的残余",
 };
 
@@ -57,6 +58,15 @@ const REPAIR_STATUS_LABELS: Record<RepairResult["status"], string> = {
 
 /** Non-failed repair results shown before the user expands the full list. */
 const REPAIR_RESULT_PREVIEW_LIMIT = 5;
+
+/**
+ * CL-F4: the explicit user-file warning for Antigravity brain orphans. These
+ * directories may contain `.user_uploaded/` or `scratch/` user work files;
+ * they are only ever deleted through the manual audit → confirm flow, and the
+ * user must verify the contents before confirming.
+ */
+const BRAIN_ORPHAN_WARNING =
+  "目标包含 Antigravity brain 孤儿目录（brain_orphan），可能含有 .user_uploaded/ 或 scratch/ 等用户工作文件。此类孤儿仅在体检后由你手动确认才会清理，请务必先核实目录内容再确认删除。";
 
 export interface HardDeleteConfirm {
   category: AuditCategory;
@@ -128,6 +138,25 @@ export function AuditSection({
 
   const iconSize = layout.compact ? 20 : 18;
 
+  // CL-F4: does the pending hard-delete confirmation include brain orphans?
+  const brainOrphanInConfirm =
+    hardConfirm !== null &&
+    hardConfirm.category === "ephemeralOrphans" &&
+    audit !== null &&
+    hardConfirm.targets.some((target) =>
+      audit.ephemeralOrphans.some(
+        (item) => item.nativeSessionId === target && item.reason === "brain_orphan",
+      ),
+    );
+  // The preview/result rows carry the reason in their action text, so the
+  // warning stays visible even after a re-audit removed the repaired items.
+  // While the confirmation card is open it owns the warning (one instance).
+  const brainOrphanInResults =
+    hardConfirm === null &&
+    repairResults.some(
+      (result) => result.category === "ephemeralOrphans" && result.action.includes("brain_orphan"),
+    );
+
   return (
     <SettingsSection
       title="一致性体检"
@@ -180,7 +209,7 @@ export function AuditSection({
                     accessibilityRole="button"
                     accessibilityLabel={`干跑预览${AUDIT_CATEGORY_LABELS[category]}`}
                     testID={`audit-dryrun-${category}`}
-                    disabled={categoryBusy || auditBusy}
+                    disabled={categoryBusy || auditBusy || busy}
                     hitSlop={8}
                     onPress={() => onRunRepair(category, true)}
                     style={({ pressed }) => [
@@ -198,7 +227,7 @@ export function AuditSection({
                     accessibilityRole="button"
                     accessibilityLabel={`修复${AUDIT_CATEGORY_LABELS[category]}`}
                     testID={`audit-repair-${category}`}
-                    disabled={count === 0 || categoryBusy || auditBusy}
+                    disabled={count === 0 || categoryBusy || auditBusy || busy}
                     hitSlop={8}
                     onPress={() =>
                       HARD_DELETE_CATEGORIES.has(category)
@@ -214,7 +243,7 @@ export function AuditSection({
                       name="Wrench"
                       size={iconSize}
                       color={
-                        count > 0 && !categoryBusy
+                        count > 0 && !categoryBusy && !auditBusy && !busy
                           ? theme.colors.accent
                           : theme.colors.foregroundMuted
                       }
@@ -247,6 +276,13 @@ export function AuditSection({
 
       {hardConfirm ? (
         <SettingsCard>
+          {brainOrphanInConfirm ? (
+            <SettingsRow
+              testID="brain-orphan-warning"
+              label="brain 孤儿用户文件提示"
+              error={BRAIN_ORPHAN_WARNING}
+            />
+          ) : null}
           <SettingsAction
             testID="hard-delete-confirm"
             label="确认永久删除"
@@ -257,20 +293,27 @@ export function AuditSection({
               .join("、")}${hardConfirm.targets.length > 5 ? " 等" : ""}`}
             actionLabel="确认删除"
             onPress={onConfirmHardRepair}
-            disabled={repairBusyKey !== null || auditBusy}
+            disabled={repairBusyKey !== null || auditBusy || busy}
           />
           <SettingsAction
             testID="hard-delete-cancel"
             label="保留这些项目"
             actionLabel="取消"
             onPress={onCancelHardRepair}
-            disabled={repairBusyKey !== null}
+            disabled={repairBusyKey !== null || busy}
           />
         </SettingsCard>
       ) : null}
 
       {repairResults.length > 0 ? (
         <SettingsCard>
+          {brainOrphanInResults ? (
+            <SettingsRow
+              testID="brain-orphan-warning"
+              label="brain 孤儿用户文件提示"
+              error={BRAIN_ORPHAN_WARNING}
+            />
+          ) : null}
           <SettingsRow
             testID="repair-results-summary"
             label={`执行结果（共 ${repairResults.length} 项）`}

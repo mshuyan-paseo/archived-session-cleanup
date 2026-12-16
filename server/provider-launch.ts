@@ -58,7 +58,7 @@ import path from "node:path";
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import { resolveCommand } from "./command-resolution";
+import { isExecutableFile, resolveCommand } from "./command-resolution";
 
 /** Fail-closed resolution failure; the caller must mark the deletion failed. */
 export class ProviderLaunchResolutionError extends Error {
@@ -99,6 +99,12 @@ export interface ProviderLaunchResolverDependencies {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   exists?: (candidate: string) => boolean;
+  /**
+   * CL-F13: regular-file probe for executable candidates. Defaults to
+   * `isExecutableFile` (stat().isFile()); a same-named directory never
+   * qualifies. Injectable for tests.
+   */
+  isFile?: (candidate: string) => boolean;
 }
 
 type NormalizedCommand =
@@ -124,6 +130,20 @@ const PARENT_SESSION_ENV_VARS = [
 ];
 
 const EXECUTABLE_EXTENSIONS = [".exe", ".cmd", ".bat"];
+
+/**
+ * CL-F13: executable shape of a wrapper argv token — a Windows executable
+ * extension is the strongest signal, an explicit path separator is weaker,
+ * and a bare token is weakest. A bare account-directory token that happens
+ * to share the program's basename must lose to a real executable element
+ * later in the argv; a full-path DIRECTORY still loses to a full-path .exe.
+ */
+function executableShapeRank(token: string): number {
+  const lower = token.toLowerCase();
+  if (EXECUTABLE_EXTENSIONS.some((extension) => lower.endsWith(extension))) return 0;
+  if (token.includes("/") || token.includes("\\")) return 1;
+  return 2;
+}
 
 /** Basename of a path token, lowercased, without a Windows executable ext. */
 export function programBasename(token: string): string {
@@ -230,6 +250,7 @@ export function createProviderLaunchResolver(
   const baseEnv = dependencies.env ?? process.env;
   const platform = dependencies.platform ?? process.platform;
   const exists = dependencies.exists ?? existsSync;
+  const isFile = dependencies.isFile ?? isExecutableFile;
   const platformPath = platform === "win32" ? path.win32 : path.posix;
   // One config read per resolver instance (one RPC per cleanup/repair call).
   let configPromise: Promise<Record<string, ProviderConfigEntry>> | null = null;
@@ -255,6 +276,13 @@ export function createProviderLaunchResolver(
     if (!exists(candidate)) {
       throw new ProviderLaunchResolutionError(
         `Provider "${providerId}" configured program path does not exist: ${candidate} (fail-closed)`,
+      );
+    }
+    // CL-F13: existence alone is not enough — a same-named directory must
+    // never be returned as the executable.
+    if (!isFile(candidate)) {
+      throw new ProviderLaunchResolutionError(
+        `Provider "${providerId}" configured program path is not a regular file: ${candidate} (fail-closed)`,
       );
     }
     return candidate;
@@ -303,7 +331,7 @@ export function createProviderLaunchResolver(
         const executable =
           platformPath.isAbsolute(head) || head.includes("/") || head.includes("\\")
             ? resolveAbsoluteProgram(head, chosen.providerId)
-            : resolveCommand(head, env, platform, exists);
+            : resolveCommand(head, env, platform, isFile);
         return {
           argv: [executable],
           env,
@@ -314,12 +342,21 @@ export function createProviderLaunchResolver(
       // Wrapper launch (e.g. node + agy-bridge.mjs + account dir + agy + acp).
       // Verified: the bridge is ACP-only with a fixed helper whitelist, so the
       // real program element is extracted and executed with the provider env.
-      const index = argv.findIndex((token, i) => i > 0 && programBasename(token) === target);
-      const element = argv[index]!;
+      // CL-F13: among the basename-matching elements, prefer one with an
+      // executable shape (.exe/.cmd/.bat or an explicit path) so an account
+      // directory named like the program can never shadow the real binary.
+      const matching = argv
+        .map((token, i) => ({ token, i }))
+        .filter(({ token, i }) => i > 0 && programBasename(token) === target);
+      const chosenElement = [...matching].sort(
+        (left, right) => executableShapeRank(left.token) - executableShapeRank(right.token),
+      )[0]!;
+      const index = chosenElement.i;
+      const element = chosenElement.token;
       const executable =
         platformPath.isAbsolute(element) || element.includes("/") || element.includes("\\")
           ? resolveAbsoluteProgram(element, chosen.providerId)
-          : resolveCommand(element, env, platform, exists);
+          : resolveCommand(element, env, platform, isFile);
       return {
         argv: [executable],
         env,
@@ -333,7 +370,7 @@ export function createProviderLaunchResolver(
       // Append mode keeps the default program; the appended args configure the
       // provider ACP session and are not CLI cleanup args.
       return {
-        argv: [resolveCommand(program, env, platform, exists)],
+        argv: [resolveCommand(program, env, platform, isFile)],
         env,
         source: "append",
         detail: `config append (${append.providerId}): default program resolved with provider env`,
@@ -343,7 +380,7 @@ export function createProviderLaunchResolver(
     // No command override (or explicit default): legacy PATH search, but with
     // the provider env overlay applied — the same PATH Paseo would search.
     return {
-      argv: [resolveCommand(program, env, platform, exists)],
+      argv: [resolveCommand(program, env, platform, isFile)],
       env,
       source: "default",
       detail: "no command override: program resolved with provider env PATH",

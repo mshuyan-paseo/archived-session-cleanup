@@ -117,6 +117,7 @@ describe("agentRecordFromSnapshot", () => {
       runtimeInfo: { provider: "codex", sessionId: "native-a1" },
       labels: { "paseo.parent-agent-id": "parent-1" },
       background: true,
+      metadata: null,
       status: "running",
       waitingOn: 2,
       backgroundWork: { count: 2, runningCount: 1 },
@@ -141,8 +142,64 @@ describe("agentRecordFromSnapshot", () => {
     expect(record.labels).toBeNull();
     expect(record.archivedAt).toBeNull();
     expect(record.background).toBe(false);
+    expect(record.metadata).toBeNull();
     expect(record.waitingOn).toBeNull();
     expect(record.backgroundWork).toBeNull();
+  });
+});
+
+describe("refreshAgent (CL-F1 read-only live refresh)", () => {
+  test("maps the refreshed snapshot and never calls reload()", async () => {
+    const reload = vi.fn();
+    const refresh = vi.fn(async () => ({
+      agent: agentSnapshot("a1", {
+        archivedAt: "2026-11-01T00:00:00.000Z",
+        status: "closed",
+      }),
+      project: null,
+    }));
+    const ref = vi.fn(() => ({ refresh, reload }));
+    const paseo = { agents: { ref } } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({ paseoHome: home });
+    const record = await gateway.refreshAgent(paseo, "a1");
+    expect(record).toMatchObject({
+      id: "a1",
+      archivedAt: "2026-11-01T00:00:00.000Z",
+      status: "closed",
+    });
+    expect(ref).toHaveBeenCalledWith("a1");
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("a null refresh result (no such agent) maps to null", async () => {
+    const refresh = vi.fn(async () => null);
+    const paseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({ paseoHome: home });
+    expect(await gateway.refreshAgent(paseo, "a1")).toBeNull();
+    await gateway.dispose();
+  });
+
+  test("a refresh failure propagates so the caller can fail closed", async () => {
+    const refresh = vi.fn(async () => {
+      throw new Error("daemon offline");
+    });
+    const paseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({ paseoHome: home });
+    await expect(gateway.refreshAgent(paseo, "a1")).rejects.toThrow("daemon offline");
+    await gateway.dispose();
+  });
+
+  test("an unsafe agent id is refused before any RPC", async () => {
+    const ref = vi.fn();
+    const paseo = { agents: { ref } } as unknown as PaseoApi;
+    const gateway = createPaseoGateway({ paseoHome: home });
+    await expect(gateway.refreshAgent(paseo, "../evil")).rejects.toThrow(
+      /Refusing unsafe Paseo agent ID/,
+    );
+    expect(ref).not.toHaveBeenCalled();
+    await gateway.dispose();
   });
 });
 

@@ -219,29 +219,74 @@ describe("archiveAgentSafely", () => {
     refreshWaitingOn?: number | null;
     refreshBackgroundWork?: { count: number } | null;
     agents?: PaseoAgentRecord[];
+    /** CL-F11: per-id live refresh state (defaults apply to every id). */
+    liveOverrides?: Record<
+      string,
+      {
+        status?: string;
+        archivedAt?: string | null;
+        waitingOn?: number | null;
+        backgroundWork?: { count: number } | null;
+      }
+    >;
+    /** CL-F11: ids whose live refresh throws. */
+    refreshThrowsFor?: string[];
+    /** CL-F11: ids whose live refresh resolves null (record vanished). */
+    refreshNullFor?: string[];
   } = {}) {
-    const archive = vi.fn(async () => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
-    const refresh = vi.fn(async () => {
-      if (options.refreshThrows) throw new Error("refresh failed");
-      if (options.refreshNull) return null;
-      return {
-        agent: {
-          id: "target",
+    const archive = vi.fn(async (_id?: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    // Live state is per-id and mutable: a successful archive marks the id
+    // archived, exactly like the daemon would, so later refreshes see it.
+    const live = new Map<
+      string,
+      {
+        status: string | null;
+        archivedAt: string | null;
+        waitingOn: number | null;
+        backgroundWork: { count: number } | null;
+      }
+    >();
+    const liveStateFor = (id: string) => {
+      let state = live.get(id);
+      if (!state) {
+        state = {
           status: options.refreshStatus !== undefined ? options.refreshStatus : "idle",
           archivedAt: options.refreshArchivedAt ?? null,
           waitingOn: options.refreshWaitingOn ?? null,
           backgroundWork: options.refreshBackgroundWork ?? null,
-        },
-        project: null,
-      };
+          ...options.liveOverrides?.[id],
+        };
+        live.set(id, state);
+      }
+      return state;
+    };
+    const refresh = vi.fn(async (id: string) => {
+      if (options.refreshThrows || options.refreshThrowsFor?.includes(id)) {
+        throw new Error("refresh failed");
+      }
+      if (options.refreshNull || options.refreshNullFor?.includes(id)) return null;
+      return { agent: { id, ...liveStateFor(id) }, project: null };
     });
     const paseo = {
-      agents: { ref: vi.fn(() => ({ refresh, archive })) },
+      agents: {
+        ref: vi.fn((id: string) => ({
+          refresh: () => refresh(id),
+          archive: async () => {
+            const result = await archive(id);
+            liveStateFor(id).archivedAt = result.archivedAt;
+            return result;
+          },
+        })),
+      },
     } as unknown as PaseoApi;
     const listAgents = vi.fn(async () => options.agents ?? [record("target")]);
     const gateway = { listAgents } as unknown as PaseoGateway;
     const guard = createArchiveGuard({ logger: { warn: () => {} } });
-    return { guard, paseo, gateway, archive, refresh, listAgents };
+    /** Test hook: patch the live state of one id (e.g. unarchive it again). */
+    const setLive = (id: string, patch: Record<string, unknown>) => {
+      Object.assign(liveStateFor(id), patch);
+    };
+    return { guard, paseo, gateway, archive, refresh, listAgents, setLive };
   }
 
   test("archives only after refresh + real-time full-list descendant check", async () => {
@@ -313,6 +358,9 @@ describe("archiveAgentSafely", () => {
     expect((await first).status).toBe("archived");
 
     h.archive.mockImplementation(async () => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    // The first attempt really archived the target (live state now says so);
+    // unarchive it in the live state to prove the guard itself is reusable.
+    h.setLive("target", { archivedAt: null });
     const third = await h.guard.archiveAgentSafely({ paseo: h.paseo, gateway: h.gateway, agentId: "target" });
     expect(third.status).toBe("archived");
   });
@@ -352,7 +400,7 @@ describe("archiveAgentSafely", () => {
 
   // A2-ASC-4: batch-prefetched real-time full list shared across targets.
   describe("with prefetchedAgents (A2-ASC-4 batch prefetch)", () => {
-    test("uses the prefetched list instead of a per-target gateway fetch; refresh stays per-target", async () => {
+    test("uses the prefetched list instead of a per-target gateway fetch; refresh covers target + direct children", async () => {
       const h = makeHarness();
       const prefetchedAgents = [record("target"), child("idle-child", "target")];
       const outcome = await h.guard.archiveAgentSafely({
@@ -362,7 +410,9 @@ describe("archiveAgentSafely", () => {
         prefetchedAgents,
       });
       expect(outcome).toEqual({ status: "archived" });
-      expect(h.refresh).toHaveBeenCalledTimes(1);
+      // CL-F11: the target AND each direct descendant are refreshed live.
+      expect(h.refresh).toHaveBeenCalledTimes(2);
+      expect(h.refresh.mock.calls.map((call) => call[0])).toEqual(["target", "idle-child"]);
       expect(h.listAgents).not.toHaveBeenCalled();
       expect(h.archive).toHaveBeenCalledTimes(1);
     });
@@ -397,7 +447,7 @@ describe("archiveAgentSafely", () => {
     });
 
     test("a protected descendant in the prefetched list still blocks (fail-closed)", async () => {
-      const h = makeHarness();
+      const h = makeHarness({ liveOverrides: { "busy-child": { status: "running" } } });
       const prefetchedAgents = [record("target"), child("busy-child", "target", { status: "running" })];
       const outcome = await h.guard.archiveAgentSafely({
         paseo: h.paseo,
@@ -412,7 +462,11 @@ describe("archiveAgentSafely", () => {
     });
 
     test("a live grandchild under an ARCHIVED child in the prefetched list still blocks", async () => {
-      const h = makeHarness();
+      const h = makeHarness({
+        liveOverrides: {
+          "archived-child": { status: "idle", archivedAt: "2026-11-01T00:00:00.000Z" },
+        },
+      });
       const prefetchedAgents = [
         record("target"),
         child("archived-child", "target", { archivedAt: "2026-11-01T00:00:00.000Z" }),
@@ -453,6 +507,78 @@ describe("archiveAgentSafely", () => {
       expect(outcome).toEqual({ status: "archived" });
       expect(h.listAgents).toHaveBeenCalledTimes(1);
       expect(h.listAgents).toHaveBeenCalledWith(h.paseo);
+    });
+
+    // CL-F11: mid-batch descendant state switches must never be masked by the
+    // stale batch snapshot — the guard refreshes every direct descendant live.
+    test("CL-F11: a child idle in the snapshot but running live blocks the parent", async () => {
+      const h = makeHarness({ liveOverrides: { "idle-child": { status: "running" } } });
+      const prefetchedAgents = [record("target"), child("idle-child", "target", { status: "idle" })];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("idle-child");
+      expect(h.archive).not.toHaveBeenCalled();
+      // The shared copy now carries the LIVE state for later targets.
+      expect(prefetchedAgents[1]!.status).toBe("running");
+    });
+
+    test("CL-F11: a child running in the snapshot but idle live no longer blocks", async () => {
+      const h = makeHarness({ liveOverrides: { "busy-child": { status: "idle" } } });
+      const prefetchedAgents = [record("target"), child("busy-child", "target", { status: "running" })];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(h.archive).toHaveBeenCalledTimes(1);
+    });
+
+    test("CL-F11: a descendant refresh failure refuses the archive (fail-closed)", async () => {
+      const h = makeHarness({ refreshThrowsFor: ["idle-child"] });
+      const prefetchedAgents = [record("target"), child("idle-child", "target")];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("unverified");
+      expect(h.archive).not.toHaveBeenCalled();
+      expect(h.listAgents).not.toHaveBeenCalled();
+    });
+
+    test("CL-F11: a vanished descendant is dropped from the shared copy and cannot block", async () => {
+      const h = makeHarness({ refreshNullFor: ["idle-child"] });
+      const prefetchedAgents = [record("target"), child("idle-child", "target")];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(prefetchedAgents.map((agent) => agent.id)).toEqual(["target"]);
+    });
+
+    test("CL-F11: the target's own shared-copy entry is refreshed before evaluation", async () => {
+      const h = makeHarness();
+      const prefetchedAgents = [record("target", { status: "running" })];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(prefetchedAgents[0]!.status).toBe("idle");
     });
   });
 });

@@ -117,6 +117,22 @@ export const ephemeralOrphanItemSchema = z.object({
 });
 
 /**
+ * CL-F4: orphan reasons that are STRICTLY limited to the manual
+ * "audit → user clicks repair" flow (preview + explicit confirmation).
+ * They are never consumed by any automatic sweep: the cleanup batch only
+ * deletes real Paseo records, the residual queue only holds externally
+ * deleted agents' native sessions, and the cross-host reclaimer only
+ * archives. `brain_orphan` directories may contain `.user_uploaded/` or
+ * `scratch/` user work files, so the UI must warn before confirmation.
+ */
+export const MANUAL_ONLY_ORPHAN_REASONS = ["brain_orphan", "jetbox_tmp_orphan"] as const;
+export type ManualOnlyOrphanReason = (typeof MANUAL_ONLY_ORPHAN_REASONS)[number];
+
+export function isManualOnlyOrphanReason(reason: string): reason is ManualOnlyOrphanReason {
+  return (MANUAL_ONLY_ORPHAN_REASONS as readonly string[]).includes(reason);
+}
+
+/**
  * A native residual whose Paseo record was deleted externally and whose
  * native session has not been cleaned yet (bounded persistent queue).
  */

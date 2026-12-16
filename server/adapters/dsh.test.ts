@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { Dirent } from "node:fs";
-import { mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeDshSessionId, dshAdapter, normalizeDshSessionId, resolveDshRoot } from "./dsh";
-import { ownershipOfIds } from "./registry";
+import { deleteProviderSession, ownershipOfIds } from "./registry";
 import type { AdapterDependencies, NativeTarget } from "./types";
 
 /**
@@ -789,5 +789,256 @@ describe("DSH_HOME custom root: scan and delete follow the same resolution", () 
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+/** Directory symlinks need no elevation on Windows when created as junctions. */
+async function linkDirectory(target: string, linkPath: string): Promise<void> {
+  await symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
+}
+
+async function writeTranscriptNamed(
+  home: string,
+  slug: string,
+  dirName: string,
+  fileName: string,
+  content: Buffer,
+): Promise<string> {
+  const dir = path.join(sessionsPath(home), slug, dirName);
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, fileName);
+  await writeFile(file, content);
+  return file;
+}
+
+describe("resolveDshRoot tilde expansion (CL-F9)", () => {
+  it("expands a bare ~ and a ~/ or ~\\ prefix like upstream home-paths", () => {
+    expect(resolveDshRoot({ env: { DSH_HOME: "~" }, platform: "linux" })).toBe(homedir());
+    expect(resolveDshRoot({ env: { DSH_HOME: "~/custom-dsh" }, platform: "linux" })).toBe(
+      path.join(homedir(), "custom-dsh"),
+    );
+    expect(resolveDshRoot({ env: { DSH_HOME: "~\\custom-dsh" }, platform: "win32" })).toBe(
+      path.join(homedir(), "custom-dsh"),
+    );
+    expect(resolveDshRoot({ env: { dsh_home: "  ~/x  " }, platform: "win32" })).toBe(
+      path.join(homedir(), "x"),
+    );
+  });
+
+  it("leaves absolute paths and non-home tilde forms unchanged", () => {
+    const custom = path.join(tmpdir(), "dsh-abs-sentinel");
+    expect(resolveDshRoot({ env: { DSH_HOME: custom }, platform: "linux" })).toBe(custom);
+    expect(resolveDshRoot({ env: { DSH_HOME: "~other/x" }, platform: "linux" })).toBe("~other/x");
+  });
+});
+
+describe("projcache backup copies (CL-F9)", () => {
+  it("deletes <id>.json.bak.* for both spellings and keeps unrelated files", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    const sibling = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    await writeProjcache(home, `${uuid}.json`);
+    await writeProjcache(home, `${uuid}.json.bak.20261201`);
+    await writeProjcache(home, `${uuid}.json.bak.20261202T010203`);
+    await writeProjcache(home, `${sibling}.json.bak.20261201`);
+    await writeProjcache(home, "unrelated.json.bak.20261201");
+
+    expect(await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home))).toBe("deleted");
+    expect(await exists(path.join(projcachePath(home), `${uuid}.json.bak.20261201`))).toBe(false);
+    expect(await exists(path.join(projcachePath(home), `${uuid}.json.bak.20261202T010203`))).toBe(false);
+    expect(await exists(path.join(projcachePath(home), `${sibling}.json.bak.20261201`))).toBe(true);
+    expect(await exists(path.join(projcachePath(home), "unrelated.json.bak.20261201"))).toBe(true);
+  });
+});
+
+describe("ephemeral scan generations and compression (CL-F9)", () => {
+  it("reports a plaintext header-only shell (compression: none)", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    const file = await writeTranscriptNamed(
+      home, SLUG, uuid, "session.v4.jsonl", Buffer.from('{"type":"session"}\n', "utf8"),
+    );
+    const { size } = await stat(file);
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items).toEqual([
+      {
+        provider: "dsh",
+        nativeSessionId: uuid,
+        reason: "header_only_session",
+        detail: `${size} bytes plaintext`,
+      },
+    ]);
+    expect(result.warnings).toEqual([]);
+  });
+
+  it("reports a future v5 generation shell", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscriptNamed(home, SLUG, uuid, "session.v5.jsonl.zstd", compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+  });
+
+  it("a content-bearing older generation disqualifies the shell", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    const pad = randomBytes(1024).toString("base64");
+    await writeTranscriptNamed(
+      home, SLUG, uuid, "session.v3.jsonl.zstd", compress(`{"type":"session","pad":"${pad}"}`),
+    );
+    await writeTranscriptNamed(home, SLUG, uuid, "session.v4.jsonl.zstd", compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items).toEqual([]);
+  });
+
+  it("multiple header-only generations are reported once", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscriptNamed(home, SLUG, uuid, "session.v3.jsonl.zstd", compress('{"type":"session"}'));
+    await writeTranscriptNamed(home, SLUG, uuid, "session.v4.jsonl.zstd", compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items).toHaveLength(1);
+    expect(result.items[0]!.nativeSessionId).toBe(uuid);
+    expect(result.items[0]!.detail).toMatch(/^2 transcripts, max \d+ bytes$/);
+  });
+
+  it("ignores unrelated file names in the session directory", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscriptNamed(home, SLUG, uuid, "session.jsonl", Buffer.from('{"type":"session"}'));
+    await writeTranscriptNamed(home, SLUG, uuid, "session.v4.jsonl.bak", compress('{"type":"session"}'));
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items).toEqual([]);
+  });
+});
+
+describe("DSH SQLite session backend fail-closed (CL-F5)", () => {
+  async function writeBackend(home: string): Promise<void> {
+    const segments = path.join(sessionsPath(home), ".segments");
+    await mkdir(segments, { recursive: true });
+    await writeFile(path.join(segments, "sessions.sqlite"), "placeholder-backend", "utf8");
+  }
+
+  it("deleteNative refuses while the backend exists and touches nothing", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    await writeProjcache(home, `${uuid}.json`);
+    await writeBackend(home);
+    const before = await snapshotDsh(home);
+
+    await expect(dshAdapter.deleteNative!(target(uuid), deps(home))).rejects.toThrow(
+      /SQLite session backend detected/,
+    );
+    expect(await snapshotDsh(home)).toEqual(before);
+  });
+
+  it("the refusal is never classified as missing by the registry facade", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    await writeBackend(home);
+    await expect(
+      deleteProviderSession(target(uuid).record, { home }),
+    ).rejects.toThrow(/SQLite session backend detected/);
+  });
+
+  it("the scan withholds items and warns while the backend exists", async () => {
+    const home = await makeHome();
+    await writeTranscript(home, SLUG, randomUUID(), compress('{"type":"session"}'));
+    await writeBackend(home);
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("SQLite session backend");
+  });
+});
+
+describe("DSH symlinked directories (CL-F10)", () => {
+  it("deleteNative follows a verified in-root slug symlink", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, "real-slug", uuid, compress('{"type":"session"}'));
+    await linkDirectory(
+      path.join(sessionsPath(home), "real-slug"),
+      path.join(sessionsPath(home), "linked-slug"),
+    );
+
+    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
+    expect(await exists(path.join(sessionsPath(home), "real-slug", uuid))).toBe(false);
+  });
+
+  it("deleteNative removes a symlinked session directory's real target and the link", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, OTHER_SLUG, uuid, compress('{"type":"session"}'));
+    const link = path.join(sessionsPath(home), SLUG, uuid);
+    await mkdir(path.join(sessionsPath(home), SLUG), { recursive: true });
+    await linkDirectory(path.join(sessionsPath(home), OTHER_SLUG, uuid), link);
+
+    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
+    expect(await exists(path.join(sessionsPath(home), OTHER_SLUG, uuid))).toBe(false);
+    expect(await exists(link)).toBe(false);
+  });
+
+  it("an unresolvable slug symlink throws instead of reporting missing", async () => {
+    const home = await makeHome();
+    await mkdir(sessionsPath(home), { recursive: true });
+    await linkDirectory(
+      path.join(home, "missing-slug-target"),
+      path.join(sessionsPath(home), "dangling-slug"),
+    );
+    await expect(dshAdapter.deleteNative!(target(randomUUID()), deps(home))).rejects.toThrow(
+      /fail-closed/,
+    );
+  });
+
+  it("an outside-root slug symlink throws and never deletes the outside data", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    const outside = path.join(home, "outside-slug");
+    await mkdir(path.join(outside, uuid), { recursive: true });
+    await writeFile(path.join(outside, uuid, "session.v4.jsonl.zstd"), compress('{"type":"session"}'));
+    await mkdir(sessionsPath(home), { recursive: true });
+    await linkDirectory(outside, path.join(sessionsPath(home), "outlink"));
+
+    await expect(dshAdapter.deleteNative!(target(uuid), deps(home))).rejects.toThrow(/fail-closed/);
+    expect(await exists(path.join(outside, uuid, "session.v4.jsonl.zstd"))).toBe(true);
+  });
+
+  it("the scan warns about an unverifiable slug symlink and still scans the rest", async () => {
+    const home = await makeHome();
+    const uuid = randomUUID();
+    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
+    await linkDirectory(
+      path.join(home, "missing-slug-target"),
+      path.join(sessionsPath(home), "dangling-slug"),
+    );
+    const result = await dshAdapter.scanEphemeralOrphans!({
+      activeNativeSessionIds: ownershipOfIds([]),
+      home,
+    });
+    expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("dangling-slug");
   });
 });

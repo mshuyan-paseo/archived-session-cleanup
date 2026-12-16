@@ -482,3 +482,186 @@ describe("DSH_HOME env hand-off (F2 / G2-C)", () => {
     expect((facade.mock.calls.at(-1)![1] as AdapterDependencies).env).toBe(process.env);
   });
 });
+
+/**
+ * CL-F1: every irreversible delete is preceded by a per-item READ-ONLY live
+ * re-check — `gateway.refreshAgent` (public ref.refresh(), never reload())
+ * plus a real-time full-list re-read for the shared protection. A mid-batch
+ * unarchive, a vanished record, a new sharer or any re-check failure fails
+ * closed and keeps both the native data and the Paseo record.
+ */
+describe("CL-F1: per-item pre-delete live re-check", () => {
+  function liveHarness(options: {
+    refreshed?: PaseoAgentRecord | null;
+    refreshThrows?: boolean;
+    liveRecords?: PaseoAgentRecord[];
+    listThrows?: boolean;
+    withRef?: boolean;
+  } = {}) {
+    const reload = vi.fn(async () => {
+      throw new Error("reload() must never be called by the cleanup re-check");
+    });
+    const refreshAgent = vi.fn(async (_paseo: PaseoApi, _agentId: string) => {
+      if (options.refreshThrows) throw new Error("refresh rpc down");
+      return options.refreshed === undefined ? record("agent-1") : options.refreshed;
+    });
+    let listCalls = 0;
+    const liveGateway = {
+      listAgents: vi.fn(async () => {
+        listCalls += 1;
+        // The FIRST read is the batch-head snapshot; every later read is the
+        // per-item pre-delete live re-check.
+        if (listCalls === 1) return records;
+        if (options.listThrows) throw new Error("list rpc down");
+        return options.liveRecords ?? records;
+      }),
+      refreshAgent,
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const livePaseo = (
+      options.withRef === false
+        ? {}
+        : { agents: { ref: vi.fn(() => ({ reload })) } }
+    ) as unknown as PaseoApi;
+    return { liveGateway, livePaseo, refreshAgent, reload };
+  }
+
+  test("a confirmed-archived target with no live sharer deletes; refresh is read-only (no reload)", async () => {
+    const h = liveHarness();
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("deleted");
+    expect(h.refreshAgent).toHaveBeenCalledTimes(1);
+    expect(h.refreshAgent).toHaveBeenCalledWith(h.livePaseo, "agent-1");
+    expect(h.reload).not.toHaveBeenCalled();
+    expect(deleteProviderSession).toHaveBeenCalledTimes(1);
+  });
+
+  test("the delete uses the FRESHEST live copy of the record", async () => {
+    const fresh = record("agent-1", {
+      persistence: { provider: "codex", sessionId: "thread-updated" },
+    });
+    const h = liveHarness({ refreshed: fresh, liveRecords: [fresh] });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("deleted");
+    expect(deleteProviderSession.mock.calls[0]![0].persistence?.sessionId).toBe("thread-updated");
+    expect(results[0]!.nativeSessionId).toBe("thread-updated");
+  });
+
+  test("a mid-batch unarchive seen by refresh refuses the delete (not_archived)", async () => {
+    const h = liveHarness({ refreshed: record("agent-1", { archivedAt: null }) });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]).toMatchObject({
+      status: "not_archived",
+      provider: "codex",
+      nativeSessionId: "thread-agent-1",
+    });
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(h.liveGateway.deleteAgent).not.toHaveBeenCalled();
+    expect(records).toHaveLength(1);
+  });
+
+  test("a refresh failure fails closed and keeps the record", async () => {
+    const h = liveHarness({ refreshThrows: true });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]).toMatchObject({
+      status: "provider_failed",
+      error: expect.stringContaining("fail-closed"),
+    });
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(h.liveGateway.deleteAgent).not.toHaveBeenCalled();
+    expect(records).toHaveLength(1);
+  });
+
+  test("a vanished record (null refresh) reports not_found without deleting", async () => {
+    const h = liveHarness({ refreshed: null });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("not_found");
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(h.liveGateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("a sharer appearing in the live list mid-batch refuses the delete (provider_shared)", async () => {
+    const h = liveHarness({
+      liveRecords: [
+        record("agent-1"),
+        record("late-sharer", {
+          archivedAt: null,
+          persistence: { provider: "codex", sessionId: "thread-agent-1" },
+        }),
+      ],
+    });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("provider_shared");
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(h.liveGateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("a live-list failure fails closed and keeps the record", async () => {
+    const h = liveHarness({ listThrows: true });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]).toMatchObject({
+      status: "provider_failed",
+      error: expect.stringContaining("fail-closed"),
+    });
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(h.liveGateway.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("the live list overrides a stale refresh: unarchived in the full list refuses the delete", async () => {
+    const h = liveHarness({ liveRecords: [record("agent-1", { archivedAt: null })] });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("not_archived");
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+  });
+
+  test("legacy fixtures without agents.ref skip only the refresh; the live-list re-check still applies", async () => {
+    const h = liveHarness({
+      withRef: false,
+      liveRecords: [record("agent-1", { archivedAt: null })],
+    });
+    const { results } = await cleanupArchivedSessions(["agent-1"], {
+      paseo: h.livePaseo,
+      gateway: h.liveGateway,
+      deleteProviderSession,
+    });
+    expect(results[0]!.status).toBe("not_archived");
+    expect(h.refreshAgent).not.toHaveBeenCalled();
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+  });
+});

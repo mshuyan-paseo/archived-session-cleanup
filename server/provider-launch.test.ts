@@ -22,9 +22,12 @@ function makeDeps(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   existingPaths?: string[];
+  /** CL-F13: paths that exist but are DIRECTORIES (never executable). */
+  directoryPaths?: string[];
   getSpy?: ReturnType<typeof vi.fn>;
 }): ProviderLaunchResolverDependencies {
   const existing = new Set(options.existingPaths ?? []);
+  const directories = new Set(options.directoryPaths ?? []);
   const get =
     options.getSpy ??
     vi.fn(async () => {
@@ -35,7 +38,8 @@ function makeDeps(options: {
     paseo: { config: { get } } as unknown as ProviderLaunchResolverDependencies["paseo"],
     env: options.env ?? {},
     platform: options.platform ?? "win32",
-    exists: (candidate) => existing.has(candidate),
+    exists: (candidate) => existing.has(candidate) || directories.has(candidate),
+    isFile: (candidate) => existing.has(candidate),
   };
 }
 
@@ -107,6 +111,33 @@ describe("replace mode: argv[0] is the target program", () => {
     await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(ProviderLaunchResolutionError);
     await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(/does not exist/);
   });
+
+  // CL-F13: existence alone is not enough — a same-named directory must never
+  // be returned as the executable.
+  test("a configured absolute program path that is a directory fails closed", async () => {
+    const resolver = createProviderLaunchResolver(
+      makeDeps({
+        config: providersConfig({ antigravity: { command: ["C:/tools/agy", "acp"] } }),
+        directoryPaths: ["C:/tools/agy"],
+      }),
+    );
+    await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(
+      /is not a regular file.*fail-closed/,
+    );
+  });
+
+  test("the PATH search skips a same-named directory and finds the real executable", async () => {
+    const resolver = createProviderLaunchResolver(
+      makeDeps({
+        config: providersConfig({ codex: { command: ["codex", "--flag"] } }),
+        env: { PATH: "C:\\tools" },
+        directoryPaths: ["C:\\tools\\codex.cmd"],
+        existingPaths: ["C:\\tools\\codex.exe"],
+      }),
+    );
+    const launch = await resolver.resolve(["codex"], "codex");
+    expect(launch.argv).toEqual(["C:\\tools\\codex.exe"]);
+  });
 });
 
 describe("replace mode: wrapper (bridge) launch", () => {
@@ -164,6 +195,52 @@ describe("replace mode: wrapper (bridge) launch", () => {
     await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(
       /does not contain program "agy"/,
     );
+  });
+
+  // CL-F13: an account directory whose basename happens to equal the program
+  // name must never shadow the real executable element later in the argv.
+  test("wrapper extraction prefers the executable-shaped token over a same-named account directory", async () => {
+    const resolver = createProviderLaunchResolver(
+      makeDeps({
+        config: providersConfig({
+          antigravity: {
+            command: [
+              "C:\\Program Files\\nodejs\\node.exe",
+              "C:\\runtime\\agy-bridge.mjs",
+              "C:\\accounts\\agy", // account dir named like the program
+              "C:/Users/x/AppData/Local/agy/bin/agy.exe",
+              "acp",
+            ],
+          },
+        }),
+        directoryPaths: ["C:\\accounts\\agy"],
+        existingPaths: ["C:/Users/x/AppData/Local/agy/bin/agy.exe"],
+      }),
+    );
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["C:/Users/x/AppData/Local/agy/bin/agy.exe"]);
+    expect(launch.detail).toContain("argv[3]");
+  });
+
+  test("wrapper extraction prefers a path-shaped token over a bare same-named token", async () => {
+    const resolver = createProviderLaunchResolver(
+      makeDeps({
+        config: providersConfig({
+          antigravity: {
+            command: {
+              mode: "replace",
+              argv: ["node", "/runtime/agy-bridge.mjs", "agy", "/opt/agy/bin/agy", "acp"],
+            },
+          },
+        }),
+        env: { PATH: "/usr/bin" },
+        platform: "linux",
+        existingPaths: ["/opt/agy/bin/agy"],
+      }),
+    );
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["/opt/agy/bin/agy"]);
+    expect(launch.detail).toContain("argv[3]");
   });
 
   // Multi-id resolution uses the real dsh / dsh-managed alias pair: the id

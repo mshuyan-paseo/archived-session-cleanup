@@ -17,7 +17,7 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { CleanupResult } from "../shared/contracts";
 import { createClaudeProjectsIndex } from "./adapters/claude";
 import { deleteProviderSession, extractNativeSessionId } from "./adapters/registry";
-import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
+import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
 import type { PaseoGateway } from "./paseo/gateway";
 import type { ProviderLaunchResolver } from "./provider-launch";
 
@@ -105,8 +105,7 @@ export async function cleanupArchivedSessions(
 
   for (let index = 0; index < agentIds.length; index += 1) {
     // A2-4.2: budget gate BEFORE starting each next item. The first item is
-    // always attempted (never swallowed), even with a zero budget. The serial
-    // order and the single batch snapshot for provider_shared stay unchanged.
+    // always attempted (never swallowed), even with a zero budget.
     if (index > 0 && now() - startedAt >= budgetMs) {
       return { results, truncated: true, remainingIds: agentIds.slice(index) };
     }
@@ -137,9 +136,21 @@ export async function cleanupArchivedSessions(
       continue;
     }
 
+    // CL-F1: the batch-head snapshot above only gates cheap early exits. The
+    // irreversible delete itself is guarded by a per-item READ-ONLY live
+    // re-check (ref.refresh() + real-time full list), so a mid-batch
+    // unarchive or a newly appeared sharer fails closed instead of deleting
+    // a live session's native data. The extra RPC cost stays bounded by the
+    // same batch time budget.
+    const recheck = await recheckLiveBeforeDelete({ paseo, gateway, record });
+    if (!recheck.ok) {
+      results.push(recheck.result);
+      continue;
+    }
+
     const result = await cleanupArchivedAgent({
-      record,
-      allRecords: records,
+      record: recheck.record,
+      allRecords: recheck.allRecords,
       dependencies: {
         deleteProviderSession: deleteProvider,
         deletePaseoAgent: async (id) => {

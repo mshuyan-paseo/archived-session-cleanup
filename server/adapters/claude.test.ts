@@ -1,5 +1,5 @@
 import { rmSync } from "node:fs";
-import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -275,5 +275,160 @@ describe("claude transcript lookup cost (P2-3)", () => {
 
     expect(await deleteWithIndex("session-gone")).toBe("missing");
     expect(rmMock).not.toHaveBeenCalled();
+  });
+});
+
+/** Directory symlinks need no elevation on Windows when created as junctions. */
+async function linkDirectory(target: string, linkPath: string): Promise<void> {
+  await symlink(target, linkPath, process.platform === "win32" ? "junction" : "dir");
+}
+
+/**
+ * CL-F2: Claude Code 2.1.348 keys `file-history/<sid>/` and `tasks/<sid>/`
+ * by the session UUID. They are cleaned after the transcript + sibling
+ * deletion is disk-verified; global/shared directories are never touched.
+ */
+describe("claude session-keyed byproducts (CL-F2)", () => {
+  test("deletes file-history/<sid>/ and tasks/<sid>/ and verifies both are gone", async () => {
+    const { transcript, sibling } = await makeTranscript("project-one", "session-by", true);
+    const fileHistory = path.join(configDir, "file-history", "session-by");
+    const tasks = path.join(configDir, "tasks", "session-by");
+    await mkdir(path.join(fileHistory, "snapshots"), { recursive: true });
+    await writeFile(path.join(fileHistory, "snapshots", "a.json"), "{}", "utf8");
+    await mkdir(tasks, { recursive: true });
+    await writeFile(path.join(tasks, "task-1.json"), "{}", "utf8");
+
+    expect(await deleteNative("session-by")).toBe("deleted");
+    await expect(access(transcript)).rejects.toThrow();
+    await expect(access(sibling)).rejects.toThrow();
+    await expect(access(fileHistory)).rejects.toThrow();
+    await expect(access(tasks)).rejects.toThrow();
+  });
+
+  test("absent byproducts do not block the deletion", async () => {
+    await makeTranscript("project-one", "session-noby");
+    expect(await deleteNative("session-noby")).toBe("deleted");
+  });
+
+  test("never touches global/shared directories or another session's byproducts", async () => {
+    await makeTranscript("project-one", "session-keep");
+    const shared = [
+      path.join(configDir, "shell-snapshots", "session-keep"),
+      path.join(configDir, "paste-cache", "session-keep"),
+      path.join(configDir, "statsig", "session-keep"),
+      path.join(configDir, "image-cache", "session-keep"),
+      path.join(configDir, "daemon", "session-keep"),
+      path.join(configDir, "backups", "session-keep"),
+      path.join(configDir, "projects", "project-one", "memory"),
+      path.join(configDir, "file-history", "session-other"),
+      path.join(configDir, "tasks", "session-other"),
+    ];
+    for (const dir of shared) {
+      await mkdir(dir, { recursive: true });
+      await writeFile(path.join(dir, "keep.txt"), "keep", "utf8");
+    }
+
+    expect(await deleteNative("session-keep")).toBe("deleted");
+    for (const dir of shared) {
+      await expect(access(path.join(dir, "keep.txt"))).resolves.toBeUndefined();
+    }
+  });
+
+  test("a symlinked byproduct entry is refused; the link target is untouched", async () => {
+    await makeTranscript("project-one", "session-link");
+    const outside = path.join(configDir, "outside-history");
+    await mkdir(outside, { recursive: true });
+    await writeFile(path.join(outside, "user-data.txt"), "precious", "utf8");
+    await mkdir(path.join(configDir, "file-history"), { recursive: true });
+    await linkDirectory(outside, path.join(configDir, "file-history", "session-link"));
+
+    await expect(deleteNative("session-link")).rejects.toThrow(/file-history\/session-link.*symlink/);
+    await expect(access(path.join(outside, "user-data.txt"))).resolves.toBeUndefined();
+  });
+
+  test("throws when a byproduct deletion does not take effect (no false success)", async () => {
+    await makeTranscript("project-one", "session-stuck-by");
+    const fileHistory = path.join(configDir, "file-history", "session-stuck-by");
+    await mkdir(fileHistory, { recursive: true });
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    rmMock.mockImplementation(async (target: string, options?: unknown) => {
+      // The main transcript/sibling deletion works; the byproduct rm silently
+      // does nothing — the adapter must detect it and throw.
+      if (String(target).includes("file-history")) return;
+      return actual.rm(target, options as never);
+    });
+
+    await expect(deleteNative("session-stuck-by")).rejects.toThrow(
+      /file-history\/session-stuck-by deletion did not take effect on disk/,
+    );
+    await expect(access(fileHistory)).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * CL-F10: symlinked project directories are followed only after realpath
+ * proves an in-root directory target; an unverifiable link makes a
+ * zero-match lookup fail closed (throw) instead of silently "missing".
+ */
+describe("claude symlinked project directories (CL-F10)", () => {
+  test("a verified in-root project symlink is followed and the transcript deleted", async () => {
+    // The link target is a NESTED directory inside the projects root, so the
+    // transcript is indexed exactly once (no duplicate-copy ambiguity).
+    const nested = path.join(configDir, "projects", "real-project", "nested");
+    await mkdir(nested, { recursive: true });
+    const transcript = path.join(nested, "session-linked.jsonl");
+    await writeFile(transcript, '{"type":"summary"}\n', "utf8");
+    await linkDirectory(nested, path.join(configDir, "projects", "linked-project"));
+
+    expect(await deleteNative("session-linked")).toBe("deleted");
+    await expect(access(transcript)).rejects.toThrow();
+  });
+
+  test("a dangling project symlink makes a zero-match lookup fail closed", async () => {
+    await mkdir(path.join(configDir, "projects"), { recursive: true });
+    await linkDirectory(
+      path.join(configDir, "missing-target"),
+      path.join(configDir, "projects", "dangling"),
+    );
+    await expect(deleteNative("session-absent")).rejects.toThrow(/could not be verified/);
+  });
+
+  test("an outside-root project symlink never yields a silent missing verdict", async () => {
+    const outside = path.join(configDir, "elsewhere");
+    await mkdir(outside, { recursive: true });
+    const outsideTranscript = path.join(outside, "session-out.jsonl");
+    await writeFile(outsideTranscript, '{"type":"summary"}\n', "utf8");
+    await mkdir(path.join(configDir, "projects"), { recursive: true });
+    await linkDirectory(outside, path.join(configDir, "projects", "outlink"));
+
+    await expect(deleteNative("session-out")).rejects.toThrow(/could not be verified/);
+    // The out-of-root copy is never deleted through the link.
+    await expect(access(outsideTranscript)).resolves.toBeUndefined();
+  });
+
+  test("the batch index surfaces unverified entries and fails closed on zero matches", async () => {
+    await mkdir(path.join(configDir, "projects"), { recursive: true });
+    const link = path.join(configDir, "projects", "dangling");
+    await linkDirectory(path.join(configDir, "missing-target"), link);
+    const projectsRoot = path.join(configDir, "projects");
+    const index = createClaudeProjectsIndex();
+
+    expect(await index.transcriptsFor(projectsRoot, "session-absent")).toEqual([]);
+    expect(await index.unverifiedProjectEntries!(projectsRoot)).toEqual([link]);
+    await expect(
+      claudeAdapter.deleteNative(
+        {
+          record: {
+            id: "agent-1",
+            provider: "claude",
+            cwd: "/tmp/paseo-plugin-project",
+            archivedAt: "2026-10-22T00:00:00.000Z",
+            persistence: { provider: "claude", sessionId: "session-absent" },
+          },
+          nativeSessionId: "session-absent",
+        },
+        { env: { CLAUDE_CONFIG_DIR: configDir }, claudeProjects: index },
+      ),
+    ).rejects.toThrow(/could not be verified/);
   });
 });

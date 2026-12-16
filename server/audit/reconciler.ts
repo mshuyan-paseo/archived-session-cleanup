@@ -23,14 +23,13 @@
  *   layer 2 — the audit filters queued items still shared with live agents;
  *   layer 3 — repair checks EVERY irreversible deleteNative call (ephemeral
  *             orphans and uncleanedNativeResiduals share one guard) against
- *             the live agent list and skips shared sessions, failing closed
- *             when the list is unavailable. Since v0.6.0 one repair RPC is
- *             bounded (at most MAX_BATCH_SIZE confirmed targets and the same
- *             90s budget as a cleanup batch) and re-reads the live list once
- *             per batch instead of once per item: the snapshot is taken at RPC
- *             entry, so the window in which a sharer can appear unobserved is
- *             bounded by that budget, and the client re-runs the audit before
- *             the next batch.
+ *             a REAL-TIME live agent list re-read immediately before the
+ *             delete (CL-F1 unified pre-delete re-check, the same pattern as
+ *             the cleanup batch), skipping shared sessions and failing closed
+ *             when the list is unavailable. One repair RPC stays bounded (at
+ *             most MAX_BATCH_SIZE confirmed targets and the same 90s budget
+ *             as a cleanup batch); the client re-runs the audit before the
+ *             next batch.
  * A2-ASC-4: archiving repairs (orphanWorkspaceAgents / crossHostOrphanChildren)
  * are bounded too: at most ARCHIVE_REPAIR_BATCH_LIMIT attempted archives per
  * RPC under the same repairBudgetMs budget (the first attempt is never
@@ -48,6 +47,7 @@ import {
   type ConsistencyAuditReport,
   type ConsistencyRepairReport,
   type EphemeralOrphanItem,
+  isManualOnlyOrphanReason,
   type RepairResult,
 } from "../../shared/contracts";
 import {
@@ -195,19 +195,23 @@ type HardDeleteLiveGuard =
  * Shared-native protection layer 3 (defense in depth), the ONE guard every
  * irreversible `deleteNative` path goes through — `ephemeralOrphans` and
  * `uncleanedNativeResiduals` alike, so the protection is symmetric. The live
- * agent list is the repair batch's entry snapshot (read ONCE per RPC through
- * `gateway.listAgents`, full pagination): fail closed when that list was
- * unavailable, skip when another live agent still owns the native session.
+ * agent list is re-read in REAL TIME immediately before each delete
+ * (`gateway.listAgents`, full pagination — CL-F1 unified pre-delete
+ * re-check): fail closed when that read fails, skip when another live agent
+ * still owns the native session, so a sharer appearing mid-batch is seen.
  * Ownerless targets (ephemeral shells) OMIT `excludeAgentId`, so the sharing
  * check excludes nobody and ANY live holder counts as a sharer; residuals pass
  * their owning agent id. The caller settles (push + audit) with its own
  * targetId semantics; the guard never deletes.
  */
-function verifyLiveBeforeHardDelete(
-  snapshot: ConsistencySnapshot,
+async function verifyLiveBeforeHardDelete(
+  dependencies: AuditDependencies,
   target: { provider: string; nativeSessionId: string; excludeAgentId?: string },
-): HardDeleteLiveGuard {
-  if (!snapshot.agentsAvailable) {
+): Promise<HardDeleteLiveGuard> {
+  let agents: PaseoAgentRecord[];
+  try {
+    agents = await dependencies.gateway.listAgents(dependencies.paseo);
+  } catch {
     return { ok: false, status: "failed", error: LIVE_LIST_UNAVAILABLE_ERROR };
   }
   if (
@@ -215,7 +219,7 @@ function verifyLiveBeforeHardDelete(
       target.provider,
       target.nativeSessionId,
       target.excludeAgentId,
-      snapshot.agents,
+      agents,
     )
   ) {
     return {
@@ -664,7 +668,7 @@ export async function runConsistencyRepair(
         // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
         // The shell is ownerless: omit excludeAgentId so the guard's ownerless
         // branch treats ANY live holder of this native session as a sharer.
-        const guard = verifyLiveBeforeHardDelete(snapshot, {
+        const guard = await verifyLiveBeforeHardDelete(dependencies, {
           provider: item.provider,
           nativeSessionId: item.nativeSessionId,
         });
@@ -690,6 +694,14 @@ export async function runConsistencyRepair(
                 cwd: paseoHome,
                 archivedAt: null,
                 persistence: { provider: item.provider, sessionId: item.nativeSessionId },
+                // CL-F4: manual-only Antigravity orphans (brain/jetbox) are
+                // routed to their guarded root-contained rm path instead of
+                // `agy conversations clean` (which returns "not found" for
+                // ids without a summary row). The adapter re-verifies the
+                // FULL orphan signature before deleting anything.
+                metadata: isManualOnlyOrphanReason(item.reason)
+                  ? { cleanupOrphanReason: item.reason }
+                  : null,
               },
               nativeSessionId: item.nativeSessionId,
             },
@@ -778,7 +790,7 @@ export async function runConsistencyRepair(
           continue;
         }
         // Layer 3: the shared pre-delete live check (same guard as ephemeral).
-        const guard = verifyLiveBeforeHardDelete(snapshot, {
+        const guard = await verifyLiveBeforeHardDelete(dependencies, {
           provider: entry.provider,
           nativeSessionId: entry.nativeSessionId,
           excludeAgentId: entry.agentId,

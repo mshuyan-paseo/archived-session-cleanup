@@ -29,7 +29,7 @@ describe("provider cleanup after a workspace is moved or removed", () => {
         id: "isolated-fixture-agent", provider, cwd: removedCwd,
         archivedAt: "2026-10-30T00:00:00Z",
         persistence: { provider, sessionId: "isolated-fixture-session" },
-      }, { runCommand });
+      }, { runCommand, home: fixture });
       expect(result).toBe("deleted");
       expect(calls.every(call => call.cwd === homedir())).toBe(true);
       if (provider === "codex") {

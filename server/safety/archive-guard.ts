@@ -23,9 +23,14 @@
  *     A2-ASC-4: a repair BATCH may pass ONE batch-prefetched real-time full
  *     list (`prefetchedAgents`) shared by every target instead of fetching per
  *     target; after each successful archive the guard marks that target
- *     archived in the shared local copy. The per-target refresh and the
- *     descendant protection are unchanged; without the parameter the guard
- *     keeps fetching its own real-time list per target (cross-host reclaim).
+ *     archived in the shared local copy. CL-F11: before EVERY archive the
+ *     guard also incrementally refreshes the target's shared-copy entry and
+ *     each DIRECT descendant through the same read-only `ref.refresh()`
+ *     contract, so a mid-batch idle→running (or running→idle) switch is never
+ *     masked by the stale batch snapshot; a failed descendant refresh fails
+ *     closed. The per-target refresh and the descendant protection are
+ *     unchanged; without the parameter the guard keeps fetching its own
+ *     real-time list per target (cross-host reclaim).
  *  4. the target and every unarchived descendant are also protected while
  *     waiting on / owning live background work (`waitingOn > 0` or
  *     `backgroundWork.count > 0`, fail-closed);
@@ -211,6 +216,51 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
       // between the repair preview and this call: never archive twice.
       if (refreshed?.agent?.archivedAt != null) {
         return { status: "skipped", reason: "already archived" };
+      }
+      // CL-F11: keep the shared batch copy current for the target itself and
+      // every DIRECT descendant before the safety evaluation. The batch
+      // snapshot can be up to a whole repair batch old; a descendant that
+      // started running mid-batch must block its parent's archive, and one
+      // that finished must no longer block it. Read-only refresh only — never
+      // reload(). Any refresh failure refuses the archive (fail-closed).
+      if (prefetchedAgents) {
+        const localTarget = prefetchedAgents.find((agent) => agent.id === agentId);
+        if (localTarget && refreshed?.agent) {
+          localTarget.status = refreshed.agent.status;
+          localTarget.waitingOn = refreshed.agent.waitingOn ?? null;
+          localTarget.backgroundWork = refreshed.agent.backgroundWork ?? null;
+        }
+        const children = prefetchedAgents.filter(
+          (agent) => agent.labels?.[PARENT_AGENT_LABEL] === agentId,
+        );
+        for (const child of children) {
+          let childRefresh;
+          try {
+            childRefresh = await paseo.agents.ref(child.id).refresh();
+          } catch (error) {
+            log.warn(
+              "[archive-guard] descendant refresh failed; refusing archive (fail-closed)",
+              child.id,
+              error,
+            );
+            return {
+              status: "skipped",
+              reason: `descendant ${child.id} refresh failed; live state unverified`,
+            };
+          }
+          const freshChild = childRefresh?.agent;
+          if (!freshChild) {
+            // The descendant vanished (deleted externally): it can no longer
+            // block. Drop it from the shared copy instead of keeping a ghost.
+            const index = prefetchedAgents.indexOf(child);
+            if (index >= 0) prefetchedAgents.splice(index, 1);
+            continue;
+          }
+          child.status = freshChild.status;
+          child.archivedAt = freshChild.archivedAt ?? null;
+          child.waitingOn = freshChild.waitingOn ?? null;
+          child.backgroundWork = freshChild.backgroundWork ?? null;
+        }
       }
       // Real-time full list: every same-host descendant is checked against its
       // LIVE status, never a stale cache. A repair batch supplies ONE

@@ -1,4 +1,7 @@
-import { describe, expect, test, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { ProviderLaunch } from "../provider-launch";
@@ -14,6 +17,16 @@ import type { AdapterDependencies, NativeTarget } from "./types";
  */
 
 const UUID = "71063716-25f1-4f21-b7d6-a23e58722f65";
+
+// RED LINE: the opencode post-delete DB/storage verification must stay inside
+// a temp sandbox home — never the real user data root.
+let sandboxHome: string;
+beforeAll(async () => {
+  sandboxHome = await mkdtemp(path.join(tmpdir(), "paseo-launch-int-"));
+});
+afterAll(async () => {
+  await rm(sandboxHome, { recursive: true, force: true });
+});
 
 function record(provider: string, overrides: Partial<ArchivedAgentRecord> = {}): ArchivedAgentRecord {
   return {
@@ -47,6 +60,7 @@ function makeDeps(launch: ProviderLaunch | Error) {
     launchResolver: { resolve },
     // cwd fallback must not touch the real disk layout of the test machine.
     env: { PATH: "C:\\base" },
+    home: sandboxHome,
   };
   return { dependencies, resolve, runCommand };
 }
