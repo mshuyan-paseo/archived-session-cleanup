@@ -18,6 +18,7 @@ import type {
   PendingNativeCleanupStore,
 } from "../state/pending-native-cleanup-store";
 import {
+  ARCHIVE_REPAIR_BATCH_LIMIT,
   isNativeSessionSharedWithLiveAgents,
   REPAIR_BATCH_LIMIT,
   runConsistencyAudit,
@@ -38,7 +39,7 @@ let ephemeralItems: EphemeralOrphanItem[];
 let scanWarnings: string[];
 let archiveAgent: Mock<(agentId: string) => Promise<SafeArchiveOutcome>>;
 let dshDeleteNative: DeleteNativeMock;
-let devinDeleteNative: DeleteNativeMock;
+let antigravityDeleteNative: DeleteNativeMock;
 let gateway: PaseoGateway;
 let pendingItems: Map<string, PendingNativeCleanupItem>;
 let pendingStore: PendingNativeCleanupStore;
@@ -91,16 +92,16 @@ function makeDshAdapter(): ProviderLifecycleAdapter {
   };
 }
 
-function makeDevinAdapter(): ProviderLifecycleAdapter {
+function makeAntigravityAdapter(): ProviderLifecycleAdapter {
   return {
-    id: "devin",
-    matches: (provider) => provider === "devin",
+    id: "antigravity",
+    matches: (provider) => provider === "antigravity",
     capabilities: { hardDelete: true, detectEphemeral: true },
     extractNativeSessionId: (r) => r.persistence?.sessionId ?? null,
-    deleteNative: devinDeleteNative,
+    deleteNative: antigravityDeleteNative,
     scanEphemeralOrphans: async (context) => ({
       items: ephemeralItems.filter(
-        (item) => item.provider === "devin" && !context.activeNativeSessionIds.has(item.provider, item.nativeSessionId),
+        (item) => item.provider === "antigravity" && !context.activeNativeSessionIds.has(item.provider, item.nativeSessionId),
       ),
       warnings: [],
     }),
@@ -138,7 +139,7 @@ beforeEach(async () => {
     return { status: "archived" as const };
   });
   dshDeleteNative = vi.fn(async (_target: NativeTarget) => "deleted" as const);
-  devinDeleteNative = vi.fn(async (target: NativeTarget) => {
+  antigravityDeleteNative = vi.fn(async (target: NativeTarget) => {
     ephemeralItems = ephemeralItems.filter((item) => item.nativeSessionId !== target.nativeSessionId);
     return "deleted" as const;
   });
@@ -168,7 +169,7 @@ beforeEach(async () => {
       if (existing) pendingItems.set(agentId, { ...existing, lastError });
     }),
   };
-  const adapters = [makeDshAdapter(), makeDevinAdapter()];
+  const adapters = [makeDshAdapter(), makeAntigravityAdapter()];
   deps = {
     // Task K: the cross-host classifier needs hosts.list(); the default
     // fixture is a single-host directory (no cross-host candidates).
@@ -201,18 +202,18 @@ describe("runConsistencyAudit", () => {
     agents.push(
       record("orphan-archived-ws", { workspaceId: "ws-archived" }),
       record("orphan-missing-ws", { workspaceId: "ws-gone" }),
-      // Owned by a live DEVIN record of the same family: must never be reported.
-      record("healthy", { provider: "devin", persistence: { provider: "devin", sessionId: "native-healthy" } }),
+      // Owned by a live Antigravity record of the same family: must never be reported.
+      record("healthy", { provider: "antigravity", persistence: { provider: "antigravity", sessionId: "native-healthy" } }),
       record("archived-session", { archivedAt: "2026-11-05T00:00:00.000Z" }),
     );
     ephemeralItems.push(
-      { provider: "devin", nativeSessionId: "title-shell", reason: "title_generation_session", detail: null },
+      { provider: "antigravity", nativeSessionId: "title-shell", reason: "title_generation_session", detail: null },
       { provider: "dsh", nativeSessionId: "header-shell", reason: "header_only_session", detail: "120 bytes" },
-      { provider: "devin", nativeSessionId: "native-healthy", reason: "title_generation_session", detail: null },
-      // v0.6.0 family isolation: this devin shell only shares its raw id with
+      { provider: "antigravity", nativeSessionId: "native-healthy", reason: "title_generation_session", detail: null },
+      // v0.6.0 family isolation: this antigravity shell only shares its raw id with
       // the live DSH record "archived-session" (native-archived-session); a
       // different provider family never owns it, so it IS reported.
-      { provider: "devin", nativeSessionId: "native-archived-session", reason: "title_generation_session", detail: null },
+      { provider: "antigravity", nativeSessionId: "native-archived-session", reason: "title_generation_session", detail: null },
     );
     pendingItems.set("retry-agent", residual("retry-agent", { lastError: "lock" }));
 
@@ -398,16 +399,16 @@ describe("runConsistencyRepair entry gate", () => {
     await expect(
       runConsistencyRepair({ categories: ["ephemeralOrphans"], dryRun: false }, deps),
     ).rejects.toThrow(/confirmTargetIds/);
-    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(antigravityDeleteNative).not.toHaveBeenCalled();
     expect(await readAuditEntries()).toEqual([]);
   });
 
   test("refuses an empty confirmTargetIds list", async () => {
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
     await expect(
       runConsistencyRepair({ categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [] }, deps),
     ).rejects.toThrow(/confirmTargetIds/);
-    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(antigravityDeleteNative).not.toHaveBeenCalled();
   });
 
   test("refuses residual hard deletion without confirmation even with an empty queue", async () => {
@@ -442,7 +443,7 @@ describe("runConsistencyRepair entry gate", () => {
 describe("runConsistencyRepair execution", () => {
   test("dryRun previews every selected category without any mutation", async () => {
     agents.push(record("orphan-1", { workspaceId: "ws-archived" }));
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "title-shell", reason: "title_generation_session", detail: null });
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "title-shell", reason: "title_generation_session", detail: null });
     pendingItems.set("retry-agent", residual("retry-agent"));
 
     const report = await runConsistencyRepair(
@@ -454,7 +455,7 @@ describe("runConsistencyRepair execution", () => {
     expect(report.results).toHaveLength(3);
     expect(report.results.every((result) => result.status === "planned")).toBe(true);
     expect(archiveAgent).not.toHaveBeenCalled();
-    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(antigravityDeleteNative).not.toHaveBeenCalled();
     expect(dshDeleteNative).not.toHaveBeenCalled();
     expect(pendingItems.has("retry-agent")).toBe(true);
     expect(agents.find((agent) => agent.id === "orphan-1")?.archivedAt).toBeNull();
@@ -564,8 +565,8 @@ describe("runConsistencyRepair execution", () => {
 
   test("ephemeral repair deletes only confirmed targets and audits each execution", async () => {
     ephemeralItems.push(
-      { provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null },
-      { provider: "devin", nativeSessionId: "shell-b", reason: "title_generation_session", detail: null },
+      { provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null },
+      { provider: "antigravity", nativeSessionId: "shell-b", reason: "title_generation_session", detail: null },
     );
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
@@ -575,14 +576,14 @@ describe("runConsistencyRepair execution", () => {
       expect.objectContaining({ targetId: "shell-a", status: "repaired" }),
       expect.objectContaining({ targetId: "shell-b", status: "skipped" }),
     ]);
-    expect(devinDeleteNative).toHaveBeenCalledTimes(1);
+    expect(antigravityDeleteNative).toHaveBeenCalledTimes(1);
     const entries = await readAuditEntries();
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       source: "consistency_repair",
       category: "ephemeralOrphans",
       targetId: "shell-a",
-      provider: "devin",
+      provider: "antigravity",
       nativeSessionId: "shell-a",
       status: "deleted",
       error: null,
@@ -590,8 +591,8 @@ describe("runConsistencyRepair execution", () => {
   });
 
   test("a failed confirmed ephemeral deletion is audited as failed", async () => {
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
-    devinDeleteNative.mockRejectedValue(new Error("cli missing"));
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    antigravityDeleteNative.mockRejectedValue(new Error("cli missing"));
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
       deps,
@@ -602,7 +603,7 @@ describe("runConsistencyRepair execution", () => {
   });
 
   test("ephemeral execution refuses when the live agent list is unavailable (fail-closed)", async () => {
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
     (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
@@ -611,11 +612,11 @@ describe("runConsistencyRepair execution", () => {
     // With no live list the scan sees no owned ids, so the shell is listed but
     // execution must refuse.
     expect(report.results[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fail-closed") });
-    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(antigravityDeleteNative).not.toHaveBeenCalled();
   });
 
   test("P2-E: dry-run withholds planned status for ephemeral/residual targets when the live list is unavailable", async () => {
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
     pendingItems.set("retry-agent", residual("retry-agent"));
     (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
 
@@ -630,7 +631,7 @@ describe("runConsistencyRepair execution", () => {
     expect(report.results.some((result) => result.status === "planned")).toBe(false);
     expect(report.results.every((result) => result.status === "skipped")).toBe(true);
     expect(report.results.every((result) => /fail-closed/.test(result.error ?? ""))).toBe(true);
-    expect(devinDeleteNative).not.toHaveBeenCalled();
+    expect(antigravityDeleteNative).not.toHaveBeenCalled();
     expect(dshDeleteNative).not.toHaveBeenCalled();
   });
 
@@ -862,7 +863,8 @@ describe("crossHostOrphanChildren (task K)", () => {
       expect.objectContaining({ targetId: "cross-child-2", status: "skipped" }),
     ]);
     expect(archiveAgent).toHaveBeenCalledTimes(1);
-    expect(archiveAgent).toHaveBeenCalledWith("cross-child-1");
+    // A2-ASC-4: the guard now also receives the batch-prefetched live list.
+    expect(archiveAgent.mock.calls[0]![0]).toBe("cross-child-1");
     const entries = await readAuditEntries();
     expect(entries).toEqual([
       expect.objectContaining({
@@ -923,13 +925,13 @@ describe("crossHostOrphanChildren (task K)", () => {
 describe("launchResolver passthrough (task K)", () => {
   test("ephemeral and residual deletions receive the injected resolver", async () => {
     const launchResolver = { resolve: vi.fn() };
-    ephemeralItems.push({ provider: "devin", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
+    ephemeralItems.push({ provider: "antigravity", nativeSessionId: "shell-a", reason: "title_generation_session", detail: null });
     pendingItems.set("retry-agent", residual("retry-agent"));
     await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
       { ...deps, launchResolver },
     );
-    expect(devinDeleteNative.mock.calls[0]![1]?.launchResolver).toBe(launchResolver);
+    expect(antigravityDeleteNative.mock.calls[0]![1]?.launchResolver).toBe(launchResolver);
     await runConsistencyRepair(
       { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["retry-agent"] },
       { ...deps, launchResolver },
@@ -1063,7 +1065,7 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
-      { ...deps, adapters: [unfilteredDsh, makeDevinAdapter()] },
+      { ...deps, adapters: [unfilteredDsh, makeAntigravityAdapter()] },
     );
 
     expect(report.results[0]).toMatchObject({
@@ -1197,7 +1199,7 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [`session-${uuid}`] },
-      { ...deps, adapters: [unfilteredDsh(), makeDevinAdapter()] },
+      { ...deps, adapters: [unfilteredDsh(), makeAntigravityAdapter()] },
     );
 
     expect(report.results).toEqual([
@@ -1223,7 +1225,7 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
 
     const report = await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [uuid] },
-      { ...deps, adapters: [unfilteredDsh(), makeDevinAdapter()] },
+      { ...deps, adapters: [unfilteredDsh(), makeAntigravityAdapter()] },
     );
 
     expect(report.results[0]).toMatchObject({ targetId: uuid, status: "skipped" });
@@ -1295,5 +1297,247 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
       { ...deps, env },
     );
     expect(dshDeleteNative.mock.calls[1]![1]?.env).toBe(env);
+  });
+});
+
+describe("A2-ASC-4: bounded archive repair (batch limit + shared time budget)", () => {
+  function pushOrphans(count: number): void {
+    for (let index = 0; index < count; index += 1) {
+      agents.push(record(`orphan-${index}`, { workspaceId: "ws-archived" }));
+    }
+  }
+
+  test("exports ARCHIVE_REPAIR_BATCH_LIMIT = 50", () => {
+    expect(ARCHIVE_REPAIR_BATCH_LIMIT).toBe(50);
+  });
+
+  test("at most ARCHIVE_REPAIR_BATCH_LIMIT archives execute; the rest are skipped with a continue hint", async () => {
+    pushOrphans(ARCHIVE_REPAIR_BATCH_LIMIT + 5);
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      deps,
+    );
+    expect(report.results).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT + 5);
+    expect(report.results.filter((result) => result.status === "repaired")).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT);
+    const skipped = report.results.filter((result) => result.status === "skipped");
+    expect(skipped).toHaveLength(5);
+    for (const result of skipped) {
+      expect(result.error).toMatch(/batch limit of 50/);
+      expect(result.error).toMatch(/rerun the repair to continue/);
+    }
+    expect(archiveAgent).toHaveBeenCalledTimes(ARCHIVE_REPAIR_BATCH_LIMIT);
+  });
+
+  test("the shared time budget stops new archive attempts after the first", async () => {
+    let clock = 0;
+    pushOrphans(3);
+    archiveAgent.mockImplementationOnce(async (agentId: string) => {
+      clock += 91_000; // the first archive exhausts the default 90s budget
+      const target = agents.find((agent) => agent.id === agentId);
+      if (target) target.archivedAt = "2026-11-07T00:00:00.000Z";
+      return { status: "archived" as const };
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      { ...deps, now: () => new Date(clock) },
+    );
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["orphan-0", "repaired"],
+      ["orphan-1", "skipped"],
+      ["orphan-2", "skipped"],
+    ]);
+    expect(report.results[1]!.error).toMatch(/budget exhausted/);
+    expect(report.results[1]!.error).toMatch(/rerun the repair to continue/);
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+  });
+
+  test("a zero budget still attempts the first archive (never starved)", async () => {
+    pushOrphans(2);
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      { ...deps, repairBudgetMs: 0 },
+    );
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-0", status: "repaired" });
+    expect(report.results[1]).toMatchObject({ targetId: "orphan-1", status: "skipped" });
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+  });
+
+  test("hard deletes and archives share ONE budget across categories", async () => {
+    let clock = 0;
+    pushOrphans(2);
+    ephemeralItems.push({ provider: "dsh", nativeSessionId: "shell-a", reason: "header_only_session", detail: null });
+    dshDeleteNative.mockImplementationOnce(async () => {
+      clock += 91_000; // the hard delete exhausts the shared 90s budget
+      return "deleted" as const;
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans", "orphanWorkspaceAgents"], dryRun: false, confirmTargetIds: ["shell-a"] },
+      { ...deps, now: () => new Date(clock) },
+    );
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["shell-a", "repaired"],
+      ["orphan-0", "repaired"], // the first archive attempt is never starved
+      ["orphan-1", "skipped"],
+    ]);
+    expect(report.results[2]!.error).toMatch(/budget exhausted/);
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+  });
+
+  test("crossHostOrphanChildren is bounded by the same archive batch limit", async () => {
+    const items = Array.from({ length: ARCHIVE_REPAIR_BATCH_LIMIT + 3 }, (_, index) => ({
+      agentId: `cross-${index}`,
+      provider: "antigravity",
+      title: null,
+      parentAgentId: "parent-1",
+      parentServerId: "srv_remote",
+      parentHostLabel: null,
+      classification: "orphan" as const,
+      reason: "parent_archived" as const,
+    }));
+    const report = await runConsistencyRepair(
+      { categories: ["crossHostOrphanChildren"], dryRun: false },
+      { ...deps, collectCrossHostChildren: vi.fn(async () => ({ items, warnings: [] })) },
+    );
+    expect(report.results.filter((result) => result.status === "repaired")).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT);
+    expect(report.results.filter((result) => result.status === "skipped")).toHaveLength(3);
+    expect(archiveAgent).toHaveBeenCalledTimes(ARCHIVE_REPAIR_BATCH_LIMIT);
+  });
+
+  test("a failed batch prefetch fails archive targets closed (no stale-list archiving)", async () => {
+    pushOrphans(2);
+    (gateway.listAgents as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(agents) // the entry snapshot succeeds
+      .mockRejectedValueOnce(new Error("daemon offline")); // the batch prefetch fails
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      deps,
+    );
+    expect(report.results).toHaveLength(2);
+    expect(
+      report.results.every((result) => result.status === "failed" && /fail-closed/.test(result.error ?? "")),
+    ).toBe(true);
+    expect(archiveAgent).not.toHaveBeenCalled();
+  });
+
+  test("dry-run previews are not truncated by the archive batch limit", async () => {
+    pushOrphans(ARCHIVE_REPAIR_BATCH_LIMIT + 5);
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: true },
+      deps,
+    );
+    expect(report.results).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT + 5);
+    expect(report.results.every((result) => result.status === "planned")).toBe(true);
+    expect(archiveAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)", () => {
+  function realGuardDeps(
+    archive: Mock<(id: string) => Promise<{ archivedAt: string }>>,
+  ): AuditDependencies {
+    const fakePaseo = {
+      agents: {
+        ref: (id: string) => ({
+          // The live per-target refresh answers "idle" even when the batch
+          // snapshot still reads a protected status (the session finished
+          // after the snapshot was taken).
+          refresh: async () => ({ agent: { id, status: "idle" }, project: null }),
+          archive: () => archive(id),
+        }),
+      },
+    } as unknown as PaseoApi;
+    const guard = createArchiveGuard({ logger: { warn: () => {} } });
+    return {
+      ...deps,
+      archiveAgent: (agentId: string, prefetchedAgents?: PaseoAgentRecord[]) =>
+        guard.archiveAgentSafely({ paseo: fakePaseo, gateway, agentId, prefetchedAgents }),
+    };
+  }
+
+  test("K archived orphans cost ONE batch prefetch, not K per-target live lists", async () => {
+    for (const id of ["orphan-a", "orphan-b", "orphan-c"]) {
+      agents.push(record(id, { workspaceId: "ws-archived" }));
+    }
+    const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      realGuardDeps(archive),
+    );
+    expect(report.results.every((result) => result.status === "repaired")).toBe(true);
+    expect(archive).toHaveBeenCalledTimes(3);
+    // Entry snapshot + ONE batch prefetch; the guard never re-lists per
+    // target (the pre-fix behavior was 1 + K paginated reads).
+    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+  });
+
+  test("a running child in the prefetched list still blocks its parent strictly", async () => {
+    agents.push(
+      record("orphan-parent", { workspaceId: "ws-archived" }),
+      record("busy-child", {
+        workspaceId: "ws-live",
+        status: "running",
+        labels: { "paseo.parent-agent-id": "orphan-parent" },
+      }),
+    );
+    const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      realGuardDeps(archive),
+    );
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-parent", status: "skipped" });
+    expect(report.results[0]!.error).toContain("busy-child");
+    expect(archive).not.toHaveBeenCalled();
+  });
+
+  test("a live grandchild under an ARCHIVED child still blocks with the prefetched list", async () => {
+    agents.push(
+      record("orphan-root", { workspaceId: "ws-archived" }),
+      record("archived-child", {
+        workspaceId: "ws-live",
+        archivedAt: "2026-11-01T00:00:00.000Z",
+        labels: { "paseo.parent-agent-id": "orphan-root" },
+      }),
+      record("live-grandchild", {
+        workspaceId: "ws-live",
+        status: "running",
+        labels: { "paseo.parent-agent-id": "archived-child" },
+      }),
+    );
+    const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      realGuardDeps(archive),
+    );
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-root", status: "skipped" });
+    expect(report.results[0]!.error).toContain("live-grandchild");
+    expect(archive).not.toHaveBeenCalled();
+  });
+
+  test("the local-copy update unblocks a parent whose child was archived earlier in the SAME batch", async () => {
+    // Snapshot order: the child first. It reads "running" in the batch
+    // snapshot but its own live refresh answers "idle". After the child is
+    // archived, the guard marks it archived in the shared copy, so the
+    // parent's descendant check passes instead of seeing stale "running".
+    agents.push(
+      record("stale-running-child", {
+        workspaceId: "ws-archived",
+        status: "running",
+        labels: { "paseo.parent-agent-id": "orphan-parent" },
+      }),
+      record("orphan-parent", { workspaceId: "ws-archived" }),
+    );
+    const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      realGuardDeps(archive),
+    );
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["stale-running-child", "repaired"],
+      ["orphan-parent", "repaired"],
+    ]);
+    expect(archive.mock.calls.map((call) => call[0])).toEqual(["stale-running-child", "orphan-parent"]);
+    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
   });
 });

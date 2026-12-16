@@ -2,7 +2,6 @@ import type { ArchivedAgentRecord } from "../cleanup";
 import { antigravityAdapter } from "./antigravity";
 import { claudeAdapter } from "./claude";
 import { codexAdapter } from "./codex";
-import { devinAdapter } from "./devin";
 import { dshAdapter } from "./dsh";
 import { extractNativeSessionId as extractGeneric } from "./extract";
 import { opencodeAdapter } from "./opencode";
@@ -18,7 +17,6 @@ export const allAdapters: readonly ProviderLifecycleAdapter[] = [
   claudeAdapter,
   dshAdapter,
   antigravityAdapter,
-  devinAdapter,
 ];
 
 export function getAdapter(provider: string): ProviderLifecycleAdapter | null {

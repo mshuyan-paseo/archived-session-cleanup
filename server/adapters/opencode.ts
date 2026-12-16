@@ -1,4 +1,5 @@
-import { stat } from "node:fs/promises";
+import type { Dirent, Stats } from "node:fs";
+import { lstat, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -100,21 +101,62 @@ function isCliSpawnMissing(error: unknown): boolean {
   return message.includes("enoent");
 }
 
+/**
+ * A2-ASC-3: the database file alone is NOT proof of a clean uninstall —
+ * OpenCode also persists session data under `storage/` (e.g.
+ * `storage/session_diff/ses_*.json`). A "missing" verdict requires BOTH the
+ * db to be absent AND the storage tree to be absent or provably free of any
+ * file/symlink residue. Fail-closed: any residue, or any scan error other
+ * than ENOENT/ENOTDIR, keeps the Paseo record and surfaces the launch error.
+ */
 async function openCodeDbAbsent(dependencies: AdapterDependencies): Promise<boolean> {
-  const dbPath = path.join(
+  const openCodeRoot = path.join(
     dependencies.home ?? homedir(),
     ".local",
     "share",
     "opencode",
-    "opencode.db",
   );
   try {
-    await stat(dbPath);
+    await stat(path.join(openCodeRoot, "opencode.db"));
     return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ENOTDIR") return false;
+  }
+  return openCodeStorageAbsent(path.join(openCodeRoot, "storage"));
+}
+
+/**
+ * Recursive emptiness probe for OpenCode's `storage/` tree. Absent
+ * (ENOENT/ENOTDIR) or containing ONLY empty directories counts as absent;
+ * any regular file, symlink or other non-directory entry is residue, and any
+ * unexpected scan error fails closed (returns false). Symlinks are never
+ * followed: a symlink entry itself is residue, which also avoids cycles.
+ */
+async function openCodeStorageAbsent(storagePath: string): Promise<boolean> {
+  let storageStat: Stats;
+  try {
+    storageStat = await lstat(storagePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ENOTDIR";
   }
+  // A file (or symlink) named `storage` is itself residue, not absence.
+  if (!storageStat.isDirectory()) return false;
+  let entries: Dirent[];
+  try {
+    entries = await readdir(storagePath, { withFileTypes: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ENOTDIR";
+  }
+  for (const entry of entries) {
+    // Anything that is not a real directory (file, symlink, fifo, ...) is
+    // residue; empty directories recurse.
+    if (!entry.isDirectory()) return false;
+    if (!(await openCodeStorageAbsent(path.join(storagePath, entry.name)))) return false;
+  }
+  return true;
 }
 
 /** One `opencode --version` subprocess; `ok: false` when the CLI could not run. */

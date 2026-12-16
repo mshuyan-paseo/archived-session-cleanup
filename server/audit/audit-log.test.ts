@@ -17,7 +17,7 @@ function entry(overrides: Partial<DeletionAuditEntry> = {}): DeletionAuditEntry 
     source: "consistency_repair",
     category: "ephemeralOrphans",
     targetId: "shell-1",
-    provider: "devin",
+    provider: "antigravity",
     nativeSessionId: "shell-1",
     status: "deleted",
     error: null,

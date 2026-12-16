@@ -349,4 +349,110 @@ describe("archiveAgentSafely", () => {
     expect(outcome.status).toBe("skipped");
     expect(h.archive).not.toHaveBeenCalled();
   });
+
+  // A2-ASC-4: batch-prefetched real-time full list shared across targets.
+  describe("with prefetchedAgents (A2-ASC-4 batch prefetch)", () => {
+    test("uses the prefetched list instead of a per-target gateway fetch; refresh stays per-target", async () => {
+      const h = makeHarness();
+      const prefetchedAgents = [record("target"), child("idle-child", "target")];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(h.refresh).toHaveBeenCalledTimes(1);
+      expect(h.listAgents).not.toHaveBeenCalled();
+      expect(h.archive).toHaveBeenCalledTimes(1);
+    });
+
+    test("marks the target archived in the shared copy so a later parent sees the fresh state", async () => {
+      const h = makeHarness();
+      // The child reads "running" in the batch snapshot but finished before
+      // its own live refresh (which the harness answers "idle"). Without the
+      // local-copy update the parent would stay blocked by the stale child.
+      const prefetchedAgents = [
+        child("busy-child", "root", { status: "running" }),
+        record("root"),
+      ];
+      const first = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "busy-child",
+        prefetchedAgents,
+      });
+      expect(first).toEqual({ status: "archived" });
+      expect(prefetchedAgents[0]!.archivedAt).not.toBeNull();
+
+      const second = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "root",
+        prefetchedAgents,
+      });
+      expect(second).toEqual({ status: "archived" });
+      expect(h.archive).toHaveBeenCalledTimes(2);
+      expect(h.listAgents).not.toHaveBeenCalled();
+    });
+
+    test("a protected descendant in the prefetched list still blocks (fail-closed)", async () => {
+      const h = makeHarness();
+      const prefetchedAgents = [record("target"), child("busy-child", "target", { status: "running" })];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("busy-child");
+      expect(h.archive).not.toHaveBeenCalled();
+      expect(h.listAgents).not.toHaveBeenCalled();
+    });
+
+    test("a live grandchild under an ARCHIVED child in the prefetched list still blocks", async () => {
+      const h = makeHarness();
+      const prefetchedAgents = [
+        record("target"),
+        child("archived-child", "target", { archivedAt: "2026-11-01T00:00:00.000Z" }),
+        child("live-grandchild", "archived-child", { status: "initializing" }),
+      ];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("live-grandchild");
+      expect(h.archive).not.toHaveBeenCalled();
+    });
+
+    test("refresh failure still refuses with prefetchedAgents (no list fetch, no archive)", async () => {
+      const h = makeHarness({ refreshThrows: true });
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents: [record("target")],
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("unverified");
+      expect(h.archive).not.toHaveBeenCalled();
+      expect(h.listAgents).not.toHaveBeenCalled();
+    });
+
+    test("without prefetchedAgents the original per-target live fetch is kept", async () => {
+      const h = makeHarness({ agents: [record("target"), child("idle-child", "target")] });
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(h.listAgents).toHaveBeenCalledTimes(1);
+      expect(h.listAgents).toHaveBeenCalledWith(h.paseo);
+    });
+  });
 });

@@ -171,9 +171,11 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
       // Orphan archiving goes through the manual-repair safety guard
       // (refresh + fail-closed status guard + real-time descendant protection),
-      // never a bare context.paseo.agents.ref(agentId).archive().
-      archiveAgent: (agentId) =>
-        guard.archiveAgentSafely({ paseo: context.paseo, gateway, agentId }),
+      // never a bare context.paseo.agents.ref(agentId).archive(). A2-ASC-4:
+      // the repair batch's ONE prefetched real-time full list is forwarded so
+      // K archives cost one batch list fetch instead of K per-target fetches.
+      archiveAgent: (agentId, prefetchedAgents) =>
+        guard.archiveAgentSafely({ paseo: context.paseo, gateway, agentId, prefetchedAgents }),
       // Task K: config-backed provider executable resolution (fail-closed).
       launchResolver: createProviderLaunchResolver({ paseo: context.paseo }),
     }),

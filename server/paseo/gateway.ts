@@ -38,11 +38,11 @@
  *    managed connection's official `DaemonClient.listArchivedWorkspaces`.
  *    Fail-safe by construction: a failed active list marks ALL requested ids
  *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
- *    neither is ever reported as `missing`. On Paseo 0.21.2 hosts the official
- *    workspace list is unavailable, so EVERY id degrades to `unknown` and the
- *    fail-safe protection applies; the real workspace-orphan audit therefore
- *    requires 0.21.3+ (`requirements.paseo` stays `>=0.21.2` so older clients
- *    still load the plugin and its session-level cleanup).
+ *    neither is ever reported as `missing`. This `unknown` degradation is
+ *    kept as defense in depth for any host where an official query is
+ *    unavailable or fails. `requirements.paseo` is `>=0.21.4` (the
+ *    cross-platform floor: PC 0.21.5 / mobile 0.21.4); the official workspace
+ *    queries the real workspace-orphan audit relies on exist since 0.21.3.
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
  *    `status.server_info`, dispatching snapshots, upserts and deletion events.

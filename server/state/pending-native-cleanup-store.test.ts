@@ -299,7 +299,7 @@ describe("one-time legacy migration", () => {
       },
       {
         agentId: "without-deleted-at",
-        provider: "devin",
+        provider: "antigravity",
         nativeSessionId: "native-2",
         cwd: "C:\\two",
         nativeSyncState: "pending_retry",
@@ -326,7 +326,7 @@ describe("one-time legacy migration", () => {
       },
       {
         agentId: "without-deleted-at",
-        provider: "devin",
+        provider: "antigravity",
         nativeSessionId: "native-2",
         cwd: "C:\\two",
         detectedAt: "2026-11-05T00:00:00.000Z",

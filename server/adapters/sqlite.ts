@@ -2,11 +2,11 @@ import type { DatabaseSync } from "node:sqlite";
 
 /**
  * Shared read-only `node:sqlite` access for the adapters that scan a local
- * SQLite store (Antigravity conversation summaries, Devin sessions).
+ * SQLite store (Antigravity conversation summaries).
  *
  * v0.6.0: `node:sqlite` is declared natively by the repo's `@types/node@^24`
  * (the module ships since Node 22.5), so the former hand-written structural
- * stubs duplicated in antigravity.ts and devin.ts are gone. The module is still
+ * stubs duplicated in the adapter modules are gone. The module is still
  * loaded lazily on first use: on a runtime without it the dynamic import
  * rejects, and the calling adapter surfaces that as a scan warning instead of
  * breaking the plugin load.

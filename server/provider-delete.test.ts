@@ -176,6 +176,77 @@ describe("deleteProviderSession", () => {
     }
   });
 
+  /**
+   * A2-ASC-3: a "missing" verdict additionally requires the storage/ tree to
+   * be absent or provably free of file/symlink residue. Fail-closed: any
+   * residue keeps the Paseo record and surfaces the launch error.
+   */
+  const opencodeRecord = {
+    id: "agent-1",
+    provider: "opencode",
+    cwd: "/workspace/project",
+    archivedAt: "2026-10-22T00:00:00.000Z",
+    persistence: { provider: "opencode", sessionId: "ses_123" },
+  };
+  const spawnMissing = async () => {
+    throw new Error("spawn opencode ENOENT");
+  };
+
+  test("opencode reports missing when the db is gone and storage/ holds only empty directories", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const storage = path.join(home, ".local", "share", "opencode", "storage");
+      await mkdir(path.join(storage, "session_diff"), { recursive: true });
+      await mkdir(path.join(storage, "nested", "deeper"), { recursive: true });
+      const result = await deleteProviderSession(opencodeRecord, { home, runCommand: spawnMissing });
+      expect(result).toBe("missing");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("opencode keeps the launch error when storage/session_diff/ses_x.json survives the db", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const sessionDiff = path.join(home, ".local", "share", "opencode", "storage", "session_diff");
+      await mkdir(sessionDiff, { recursive: true });
+      await writeFile(path.join(sessionDiff, "ses_x.json"), "{}", "utf8");
+      await expect(
+        deleteProviderSession(opencodeRecord, { home, runCommand: spawnMissing }),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("opencode keeps the launch error for residue in a deeply nested storage subdirectory", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const deep = path.join(home, ".local", "share", "opencode", "storage", "a", "b", "c");
+      await mkdir(deep, { recursive: true });
+      await writeFile(path.join(deep, "ses_y.json"), "{}", "utf8");
+      await expect(
+        deleteProviderSession(opencodeRecord, { home, runCommand: spawnMissing }),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("opencode keeps the launch error when storage/ itself is a regular file (fail-closed)", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "paseo-opencode-home-"));
+    try {
+      const openCodeRoot = path.join(home, ".local", "share", "opencode");
+      await mkdir(openCodeRoot, { recursive: true });
+      await writeFile(path.join(openCodeRoot, "storage"), "not a directory", "utf8");
+      await expect(
+        deleteProviderSession(opencodeRecord, { home, runCommand: spawnMissing }),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("refuses unsafe session IDs before touching the CLI or filesystem", async () => {
     const configDir = await mkdtemp(path.join(tmpdir(), "paseo-plugin-claude-"));
     const cwd = "/tmp/paseo-plugin-project";
@@ -227,7 +298,7 @@ describe("provider CLI timeout classification (P1-A)", () => {
       code: "TIMEOUT",
     });
 
-  test.each(["codex", "opencode", "devin", "antigravity"])(
+  test.each(["codex", "opencode", "antigravity"])(
     "%s surfaces a TIMEOUT as a failure, never missing or deleted",
     async (provider) => {
       const sessionId =

@@ -31,6 +31,13 @@
  *             entry, so the window in which a sharer can appear unobserved is
  *             bounded by that budget, and the client re-runs the audit before
  *             the next batch.
+ * A2-ASC-4: archiving repairs (orphanWorkspaceAgents / crossHostOrphanChildren)
+ * are bounded too: at most ARCHIVE_REPAIR_BATCH_LIMIT attempted archives per
+ * RPC under the same repairBudgetMs budget (the first attempt is never
+ * starved), and the batch prefetches ONE real-time full agent list that the
+ * archive guard shares across targets (kept current after every successful
+ * archive) instead of fetching per target. A failed prefetch fails the
+ * archive targets closed.
  */
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -84,9 +91,14 @@ export interface AuditDependencies {
    * Guarded archiving supplied by `index.server.ts` from the manual-repair
    * safety guard (`archiveAgentSafely`: refresh + fail-closed status guard +
    * real-time descendant protection). A bare `ref.archive()` must never be
-   * injected.
+   * injected. A2-ASC-4: the repair batch passes its ONE batch-prefetched
+   * real-time full agent list as the second argument; the guard keeps the
+   * per-target refresh and descendant protection either way.
    */
-  archiveAgent?: (agentId: string) => Promise<SafeArchiveOutcome>;
+  archiveAgent?: (
+    agentId: string,
+    prefetchedAgents?: PaseoAgentRecord[],
+  ) => Promise<SafeArchiveOutcome>;
   /** Task K: Paseo-config executable resolution for provider CLI deletes. */
   launchResolver?: ProviderLaunchResolver;
   /** Task K: cross-host orphan classification override for tests. */
@@ -125,6 +137,20 @@ export const DEFAULT_REPAIR_BUDGET_MS = 90_000;
 export const REPAIR_BATCH_LIMIT = MAX_BATCH_SIZE;
 const REPAIR_BUDGET_EXHAUSTED = "Repair batch time budget exhausted; rerun the repair to continue";
 const REPAIR_BATCH_LIMIT_REACHED = `Repair batch limit of ${MAX_BATCH_SIZE} targets reached; rerun the repair to continue`;
+
+/**
+ * A2-ASC-4: one repair RPC attempts at most this many guarded archives
+ * (orphanWorkspaceAgents + crossHostOrphanChildren combined), sharing the
+ * repairBudgetMs wall-clock budget with the hard-delete gate. Archiving is
+ * reversible, but every attempt costs a live refresh + archive RPC, so the
+ * bound keeps a single repair call from becoming an unbounded mega-call.
+ * The first attempt is always made (never starved); beyond the bound the
+ * remaining targets are skipped with a clear continue hint.
+ */
+export const ARCHIVE_REPAIR_BATCH_LIMIT = 50;
+const ARCHIVE_REPAIR_BUDGET_EXHAUSTED =
+  "Archive repair batch time budget exhausted; rerun the repair to continue";
+const ARCHIVE_REPAIR_BATCH_LIMIT_REACHED = `Archive repair batch limit of ${ARCHIVE_REPAIR_BATCH_LIMIT} targets reached; rerun the repair to continue`;
 
 /**
  * Layer 2/3 helper: is this native session still owned by another live agent?
@@ -439,6 +465,39 @@ export async function runConsistencyRepair(
     return null;
   };
 
+  // A2-ASC-4: the archive gate mirrors the hard-delete gate on the SAME
+  // clock/budget: at most ARCHIVE_REPAIR_BATCH_LIMIT attempted archives, no
+  // new attempt once the shared budget is spent, first attempt never starved.
+  let archiveAttemptsStarted = 0;
+  const archiveGate = (): string | null => {
+    if (archiveAttemptsStarted >= ARCHIVE_REPAIR_BATCH_LIMIT) {
+      return ARCHIVE_REPAIR_BATCH_LIMIT_REACHED;
+    }
+    if (archiveAttemptsStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
+      return ARCHIVE_REPAIR_BUDGET_EXHAUSTED;
+    }
+    return null;
+  };
+
+  // ONE real-time full list per executed archive batch, shared by every
+  // guarded archive instead of a per-target fetch inside the guard. A failed
+  // prefetch fails the archive targets closed — never archive against a
+  // stale or absent list.
+  const archiveRepairSelected =
+    !input.dryRun &&
+    dependencies.archiveAgent !== undefined &&
+    (input.categories.includes("orphanWorkspaceAgents") ||
+      input.categories.includes("crossHostOrphanChildren"));
+  let prefetchedAgents: PaseoAgentRecord[] | undefined;
+  let archiveListUnavailable = false;
+  if (archiveRepairSelected) {
+    try {
+      prefetchedAgents = await dependencies.gateway.listAgents(dependencies.paseo);
+    } catch {
+      archiveListUnavailable = true;
+    }
+  }
+
   for (const category of input.categories) {
     if (category === "orphanWorkspaceAgents") {
       for (const item of report.orphanWorkspaceAgents) {
@@ -455,8 +514,18 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
+        if (archiveListUnavailable) {
+          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          continue;
+        }
+        const archiveGateReason = archiveGate();
+        if (archiveGateReason) {
+          push(category, item.agentId, action, "skipped", archiveGateReason);
+          continue;
+        }
+        archiveAttemptsStarted += 1;
         try {
-          const outcome = await dependencies.archiveAgent(item.agentId);
+          const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
           if (outcome.status === "archived") {
             push(category, item.agentId, action, "repaired");
             await audit({
@@ -515,8 +584,18 @@ export async function runConsistencyRepair(
           push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
+        if (archiveListUnavailable) {
+          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          continue;
+        }
+        const archiveGateReason = archiveGate();
+        if (archiveGateReason) {
+          push(category, item.agentId, action, "skipped", archiveGateReason);
+          continue;
+        }
+        archiveAttemptsStarted += 1;
         try {
-          const outcome = await dependencies.archiveAgent(item.agentId);
+          const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
           if (outcome.status === "archived") {
             push(category, item.agentId, action, "repaired");
             await audit({

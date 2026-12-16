@@ -4,12 +4,11 @@ import type { ArchivedAgentRecord } from "../cleanup";
 import type { ProviderLaunch } from "../provider-launch";
 import { antigravityAdapter } from "./antigravity";
 import { codexAdapter } from "./codex";
-import { devinAdapter } from "./devin";
 import { opencodeAdapter } from "./opencode";
 import type { AdapterDependencies, NativeTarget } from "./types";
 
 /**
- * Task K: all four CLI adapters resolve their executable through the injected
+ * Task K: all three CLI adapters resolve their executable through the injected
  * Paseo-config launch resolver (one authority), and a resolver failure is
  * fail-closed — the CLI is never spawned with a guessed path.
  */
@@ -73,28 +72,6 @@ describe("antigravity adapter", () => {
   test("a resolver failure is fail-closed: no CLI spawn", async () => {
     const { dependencies, runCommand } = makeDeps(new Error("Paseo config unavailable (fail-closed)"));
     await expect(antigravityAdapter.deleteNative(target, dependencies)).rejects.toThrow(/fail-closed/);
-    expect(runCommand).not.toHaveBeenCalled();
-  });
-});
-
-describe("devin adapter", () => {
-  const target: NativeTarget = { record: record("devin"), nativeSessionId: "polarized-heron" };
-
-  test("resolves devin through the config launch and keeps the rm subcommand", async () => {
-    const { dependencies, resolve, runCommand } = makeDeps(
-      makeLaunch(["C:/Users/x/devin/cli/bin/devin.exe"]),
-    );
-    const result = await devinAdapter.deleteNative(target, dependencies);
-    expect(result).toBe("deleted");
-    expect(resolve).toHaveBeenCalledWith(["devin"], "devin");
-    const [command, args] = runCommand.mock.calls[0]!;
-    expect(command).toBe("C:/Users/x/devin/cli/bin/devin.exe");
-    expect(args).toEqual(["rm", "polarized-heron", "--force"]);
-  });
-
-  test("a resolver failure is fail-closed: no CLI spawn", async () => {
-    const { dependencies, runCommand } = makeDeps(new Error("config read failed"));
-    await expect(devinAdapter.deleteNative(target, dependencies)).rejects.toThrow("config read failed");
     expect(runCommand).not.toHaveBeenCalled();
   });
 });

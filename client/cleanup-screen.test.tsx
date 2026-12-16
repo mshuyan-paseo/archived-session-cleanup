@@ -515,7 +515,7 @@ test("dry-run previews planned actions without repair; repair re-audits", async 
 test("shows audit warnings prominently when reads or scans failed (G3)", async () => {
   harness.state.auditWarnings = [
     "Paseo agent list failed: daemon offline; audit results may be incomplete",
-    'provider "devin" ephemeral scan failed: db locked',
+    'provider "antigravity" ephemeral scan failed: db locked',
   ];
   const renderer = await renderScreen();
   await act(async () => {

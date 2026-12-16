@@ -49,7 +49,7 @@ describe("programBasename", () => {
     expect(programBasename("C:\\Users\\x\\agy\\bin\\agy.exe")).toBe("agy");
     expect(programBasename("C:/Users/x/agy/bin/AGY.EXE")).toBe("agy");
     expect(programBasename("/home/x/.local/bin/agy")).toBe("agy");
-    expect(programBasename("devin.cmd")).toBe("devin");
+    expect(programBasename("agy.cmd")).toBe("agy");
     expect(programBasename("codex.bat")).toBe("codex");
     expect(programBasename("agy-bridge.mjs")).toBe("agy-bridge.mjs");
     expect(programBasename("node.exe")).toBe("node");
@@ -61,13 +61,13 @@ describe("replace mode: argv[0] is the target program", () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          devin: { command: ["C:/Users/x/devin/cli/bin/devin.exe", "acp"] },
+          antigravity: { command: ["C:/Users/x/agy/bin/agy.exe", "acp"] },
         }),
-        existingPaths: ["C:/Users/x/devin/cli/bin/devin.exe"],
+        existingPaths: ["C:/Users/x/agy/bin/agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["devin"], "devin");
-    expect(launch.argv).toEqual(["C:/Users/x/devin/cli/bin/devin.exe"]);
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["C:/Users/x/agy/bin/agy.exe"]);
     expect(launch.source).toBe("replace");
   });
 
@@ -75,13 +75,13 @@ describe("replace mode: argv[0] is the target program", () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          devin: { command: { mode: "replace", argv: ["C:/bin/devin.exe", "acp"] } },
+          antigravity: { command: { mode: "replace", argv: ["C:/bin/agy.exe", "acp"] } },
         }),
-        existingPaths: ["C:/bin/devin.exe"],
+        existingPaths: ["C:/bin/agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["devin"], "devin");
-    expect(launch.argv).toEqual(["C:/bin/devin.exe"]);
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["C:/bin/agy.exe"]);
     expect(launch.source).toBe("replace");
   });
 
@@ -100,12 +100,12 @@ describe("replace mode: argv[0] is the target program", () => {
   test("a configured absolute program path that does not exist fails closed", async () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
-        config: providersConfig({ devin: { command: ["C:/missing/devin.exe", "acp"] } }),
+        config: providersConfig({ antigravity: { command: ["C:/missing/agy.exe", "acp"] } }),
         existingPaths: [],
       }),
     );
-    await expect(resolver.resolve(["devin"], "devin")).rejects.toThrow(ProviderLaunchResolutionError);
-    await expect(resolver.resolve(["devin"], "devin")).rejects.toThrow(/does not exist/);
+    await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(ProviderLaunchResolutionError);
+    await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(/does not exist/);
   });
 });
 
@@ -230,13 +230,13 @@ describe("append mode and no-config default", () => {
   test("no config but an env overlay still searches the overlaid PATH", async () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
-        config: providersConfig({ devin: { env: { PATH: "C:\\devin-bin" } } }),
+        config: providersConfig({ antigravity: { env: { PATH: "C:\\agy-bin" } } }),
         env: { PATH: "C:\\base" },
-        existingPaths: ["C:\\devin-bin\\devin.exe"],
+        existingPaths: ["C:\\agy-bin\\agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["devin"], "devin");
-    expect(launch.argv).toEqual(["C:\\devin-bin\\devin.exe"]);
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["C:\\agy-bin\\agy.exe"]);
     expect(launch.source).toBe("default");
   });
 
@@ -274,22 +274,22 @@ describe("provider env overlay", () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
         config: providersConfig({
-          devin: { command: ["C:/bin/devin.exe"], env: { API_KEY: SECRET_VALUE } },
+          antigravity: { command: ["C:/bin/agy.exe"], env: { API_KEY: SECRET_VALUE } },
         }),
-        existingPaths: ["C:/bin/devin.exe"],
+        existingPaths: ["C:/bin/agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["devin"], "devin");
+    const launch = await resolver.resolve(["antigravity"], "agy");
     expect(launch.env.API_KEY).toBe(SECRET_VALUE);
     expect(launch.detail).not.toContain(SECRET_VALUE);
 
     const failing = createProviderLaunchResolver(
       makeDeps({
-        config: providersConfig({ devin: { command: ["C:/missing/devin.exe"], env: { API_KEY: SECRET_VALUE } } }),
+        config: providersConfig({ antigravity: { command: ["C:/missing/agy.exe"], env: { API_KEY: SECRET_VALUE } } }),
       }),
     );
     try {
-      await failing.resolve(["devin"], "devin");
+      await failing.resolve(["antigravity"], "agy");
       expect.unreachable("should have thrown");
     } catch (error) {
       expect((error as Error).message).not.toContain(SECRET_VALUE);
@@ -322,25 +322,25 @@ describe("fail-closed branches", () => {
   test("malformed command overrides fail closed", async () => {
     for (const command of ["agy", 42, { mode: "replace" }, { mode: "replace", argv: [] }, { mode: "bogus" }, []]) {
       const resolver = createProviderLaunchResolver(
-        makeDeps({ config: providersConfig({ devin: { command } }) }),
+        makeDeps({ config: providersConfig({ antigravity: { command } }) }),
       );
-      await expect(resolver.resolve(["devin"], "devin")).rejects.toThrow(ProviderLaunchResolutionError);
+      await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(ProviderLaunchResolutionError);
     }
   });
 
   test("malformed env overrides fail closed", async () => {
     for (const env of ["x", 42, [], { KEY: 42 }]) {
       const resolver = createProviderLaunchResolver(
-        makeDeps({ config: providersConfig({ devin: { env } }) }),
+        makeDeps({ config: providersConfig({ antigravity: { env } }) }),
       );
-      await expect(resolver.resolve(["devin"], "devin")).rejects.toThrow(ProviderLaunchResolutionError);
+      await expect(resolver.resolve(["antigravity"], "agy")).rejects.toThrow(ProviderLaunchResolutionError);
     }
   });
 
   test("config is read once per resolver instance across resolves", async () => {
     const get = vi.fn(async () => ({ requestId: "r", config: providersConfig({}) }));
     const resolver = createProviderLaunchResolver(makeDeps({ getSpy: get, env: { PATH: "" } }));
-    await resolver.resolve(["devin"], "devin");
+    await resolver.resolve(["antigravity"], "agy");
     await resolver.resolve(["codex"], "codex");
     expect(get).toHaveBeenCalledTimes(1);
   });
@@ -348,11 +348,11 @@ describe("fail-closed branches", () => {
   test("agents.providers fallback shape is accepted when providers is absent", async () => {
     const resolver = createProviderLaunchResolver(
       makeDeps({
-        config: { agents: { providers: { devin: { command: ["C:/bin/devin.exe"] } } } },
-        existingPaths: ["C:/bin/devin.exe"],
+        config: { agents: { providers: { antigravity: { command: ["C:/bin/agy.exe"] } } } },
+        existingPaths: ["C:/bin/agy.exe"],
       }),
     );
-    const launch = await resolver.resolve(["devin"], "devin");
-    expect(launch.argv).toEqual(["C:/bin/devin.exe"]);
+    const launch = await resolver.resolve(["antigravity"], "agy");
+    expect(launch.argv).toEqual(["C:/bin/agy.exe"]);
   });
 });

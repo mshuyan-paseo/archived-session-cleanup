@@ -20,6 +20,12 @@
  *  3. a REAL-TIME full agent list from the gateway checks every same-host
  *     descendant's live status (fixes the old defect where only the target was
  *     refreshed while descendants were read from a stale cache);
+ *     A2-ASC-4: a repair BATCH may pass ONE batch-prefetched real-time full
+ *     list (`prefetchedAgents`) shared by every target instead of fetching per
+ *     target; after each successful archive the guard marks that target
+ *     archived in the shared local copy. The per-target refresh and the
+ *     descendant protection are unchanged; without the parameter the guard
+ *     keeps fetching its own real-time list per target (cross-host reclaim).
  *  4. the target and every unarchived descendant are also protected while
  *     waiting on / owning live background work (`waitingOn > 0` or
  *     `backgroundWork.count > 0`, fail-closed);
@@ -147,6 +153,15 @@ export interface ArchiveGuardInput {
   paseo: PaseoApi;
   gateway: PaseoGateway;
   agentId: string;
+  /**
+   * A2-ASC-4: optional batch-prefetched REAL-TIME full agent list (all
+   * statuses, archived included), fetched ONCE by the repair batch before its
+   * loop and passed as the SAME array to every target. After each successful
+   * archive the guard updates this local copy's target `archivedAt`, so later
+   * targets' descendant checks see the fresh archive state. Omitted by the
+   * cross-host reclaimer, which keeps the original per-target live fetch.
+   */
+  prefetchedAgents?: PaseoAgentRecord[];
 }
 
 export interface ArchiveGuard {
@@ -165,6 +180,7 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
     paseo,
     gateway,
     agentId,
+    prefetchedAgents,
   }: ArchiveGuardInput): Promise<SafeArchiveOutcome> {
     if (inFlight.has(agentId)) {
       return { status: "skipped", reason: "archive already in flight" };
@@ -197,8 +213,11 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
         return { status: "skipped", reason: "already archived" };
       }
       // Real-time full list: every same-host descendant is checked against its
-      // LIVE status, never a stale cache.
-      const agents = await gateway.listAgents(paseo);
+      // LIVE status, never a stale cache. A repair batch supplies ONE
+      // batch-prefetched real-time list (kept current by the guard itself
+      // after every successful archive); without it the guard fetches its own
+      // real-time list per target, and a fetch failure propagates (fail-closed).
+      const agents = prefetchedAgents ?? (await gateway.listAgents(paseo));
       const decision = evaluateArchiveSafety({
         agentId,
         status,
@@ -210,7 +229,13 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
         log.warn("[archive-guard] skipping archive", agentId, decision.reason);
         return { status: "skipped", reason: decision.reason ?? "unsafe" };
       }
-      await ref.archive();
+      const archived = await ref.archive();
+      if (prefetchedAgents) {
+        // Keep the shared batch copy current: later targets' descendant
+        // checks must see this target as archived, not as its stale snapshot.
+        const local = prefetchedAgents.find((agent) => agent.id === agentId);
+        if (local) local.archivedAt = archived.archivedAt;
+      }
       return { status: "archived" };
     } finally {
       inFlight.delete(agentId);

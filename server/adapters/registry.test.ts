@@ -16,7 +16,6 @@ describe("adapter registry", () => {
       "antigravity",
       "claude",
       "codex",
-      "devin",
       "dsh",
       "opencode",
     ]);
@@ -29,7 +28,6 @@ describe("adapter registry", () => {
     ["dsh", "dsh"],
     ["dsh-managed", "dsh"],
     ["antigravity", "antigravity"],
-    ["devin", "devin"],
   ])("matches provider %s to adapter %s", (provider, adapterId) => {
     expect(getAdapter(provider)?.id).toBe(adapterId);
   });
@@ -43,10 +41,6 @@ describe("adapter registry", () => {
 
   test("capabilities converge to hardDelete + detectEphemeral (no soft-archive sync)", () => {
     expect(getAdapter("antigravity")?.capabilities).toEqual({
-      hardDelete: true,
-      detectEphemeral: true,
-    });
-    expect(getAdapter("devin")?.capabilities).toEqual({
       hardDelete: true,
       detectEphemeral: true,
     });

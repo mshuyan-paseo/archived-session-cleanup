@@ -243,7 +243,7 @@ cross-host child reclaim and Paseo-config provider executable resolution.
 `shared/version.ts` is the single authoritative version for client surfaces
 (unit-tested against `package.json`). `@types/node` was aligned to the Node 24
 runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;
-no production `~/.paseo`, `~/.dsh`, `~/.gemini` or Devin data is touched.
+no production `~/.paseo`, `~/.dsh` or `~/.gemini` data is touched.
 
 2026-12-09 (v0.3.3 maintenance): moved the last deprecated React Native client
 compatibility import to the supported `client/ui` entry (the old alias only
@@ -439,3 +439,37 @@ the real workspace-orphan audit requires 0.21.3+.
   aligned with plan-checklist / remote-workspaces-sidebar;
   `scripts/release-selftest.mjs` covers the new gate order.
 - zod pinned to `4.6.7` (was `^4.6.7`).
+
+2026-12-16 (post-audit hardening, task 1B): the active provider list is now
+FIVE — codex, opencode, claude, dsh/dsh-managed, antigravity.
+
+- Devin adapter removed by explicit user authorization: `server/adapters/devin.ts`
+  and its tests are deleted, the registry entry is gone, and every test fixture
+  moved to active providers. Retired/unknown providers keep the fail-safe
+  semantics: `deleteProviderSession` returns `unsupported` without throwing,
+  spawning a CLI or touching the disk (explicit boundary test in
+  `server/adapters/retired-provider.test.ts`). The plugin still only cleans up
+  and scans/repairs ghosts; single-session restore stays removed.
+- A2-ASC-3: the opencode "CLI uninstalled + database gone → missing" verdict now
+  additionally requires `~/.local/share/opencode/storage/` to be absent or
+  provably free of any file/symlink residue (recursive, fail-closed: any
+  residue or any scan error other than ENOENT/ENOTDIR keeps the Paseo record
+  and surfaces the launch error).
+- A2-ASC-4: archiving repairs (`orphanWorkspaceAgents`,
+  `crossHostOrphanChildren`) are bounded: `ARCHIVE_REPAIR_BATCH_LIMIT` (50)
+  attempted archives per repair RPC, sharing the same `repairBudgetMs` (90s)
+  budget as the hard-delete gate; the first attempt is never starved and the
+  remaining targets are skipped with a clear rerun hint. `archiveAgentSafely`
+  accepts an optional batch-prefetched real-time full agent list (ONE
+  `gateway.listAgents` fetch per executed archive batch instead of one per
+  target); the guard keeps the per-target `refresh()` and descendant
+  protection, and marks each successfully archived target in the shared local
+  copy. A failed prefetch fails the archive targets closed. Without the
+  parameter the original per-target behavior is unchanged (cross-host
+  reclaim).
+- `requirements.paseo` raised from `>=0.21.2` to `>=0.21.4` — the cross-platform
+  floor min(PC 0.21.5, mobile 0.21.4). `resolveWorkspaceStatuses` keeps its
+  fail-safe `unknown` protection as defense in depth; only the outdated 0.21.2
+  narrative was removed. SDK aligned to `@getpaseo/plugin` / `@getpaseo/client`
+  / `@getpaseo/protocol` `0.21.5` (package.json and lockfile). Compatibility
+  tests now accept 0.21.4/0.21.5/1.0.0 and reject 0.21.3 and older.
