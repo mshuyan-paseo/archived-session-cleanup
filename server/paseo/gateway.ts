@@ -275,7 +275,10 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           localCredential: () => {
             // Per-attempt decision: owner IPC is pre-admitted (no credential
             // read, no hello auth); only the legacy track reads the file, and
-            // tolerantly — new daemons no longer write local-credential.
+            // tolerantly. Verified against 0.21.5 (local-daemon.ts): the daemon
+            // still writes local-credential unconditionally, so the legacy
+            // listen track is the effective main path; the tolerant read only
+            // covers a missing/invalid file, never a remote target.
             const current = resolveLocalDaemonEndpoint(paseoHome);
             if (current.isOwnerIpc) return undefined;
             return readLocalCredentialToken(paseoHome) ?? undefined;

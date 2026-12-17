@@ -27,9 +27,11 @@
  *             delete (CL-F1 unified pre-delete re-check, the same pattern as
  *             the cleanup batch), skipping shared sessions and failing closed
  *             when the list is unavailable. One repair RPC stays bounded (at
- *             most MAX_BATCH_SIZE confirmed targets and the same 90s budget
+ *             most MAX_BATCH_SIZE confirmed targets and the same 20s budget
  *             as a cleanup batch); the client re-runs the audit before the
- *             next batch.
+ *             next batch. Fix-ASC-Timeout: background operations run through
+ *             OperationManager with an infinite budget/batch limit and a
+ *             cooperative AbortSignal instead of the host's 30s RPC cap.
  * A2-ASC-4: archiving repairs (orphanWorkspaceAgents / crossHostOrphanChildren)
  * are bounded too: at most ARCHIVE_REPAIR_BATCH_LIMIT attempted archives per
  * RPC under the same repairBudgetMs budget (the first attempt is never
@@ -48,6 +50,7 @@ import {
   type ConsistencyRepairReport,
   type EphemeralOrphanItem,
   isManualOnlyOrphanReason,
+  type OperationProgress,
   type RepairResult,
 } from "../../shared/contracts";
 import {
@@ -108,11 +111,27 @@ export interface AuditDependencies {
   now?: () => Date;
   /** Audit sink override for tests; defaults to the persistent audit log. */
   appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
-  /** v0.6.0: injectable hard-delete batch time budget; defaults to 90s. */
+  /**
+   * v0.6.0: injectable hard-delete batch time budget; defaults to 20s
+   * (Fix-ASC-Timeout: the host hard-caps every RPC at 30s). Background
+   * operations pass Number.POSITIVE_INFINITY.
+   */
   repairBudgetMs?: number;
+  /** Fix-ASC-Timeout: cooperative cancellation for background operations. */
+  signal?: AbortSignal;
+  /** Fix-ASC-Timeout: live progress updates for background operations. */
+  onProgress?: (update: Partial<OperationProgress>) => void;
+  /**
+   * Fix-ASC-Timeout: hard-delete batch cap override; defaults to
+   * REPAIR_BATCH_LIMIT. Background operations pass Number.POSITIVE_INFINITY
+   * (bounded by MAX_OPERATION_TARGETS + cancellation instead).
+   */
+  hardDeleteBatchLimit?: number;
+  /** Fix-ASC-Timeout: archive batch cap override; defaults to ARCHIVE_REPAIR_BATCH_LIMIT. */
+  archiveBatchLimit?: number;
 }
 
-const HARD_DELETE_CONFIRM_ERROR =
+export const HARD_DELETE_CONFIRM_ERROR =
   "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation";
 
 const LIVE_LIST_UNAVAILABLE_ERROR =
@@ -128,15 +147,24 @@ const LIVE_LIST_UNAVAILABLE_PREVIEW =
   "Live Paseo agent list unavailable; cannot verify ownership, preview withheld (fail-closed)";
 
 /**
- * v0.6.0: one repair RPC executes at most MAX_BATCH_SIZE confirmed hard
- * deletes (the same cap as a cleanup batch) and stops starting new deletes once
- * the 90s budget is spent, so a single call can never become an unbounded
+ * v0.6.0: one SYNCHRONOUS repair RPC executes at most MAX_BATCH_SIZE confirmed
+ * hard deletes (the same cap as a cleanup batch) and stops starting new deletes
+ * once the budget is spent, so a single call can never become an unbounded
  * mega-call (200 items x 30s provider CLI worst case).
+ *
+ * Fix-ASC-Timeout: Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS =
+ * 30_000) hard-caps every plugin RPC at 30 seconds and never cancels the plugin
+ * side. The former 90_000 budget always outlived that cap, so a direct legacy
+ * caller could be rejected by the host while the plugin kept deleting in the
+ * background. 20s leaves a 10s margin for snapshot collection, validation and
+ * transport. The budget clock starts at the FUNCTION ENTRY (before
+ * collectConsistencySnapshot) so the opening scan counts too. Background
+ * operations (OperationManager) pass Number.POSITIVE_INFINITY and rely on
+ * cooperative cancellation + MAX_OPERATION_TARGETS instead.
  */
-export const DEFAULT_REPAIR_BUDGET_MS = 90_000;
+export const DEFAULT_REPAIR_BUDGET_MS = 20_000;
 export const REPAIR_BATCH_LIMIT = MAX_BATCH_SIZE;
 const REPAIR_BUDGET_EXHAUSTED = "Repair batch time budget exhausted; rerun the repair to continue";
-const REPAIR_BATCH_LIMIT_REACHED = `Repair batch limit of ${MAX_BATCH_SIZE} targets reached; rerun the repair to continue`;
 
 /**
  * A2-ASC-4: one repair RPC attempts at most this many guarded archives
@@ -150,7 +178,6 @@ const REPAIR_BATCH_LIMIT_REACHED = `Repair batch limit of ${MAX_BATCH_SIZE} targ
 export const ARCHIVE_REPAIR_BATCH_LIMIT = 50;
 const ARCHIVE_REPAIR_BUDGET_EXHAUSTED =
   "Archive repair batch time budget exhausted; rerun the repair to continue";
-const ARCHIVE_REPAIR_BATCH_LIMIT_REACHED = `Archive repair batch limit of ${ARCHIVE_REPAIR_BATCH_LIMIT} targets reached; rerun the repair to continue`;
 
 /**
  * Layer 2/3 helper: is this native session still owned by another live agent?
@@ -238,14 +265,28 @@ interface ConsistencySnapshot {
   agentsAvailable: boolean;
 }
 
-/** The ONE real-time snapshot collection shared by audit and repair. */
+/**
+ * The ONE real-time snapshot collection shared by audit and repair.
+ *
+ * Fix-ASC-Timeout: `options.categories` scopes the expensive scans to the
+ * selected repair categories (a 119-item brain_orphan repair no longer pays
+ * for workspace resolution, cross-host parent verification and the pending
+ * queue load on every run). `options.signal` cooperatively skips the remaining
+ * phases once cancellation is requested; the caller stops before executing
+ * any target against a partial snapshot.
+ */
 async function collectConsistencySnapshot(
   dependencies: AuditDependencies,
+  options?: { categories?: ReadonlySet<AuditCategory>; signal?: AbortSignal },
 ): Promise<ConsistencySnapshot> {
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const adapters = dependencies.adapters ?? allAdapters;
   const now = dependencies.now ?? (() => new Date());
   const warnings: string[] = [];
+  const categories = options?.categories;
+  const signal = options?.signal ?? dependencies.signal;
+  const wants = (category: AuditCategory): boolean => !categories || categories.has(category);
+  const aborted = (): boolean => signal?.aborted === true;
 
   let agents: PaseoAgentRecord[] = [];
   let agentsAvailable = true;
@@ -262,89 +303,98 @@ async function collectConsistencySnapshot(
   // `projects/workspaces.json` projection. Only the UNIQUE workspace ids
   // referenced by non-archived agents are resolved; `active` and `unknown`
   // memberships never produce orphans (unknown already carries a warning).
-  const referencedWorkspaceIds = [
-    ...new Set(
-      agents
-        .filter((agent) => !agent.archivedAt && agent.workspaceId)
-        .map((agent) => agent.workspaceId as string),
-    ),
-  ];
   let workspaceStatuses = new Map<string, WorkspaceMembershipStatus>();
-  try {
-    const resolution = await dependencies.gateway.resolveWorkspaceStatuses(
-      dependencies.paseo,
-      referencedWorkspaceIds,
-    );
-    workspaceStatuses = resolution.statuses;
-    warnings.push(...resolution.warnings);
-  } catch (error) {
-    // Defensive fail-safe: even an unexpected resolver failure must withhold
-    // workspace orphans instead of misclassifying them as missing.
-    warnings.push(
-      `workspace membership resolution failed: ${errorMessage(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
-    );
-  }
-
   const orphanWorkspaceAgents: ConsistencyAuditReport["orphanWorkspaceAgents"] = [];
-  for (const agent of agents) {
-    if (agent.archivedAt || !agent.workspaceId) continue;
-    const status = workspaceStatuses.get(agent.workspaceId);
-    if (status !== "archived" && status !== "missing") continue;
-    orphanWorkspaceAgents.push({
-      agentId: agent.id,
-      provider: agent.provider,
-      title: agent.title ?? null,
-      workspaceId: agent.workspaceId,
-      reason: status === "archived" ? "workspace_archived" : "workspace_missing",
-    });
+  if (!aborted() && wants("orphanWorkspaceAgents")) {
+    const referencedWorkspaceIds = [
+      ...new Set(
+        agents
+          .filter((agent) => !agent.archivedAt && agent.workspaceId)
+          .map((agent) => agent.workspaceId as string),
+      ),
+    ];
+    try {
+      const resolution = await dependencies.gateway.resolveWorkspaceStatuses(
+        dependencies.paseo,
+        referencedWorkspaceIds,
+      );
+      workspaceStatuses = resolution.statuses;
+      warnings.push(...resolution.warnings);
+    } catch (error) {
+      // Defensive fail-safe: even an unexpected resolver failure must withhold
+      // workspace orphans instead of misclassifying them as missing.
+      warnings.push(
+        `workspace membership resolution failed: ${errorMessage(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
+      );
+    }
+    for (const agent of agents) {
+      if (agent.archivedAt || !agent.workspaceId) continue;
+      const status = workspaceStatuses.get(agent.workspaceId);
+      if (status !== "archived" && status !== "missing") continue;
+      orphanWorkspaceAgents.push({
+        agentId: agent.id,
+        provider: agent.provider,
+        title: agent.title ?? null,
+        workspaceId: agent.workspaceId,
+        reason: status === "archived" ? "workspace_archived" : "workspace_missing",
+      });
+    }
   }
 
   // Task K: cross-host orphan children. Classification is read-only and
   // fail-safe: an unavailable hosts directory or parent host yields warnings
   // and `unverified` items, never a repairable orphan.
-  const collectCrossHost =
-    dependencies.collectCrossHostChildren ?? collectCrossHostOrphanChildren;
-  const crossHostResult = await collectCrossHost({
-    paseo: dependencies.paseo,
-    gateway: dependencies.gateway,
-    agents,
-  });
-  const crossHostOrphanChildren = crossHostResult.items;
-  warnings.push(...crossHostResult.warnings);
+  const crossHostOrphanChildren: ConsistencyAuditReport["crossHostOrphanChildren"] = [];
+  if (!aborted() && wants("crossHostOrphanChildren")) {
+    const collectCrossHost =
+      dependencies.collectCrossHostChildren ?? collectCrossHostOrphanChildren;
+    const crossHostResult = await collectCrossHost({
+      paseo: dependencies.paseo,
+      gateway: dependencies.gateway,
+      agents,
+    });
+    crossHostOrphanChildren.push(...crossHostResult.items);
+    warnings.push(...crossHostResult.warnings);
+  }
 
   // v0.6.0: ownership is scoped per provider family (canonical id spelling),
   // so an unrelated provider that reuses the same raw session id never hides
   // another family's real orphan.
-  const activeNativeSessionIds = createNativeSessionOwnership(agents);
   const ephemeralOrphans: EphemeralOrphanItem[] = [];
-  for (const adapter of adapters) {
-    if (!adapter.capabilities.detectEphemeral || !adapter.scanEphemeralOrphans) continue;
-    try {
-      const scanResult = await adapter.scanEphemeralOrphans({
-        activeNativeSessionIds,
-        env: dependencies.env,
-        home: dependencies.home,
-      });
-      ephemeralOrphans.push(...scanResult.items);
-      // Merge adapter-reported warnings (locked/corrupt DB, missing module...).
-      warnings.push(...scanResult.warnings);
-    } catch (error) {
-      // A provider scan must never break the whole audit, but it must be
-      // visible to the user (G3).
-      warnings.push(
-        `provider "${adapter.id}" ephemeral scan failed: ${errorMessage(error, "unknown error")}`,
-      );
+  if (!aborted() && wants("ephemeralOrphans")) {
+    const activeNativeSessionIds = createNativeSessionOwnership(agents);
+    for (const adapter of adapters) {
+      if (aborted()) break;
+      if (!adapter.capabilities.detectEphemeral || !adapter.scanEphemeralOrphans) continue;
+      try {
+        const scanResult = await adapter.scanEphemeralOrphans({
+          activeNativeSessionIds,
+          env: dependencies.env,
+          home: dependencies.home,
+        });
+        ephemeralOrphans.push(...scanResult.items);
+        // Merge adapter-reported warnings (locked/corrupt DB, missing module...).
+        warnings.push(...scanResult.warnings);
+      } catch (error) {
+        // A provider scan must never break the whole audit, but it must be
+        // visible to the user (G3).
+        warnings.push(
+          `provider "${adapter.id}" ephemeral scan failed: ${errorMessage(error, "unknown error")}`,
+        );
+      }
     }
   }
 
   let pendingItems: ReturnType<PendingNativeCleanupStore["list"]> = [];
-  try {
-    await dependencies.pendingStore.load();
-    pendingItems = dependencies.pendingStore.list();
-  } catch (error) {
-    warnings.push(
-      `pending cleanup queue load failed: ${errorMessage(error, "unknown error")}`,
-    );
+  if (!aborted() && wants("uncleanedNativeResiduals")) {
+    try {
+      await dependencies.pendingStore.load();
+      pendingItems = dependencies.pendingStore.list();
+    } catch (error) {
+      warnings.push(
+        `pending cleanup queue load failed: ${errorMessage(error, "unknown error")}`,
+      );
+    }
   }
   // Shared-native protection layer 2: a queued residual still owned by another
   // live Paseo agent must never surface as a cleanup target. When the live list
@@ -388,7 +438,12 @@ async function collectConsistencySnapshot(
 export async function runConsistencyAudit(
   dependencies: AuditDependencies,
 ): Promise<ConsistencyAuditReport> {
-  return (await collectConsistencySnapshot(dependencies)).report;
+  dependencies.onProgress?.({ phase: "scanning", detail: "正在收集体检快照…" });
+  const snapshot = await collectConsistencySnapshot(dependencies, {
+    signal: dependencies.signal,
+  });
+  dependencies.onProgress?.({ phase: "finalizing" });
+  return snapshot.report;
 }
 
 /**
@@ -421,18 +476,79 @@ export async function runConsistencyRepair(
     throw new Error(HARD_DELETE_CONFIRM_ERROR);
   }
 
+  const now = dependencies.now ?? (() => new Date());
+  const signal = dependencies.signal;
+  const onProgress = dependencies.onProgress;
+  // Fix-ASC-Timeout: the budget clock starts at the FUNCTION ENTRY so the
+  // opening snapshot collection counts against the same 20s synchronous budget
+  // (the former start-after-snapshot clock let the scan run unbudgeted).
+  const repairStartedAt = now().getTime();
+  onProgress?.({ phase: "scanning", detail: "正在收集一致性快照…" });
+
   // Same snapshot collection as the audit: no dryRun/execution divergence.
-  const snapshot = await collectConsistencySnapshot(dependencies);
+  // Fix-ASC-Timeout: only the selected categories are scanned.
+  const snapshot = await collectConsistencySnapshot(dependencies, {
+    categories: new Set(input.categories),
+    signal,
+  });
   const report = snapshot.report;
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
-  const now = dependencies.now ?? (() => new Date());
   const repairBudgetMs = dependencies.repairBudgetMs ?? DEFAULT_REPAIR_BUDGET_MS;
+  const hardDeleteBatchLimit = dependencies.hardDeleteBatchLimit ?? REPAIR_BATCH_LIMIT;
+  const archiveBatchLimit = dependencies.archiveBatchLimit ?? ARCHIVE_REPAIR_BATCH_LIMIT;
   const results: RepairResult[] = [];
   // One directory walk per repair run for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
 
   const confirmIds = new Set(input.confirmTargetIds ?? []);
+
+  // Fix-ASC-Timeout: progress counts only ACTIONABLE targets — dry-run previews
+  // count every previewed item; execution counts confirmed hard deletes and
+  // repairable archives, never the "Not in confirmTargetIds" / unverified-parent
+  // skip rows, so the user-visible total never mixes in unrelated skips.
+  const progressTargets = new Map<AuditCategory, Set<string>>();
+  let progressTotal = 0;
+  for (const category of input.categories) {
+    const ids = new Set<string>();
+    if (category === "orphanWorkspaceAgents") {
+      for (const item of report.orphanWorkspaceAgents) ids.add(item.agentId);
+    } else if (category === "crossHostOrphanChildren") {
+      for (const item of report.crossHostOrphanChildren) {
+        if (input.dryRun || item.classification === "orphan") ids.add(item.agentId);
+      }
+    } else if (category === "ephemeralOrphans") {
+      for (const item of report.ephemeralOrphans) {
+        if (input.dryRun || confirmIds.has(item.nativeSessionId)) ids.add(item.nativeSessionId);
+      }
+    } else if (category === "uncleanedNativeResiduals") {
+      for (const item of report.uncleanedNativeResiduals) {
+        if (input.dryRun || confirmIds.has(item.agentId)) ids.add(item.agentId);
+      }
+    }
+    progressTargets.set(category, ids);
+    progressTotal += ids.size;
+  }
+  let processed = 0;
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  // A cancelled scan never executes against a partial snapshot.
+  if (signal?.aborted) {
+    onProgress?.({ phase: "finalizing" });
+    return { dryRun: input.dryRun, results };
+  }
+  onProgress?.({
+    phase: "running",
+    total: progressTotal,
+    processed: 0,
+    succeeded: 0,
+    skipped: 0,
+    failed: 0,
+    detail: null,
+  });
+
   const appendAudit =
     dependencies.appendAudit ??
     ((entry: DeletionAuditEntry) => appendDeletionAuditEntry(entry, { paseoHome }));
@@ -455,14 +571,37 @@ export async function runConsistencyRepair(
     status: RepairResult["status"],
     error: string | null = null,
   ) => results.push({ category, targetId, action, status, error });
+  const pushWithProgress = (
+    category: AuditCategory,
+    targetId: string,
+    action: string,
+    status: RepairResult["status"],
+    error: string | null = null,
+  ) => {
+    push(category, targetId, action, status, error);
+    if (progressTargets.get(category)?.has(targetId)) {
+      processed += 1;
+      if (status === "repaired" || status === "planned") succeeded += 1;
+      else if (status === "skipped") skipped += 1;
+      else failed += 1;
+      onProgress?.({
+        processed,
+        succeeded,
+        skipped,
+        failed,
+        detail: `已处理 ${processed} / ${progressTotal} 项`,
+      });
+    }
+  };
 
   // v0.6.0 hard-delete batch gate: every executed irreversible delete passes
   // here BEFORE touching the provider. Dry runs and reversible archiving are
   // not counted; the first target is always attempted (never swallowed).
-  const repairStartedAt = now().getTime();
   let hardDeletesStarted = 0;
   const hardDeleteGate = (): string | null => {
-    if (hardDeletesStarted >= REPAIR_BATCH_LIMIT) return REPAIR_BATCH_LIMIT_REACHED;
+    if (hardDeletesStarted >= hardDeleteBatchLimit) {
+      return `Repair batch limit of ${hardDeleteBatchLimit} targets reached; rerun the repair to continue`;
+    }
     if (hardDeletesStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
       return REPAIR_BUDGET_EXHAUSTED;
     }
@@ -474,8 +613,8 @@ export async function runConsistencyRepair(
   // new attempt once the shared budget is spent, first attempt never starved.
   let archiveAttemptsStarted = 0;
   const archiveGate = (): string | null => {
-    if (archiveAttemptsStarted >= ARCHIVE_REPAIR_BATCH_LIMIT) {
-      return ARCHIVE_REPAIR_BATCH_LIMIT_REACHED;
+    if (archiveAttemptsStarted >= archiveBatchLimit) {
+      return `Archive repair batch limit of ${archiveBatchLimit} targets reached; rerun the repair to continue`;
     }
     if (archiveAttemptsStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
       return ARCHIVE_REPAIR_BUDGET_EXHAUSTED;
@@ -503,11 +642,15 @@ export async function runConsistencyRepair(
   }
 
   for (const category of input.categories) {
+    // Fix-ASC-Timeout: cooperative cancellation — stop before the next target;
+    // an already-started target finishes (including its audit write) first.
+    if (signal?.aborted) break;
     if (category === "orphanWorkspaceAgents") {
       for (const item of report.orphanWorkspaceAgents) {
+        if (signal?.aborted) break;
         const action = "归档所属工作区已归档或缺失的会话";
         if (input.dryRun) {
-          push(category, item.agentId, action, "planned");
+          pushWithProgress(category, item.agentId, action, "planned");
           continue;
         }
         // Pre-extract the native identity from the shared snapshot so the
@@ -515,23 +658,23 @@ export async function runConsistencyRepair(
         const orphanRecord = snapshot.agents.find((agent) => agent.id === item.agentId);
         const nativeSessionId = orphanRecord ? extractNativeSessionId(orphanRecord) : null;
         if (!dependencies.archiveAgent) {
-          push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
+          pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
         if (archiveListUnavailable) {
-          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
         const archiveGateReason = archiveGate();
         if (archiveGateReason) {
-          push(category, item.agentId, action, "skipped", archiveGateReason);
+          pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
           continue;
         }
         archiveAttemptsStarted += 1;
         try {
           const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
           if (outcome.status === "archived") {
-            push(category, item.agentId, action, "repaired");
+            pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
               category,
               targetId: item.agentId,
@@ -542,7 +685,7 @@ export async function runConsistencyRepair(
               error: null,
             });
           } else {
-            push(category, item.agentId, action, "skipped", outcome.reason);
+            pushWithProgress(category, item.agentId, action, "skipped", outcome.reason);
             await audit({
               category,
               targetId: item.agentId,
@@ -555,7 +698,7 @@ export async function runConsistencyRepair(
           }
         } catch (error) {
           const message = errorMessage(error, "Archive failed");
-          push(category, item.agentId, action, "failed", message);
+          pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
             targetId: item.agentId,
@@ -569,6 +712,7 @@ export async function runConsistencyRepair(
       }
     } else if (category === "crossHostOrphanChildren") {
       for (const item of report.crossHostOrphanChildren) {
+        if (signal?.aborted) break;
         const action = "归档跨主机孤儿子会话";
         // Pre-extract the native identity from the shared snapshot so the
         // audit keeps the real id even after the record is archived.
@@ -577,31 +721,31 @@ export async function runConsistencyRepair(
         // Unverified parents are never repairable — preview and execution both
         // surface them as skipped with the concrete verification blocker.
         if (item.classification !== "orphan") {
-          push(category, item.agentId, action, "skipped", `parent unverified (${item.reason}); not repairable`);
+          pushWithProgress(category, item.agentId, action, "skipped", `parent unverified (${item.reason}); not repairable`);
           continue;
         }
         if (input.dryRun) {
-          push(category, item.agentId, action, "planned");
+          pushWithProgress(category, item.agentId, action, "planned");
           continue;
         }
         if (!dependencies.archiveAgent) {
-          push(category, item.agentId, action, "failed", "Paseo archive API unavailable");
+          pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
         if (archiveListUnavailable) {
-          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
         const archiveGateReason = archiveGate();
         if (archiveGateReason) {
-          push(category, item.agentId, action, "skipped", archiveGateReason);
+          pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
           continue;
         }
         archiveAttemptsStarted += 1;
         try {
           const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
           if (outcome.status === "archived") {
-            push(category, item.agentId, action, "repaired");
+            pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
               category,
               targetId: item.agentId,
@@ -611,7 +755,7 @@ export async function runConsistencyRepair(
               error: null,
             });
           } else {
-            push(category, item.agentId, action, "skipped", outcome.reason);
+            pushWithProgress(category, item.agentId, action, "skipped", outcome.reason);
             await audit({
               category,
               targetId: item.agentId,
@@ -623,7 +767,7 @@ export async function runConsistencyRepair(
           }
         } catch (error) {
           const message = errorMessage(error, "Archive failed");
-          push(category, item.agentId, action, "failed", message);
+          pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
             targetId: item.agentId,
@@ -636,9 +780,10 @@ export async function runConsistencyRepair(
       }
     } else if (category === "ephemeralOrphans") {
       for (const item of report.ephemeralOrphans) {
+        if (signal?.aborted) break;
         const action = `删除临时空壳孤儿（${item.reason}）`;
         if (input.dryRun) {
-          push(
+          pushWithProgress(
             category,
             item.nativeSessionId,
             action,
@@ -648,21 +793,21 @@ export async function runConsistencyRepair(
           continue;
         }
         if (!snapshot.agentsAvailable) {
-          push(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          pushWithProgress(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
         if (!confirmIds.has(item.nativeSessionId)) {
-          push(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
+          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
         const adapter = getAdapter(item.provider);
         if (!adapter?.capabilities.hardDelete) {
-          push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
         const gate = hardDeleteGate();
         if (gate) {
-          push(category, item.nativeSessionId, action, "skipped", gate);
+          pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
           continue;
         }
         // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
@@ -673,7 +818,7 @@ export async function runConsistencyRepair(
           nativeSessionId: item.nativeSessionId,
         });
         if (!guard.ok) {
-          push(category, item.nativeSessionId, action, guard.status, guard.error);
+          pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
           await audit({
             category,
             targetId: item.nativeSessionId,
@@ -708,7 +853,7 @@ export async function runConsistencyRepair(
             { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects },
           );
           if (result === "missing") {
-            push(category, item.nativeSessionId, action, "skipped", "Already gone");
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Already gone");
             await audit({
               category,
               targetId: item.nativeSessionId,
@@ -718,7 +863,7 @@ export async function runConsistencyRepair(
               error: null,
             });
           } else if (result === "unsupported") {
-            push(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
             await audit({
               category,
               targetId: item.nativeSessionId,
@@ -728,7 +873,7 @@ export async function runConsistencyRepair(
               error: "Provider deletion unsupported",
             });
           } else {
-            push(category, item.nativeSessionId, action, "repaired");
+            pushWithProgress(category, item.nativeSessionId, action, "repaired");
             await audit({
               category,
               targetId: item.nativeSessionId,
@@ -740,7 +885,7 @@ export async function runConsistencyRepair(
           }
         } catch (error) {
           const message = errorMessage(error, "Deletion failed");
-          push(category, item.nativeSessionId, action, "failed", message);
+          pushWithProgress(category, item.nativeSessionId, action, "failed", message);
           await audit({
             category,
             targetId: item.nativeSessionId,
@@ -753,9 +898,10 @@ export async function runConsistencyRepair(
       }
     } else if (category === "uncleanedNativeResiduals") {
       for (const item of report.uncleanedNativeResiduals) {
+        if (signal?.aborted) break;
         const action = "清理原生会话残余";
         if (input.dryRun) {
-          push(
+          pushWithProgress(
             category,
             item.agentId,
             action,
@@ -767,26 +913,26 @@ export async function runConsistencyRepair(
         if (!snapshot.agentsAvailable) {
           // v0.6.0: the pre-delete guard can only fail closed here, so stop
           // before the queue/adapter work instead of repeating a doomed check.
-          push(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
         if (!confirmIds.has(item.agentId)) {
-          push(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
+          pushWithProgress(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
         const entry = dependencies.pendingStore.get(item.agentId);
         if (!entry) {
-          push(category, item.agentId, action, "skipped", "Residual already dequeued");
+          pushWithProgress(category, item.agentId, action, "skipped", "Residual already dequeued");
           continue;
         }
         const adapter = getAdapter(item.provider);
         if (!adapter?.capabilities.hardDelete) {
-          push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
+          pushWithProgress(category, item.agentId, action, "skipped", "Provider deletion unsupported");
           continue;
         }
         const gate = hardDeleteGate();
         if (gate) {
-          push(category, item.agentId, action, "skipped", gate);
+          pushWithProgress(category, item.agentId, action, "skipped", gate);
           continue;
         }
         // Layer 3: the shared pre-delete live check (same guard as ephemeral).
@@ -796,7 +942,7 @@ export async function runConsistencyRepair(
           excludeAgentId: entry.agentId,
         });
         if (!guard.ok) {
-          push(category, item.agentId, action, guard.status, guard.error);
+          pushWithProgress(category, item.agentId, action, guard.status, guard.error);
           await audit({
             category,
             targetId: item.agentId,
@@ -824,7 +970,7 @@ export async function runConsistencyRepair(
           );
           if (result === "unsupported") {
             await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");
-            push(category, item.agentId, action, "skipped", "Provider deletion unsupported");
+            pushWithProgress(category, item.agentId, action, "skipped", "Provider deletion unsupported");
             await audit({
               category,
               targetId: item.agentId,
@@ -836,7 +982,7 @@ export async function runConsistencyRepair(
           } else {
             // deleted/missing: the residual is gone — dequeue immediately.
             await dependencies.pendingStore.remove(item.agentId);
-            push(category, item.agentId, action, "repaired");
+            pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
               category,
               targetId: item.agentId,
@@ -850,7 +996,7 @@ export async function runConsistencyRepair(
           const message = errorMessage(error, "Deletion failed");
           // Failure keeps the item queued with the real error for the next pass.
           await dependencies.pendingStore.setError(item.agentId, message);
-          push(category, item.agentId, action, "failed", message);
+          pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
             targetId: item.agentId,
@@ -864,5 +1010,6 @@ export async function runConsistencyRepair(
     }
   }
 
+  onProgress?.({ phase: "finalizing" });
   return { dryRun: input.dryRun, results };
 }

@@ -17,7 +17,12 @@ import {
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { ActivityIndicator, Pressable, View } from "react-native";
 
-import type { AuditCategory, ConsistencyAuditReport, RepairResult } from "../shared/contracts";
+import type {
+  AuditCategory,
+  ConsistencyAuditReport,
+  OperationSnapshot,
+  RepairResult,
+} from "../shared/contracts";
 
 export const AUDIT_CATEGORIES: readonly AuditCategory[] = [
   "orphanWorkspaceAgents",
@@ -85,11 +90,17 @@ export interface AuditSectionProps {
   repairResults: RepairResult[];
   repairResultsExpanded: boolean;
   hardConfirm: HardDeleteConfirm | null;
+  /**
+   * Fix-ASC-Timeout: the running audit/repair background task (null when no
+   * task is running). Drives the read-only progress row + cooperative cancel.
+   */
+  operation?: OperationSnapshot | null;
   onRunAudit: () => void;
   onRunRepair: (category: AuditCategory, dryRun: boolean) => void;
   onStartHardRepair: (category: AuditCategory) => void;
   onConfirmHardRepair: () => void;
   onCancelHardRepair: () => void;
+  onCancelOperation?: () => void;
   onToggleRepairResults: () => void;
   onClearRepairResults: () => void;
 }
@@ -114,11 +125,13 @@ export function AuditSection({
   repairResults,
   repairResultsExpanded,
   hardConfirm,
+  operation,
   onRunAudit,
   onRunRepair,
   onStartHardRepair,
   onConfirmHardRepair,
   onCancelHardRepair,
+  onCancelOperation,
   onToggleRepairResults,
   onClearRepairResults,
 }: AuditSectionProps) {
@@ -137,6 +150,32 @@ export function AuditSection({
     : Math.max(0, nonFailedCount - REPAIR_RESULT_PREVIEW_LIMIT);
 
   const iconSize = layout.compact ? 20 : 18;
+
+  // Fix-ASC-Timeout: read-only progress of the running audit/repair task.
+  const operationRunning =
+    operation !== null &&
+    operation !== undefined &&
+    operation.status === "running" &&
+    (operation.kind === "audit" || operation.kind === "repair");
+  const operationProgress = operation?.progress;
+  const operationProgressLabel = operationProgress
+    ? operationProgress.phase === "scanning"
+      ? "正在扫描一致性快照…"
+      : `正在处理 ${operationProgress.processed} / ${operationProgress.total ?? "…"}…`
+    : "";
+  const operationProgressHint = operation
+    ? [
+        operation.kind === "audit"
+          ? "一致性体检后台任务运行中"
+          : `一致性修复后台任务运行中（${operation.dryRun ? "干跑预览" : "执行"}）`,
+        operationProgress && operationProgress.total !== null
+          ? `成功 ${operationProgress.succeeded} · 跳过 ${operationProgress.skipped} · 失败 ${operationProgress.failed}`
+          : null,
+        operationProgress?.detail ?? null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
 
   // CL-F4: does the pending hard-delete confirmation include brain orphans?
   const brainOrphanInConfirm =
@@ -255,6 +294,28 @@ export function AuditSection({
           })
         )}
       </SettingsCard>
+
+      {operationRunning && operation ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="audit-operation-progress"
+            label={operationProgressLabel}
+            hint={operationProgressHint}
+          >
+            <ActivityIndicator color={theme.colors.accent} />
+          </SettingsRow>
+          {onCancelOperation ? (
+            <SettingsAction
+              testID="audit-operation-cancel"
+              label={operation.cancelRequested ? "正在取消…" : "取消当前任务"}
+              hint="协作式取消：正在处理的一项会干净收尾并写入审计日志，其余目标不再执行"
+              actionLabel={operation.cancelRequested ? "正在取消…" : "取消"}
+              onPress={onCancelOperation}
+              disabled={operation.cancelRequested}
+            />
+          ) : null}
+        </SettingsCard>
+      ) : null}
 
       {audit && audit.warnings.length > 0 ? (
         <SettingsCard>

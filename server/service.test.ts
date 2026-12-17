@@ -7,7 +7,11 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { ArchivedAgentRecord } from "./cleanup";
 import type { AdapterDependencies } from "./adapters/types";
 import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
-import { cleanupArchivedSessions, listArchivedSessions } from "./service";
+import {
+  cleanupArchivedSessions,
+  DEFAULT_CLEANUP_BUDGET_MS,
+  listArchivedSessions,
+} from "./service";
 import type {
   PendingNativeCleanupItem,
   PendingNativeCleanupStore,
@@ -24,6 +28,16 @@ vi.mock("./adapters/registry", async (importOriginal) => ({
 import { deleteProviderSession as facadeMock } from "./adapters/registry";
 
 /** Task G module 5: services run exclusively on the gateway + official API. */
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
 
 function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
   return {
@@ -373,9 +387,13 @@ describe("cleanup batch time budget (A2-4.2)", () => {
     expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
   });
 
-  test("the default budget is 90s when budgetMs is not injected", async () => {
+  test("the default budget is 20s when budgetMs is not injected (host hard-caps RPC at 30s)", async () => {
+    // Fix-ASC-Timeout: Paseo 0.21.5 plugins/runtime.js REQUEST_TIMEOUT_MS =
+    // 30_000; the former 90s default always outlived the host cap. 20s leaves
+    // a 10s margin. With a 10s step: item1 -> 10k; item2 pre-check 10k < 20k
+    // -> 20k; item3 pre-check 20k >= 20k -> stop.
     records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
-    const clock = fakeClock(40_000);
+    const clock = fakeClock(10_000);
     deleteProviderSession.mockImplementation(async () => {
       clock.advance();
       return "deleted" as const;
@@ -389,8 +407,8 @@ describe("cleanup batch time budget (A2-4.2)", () => {
     });
 
     expect(outcome.truncated).toBe(true);
-    expect(outcome.remainingIds).toEqual(["agent-4"]);
-    expect(outcome.results).toHaveLength(3);
+    expect(outcome.remainingIds).toEqual(["agent-3", "agent-4"]);
+    expect(outcome.results).toHaveLength(2);
   });
 
   test("the first item is always attempted even with a zero budget", async () => {
@@ -463,6 +481,143 @@ describe("cleanup batch time budget (A2-4.2)", () => {
     expect(outcome.results.map((result) => result.status)).toEqual(["not_found", "deleted"]);
     expect(outcome.truncated).toBe(true);
     expect(outcome.remainingIds).toEqual(["ghost-3"]);
+  });
+
+  test("DEFAULT_CLEANUP_BUDGET_MS is exported as 20_000", () => {
+    expect(DEFAULT_CLEANUP_BUDGET_MS).toBe(20_000);
+  });
+
+  test("the opening list read counts against the budget (entry clock)", async () => {
+    // Fix-ASC-Timeout: startedAt moved to the function entry. A 21s opening
+    // list read exhausts the 20s budget; the first item is still attempted
+    // (never starved), the second stops. The former start-after-list clock
+    // would have processed both items.
+    records = [record("agent-1"), record("agent-2")];
+    const clock = fakeClock(10_000);
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      clock.advance();
+      clock.advance();
+      clock.advance(); // 30k total opening cost > 20s budget
+      return records;
+    });
+    deleteProviderSession.mockImplementation(async () => {
+      clock.advance();
+      return "deleted" as const;
+    });
+
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      now: clock.now,
+    });
+
+    expect(outcome.results).toEqual([deletedResult("agent-1")]);
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-2"]);
+  });
+});
+
+describe("Fix-ASC-Timeout: cooperative cancellation, per-item audit and progress", () => {
+  function deletedResult(agentId: string) {
+    return {
+      agentId,
+      status: "deleted" as const,
+      providerDeleted: true,
+      paseoDeleted: true,
+      error: null,
+      provider: "codex",
+      nativeSessionId: `thread-${agentId}`,
+    };
+  }
+
+  test("an aborted signal stops before the next item and keeps the partial results", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    const controller = new AbortController();
+    deleteProviderSession.mockImplementation(async () => {
+      controller.abort();
+      return "deleted" as const;
+    });
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      signal: controller.signal,
+    });
+    expect(outcome.results).toEqual([deletedResult("agent-1")]);
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-2", "agent-3"]);
+    expect(deleteProviderSession).toHaveBeenCalledTimes(1);
+  });
+
+  test("a signal aborted before the run processes nothing", async () => {
+    records = [record("agent-1")];
+    const controller = new AbortController();
+    controller.abort();
+    const outcome = await cleanupArchivedSessions(["agent-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      signal: controller.signal,
+    });
+    expect(outcome.results).toEqual([]);
+    expect(outcome.remainingIds).toEqual(["agent-1"]);
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+  });
+
+  test("onResult fires the moment EACH item settles (including instant not_found)", async () => {
+    records = [record("agent-1"), record("agent-2")];
+    const seen: string[] = [];
+    const gate = deferred<void>();
+    let calls = 0;
+    deleteProviderSession.mockImplementation(async () => {
+      calls += 1;
+      if (calls === 2) await gate.promise;
+      return "deleted" as const;
+    });
+    const running = cleanupArchivedSessions(["ghost", "agent-1", "agent-2"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      onResult: (result) => {
+        seen.push(result.agentId);
+      },
+    });
+    // Wait until the first two items settled while the third is in flight.
+    const deadline = Date.now() + 2000;
+    while (seen.length < 2) {
+      if (Date.now() > deadline) throw new Error("first two results never settled");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(seen).toEqual(["ghost", "agent-1"]);
+    gate.resolve();
+    const outcome = await running;
+    expect(seen).toEqual(["ghost", "agent-1", "agent-2"]);
+    expect(outcome.results.map((result) => result.status)).toEqual([
+      "not_found",
+      "deleted",
+      "deleted",
+    ]);
+  });
+
+  test("onProgress reports total/processed and succeeded/skipped/failed counters", async () => {
+    records = [record("agent-1")];
+    const updates: Array<Record<string, unknown>> = [];
+    const outcome = await cleanupArchivedSessions(["agent-1", "ghost"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      onProgress: (update) => updates.push({ ...update }),
+    });
+    expect(outcome.truncated).toBe(false);
+    expect(updates[0]).toMatchObject({ phase: "scanning" });
+    expect(updates.find((update) => update.phase === "running")).toMatchObject({
+      total: 2,
+      processed: 0,
+    });
+    expect(updates.some((update) => update.processed === 1 && update.succeeded === 1)).toBe(true);
+    expect(updates.some((update) => update.processed === 2 && update.skipped === 1)).toBe(true);
+    expect(updates.at(-1)).toMatchObject({ phase: "finalizing" });
   });
 });
 

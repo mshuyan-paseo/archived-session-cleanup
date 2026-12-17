@@ -14,7 +14,7 @@
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import type { CleanupResult } from "../shared/contracts";
+import type { CleanupResult, OperationProgress } from "../shared/contracts";
 import { createClaudeProjectsIndex } from "./adapters/claude";
 import { deleteProviderSession, extractNativeSessionId } from "./adapters/registry";
 import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
@@ -39,8 +39,16 @@ export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGatewa
  * A2-4.2: total wall-clock budget of ONE cleanup batch. The serial loop stops
  * starting new items once the budget is exhausted so a single RPC can never
  * become an unbounded mega-call (200 items x 30s provider CLI worst case).
+ *
+ * Fix-ASC-Timeout: Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS =
+ * 30_000) hard-caps every plugin RPC at 30 seconds and never cancels the plugin
+ * side. The former 90_000 budget always outlived that cap; 20s leaves a 10s
+ * margin for the opening list read, validation and transport so a direct
+ * legacy caller never hits the host timeout. The clock starts at the FUNCTION
+ * ENTRY (before gateway.listAgents). Background operations (OperationManager)
+ * pass Number.POSITIVE_INFINITY and rely on cooperative cancellation instead.
  */
-export const DEFAULT_CLEANUP_BUDGET_MS = 90_000;
+export const DEFAULT_CLEANUP_BUDGET_MS = 20_000;
 
 export interface CleanupBatchOutcome {
   /** Completed part of the batch (including instant not_found/not_archived). */
@@ -54,7 +62,7 @@ export interface CleanupBatchOutcome {
 export interface CleanupSessionsDependencies {
   paseo: PaseoApi;
   gateway: PaseoGateway;
-  /** A2-4.2: injectable batch time budget; defaults to 90s. */
+  /** A2-4.2: injectable batch time budget; defaults to 20s. */
   budgetMs?: number;
   /** A2-4.2: injectable millisecond clock for deterministic budget tests. */
   now?: () => number;
@@ -80,6 +88,17 @@ export interface CleanupSessionsDependencies {
    * to process.env.
    */
   env?: NodeJS.ProcessEnv;
+  /** Fix-ASC-Timeout: cooperative cancellation for background operations. */
+  signal?: AbortSignal;
+  /** Fix-ASC-Timeout: live progress updates for background operations. */
+  onProgress?: (update: Partial<OperationProgress>) => void;
+  /**
+   * Fix-ASC-Timeout: called the moment EACH item settles (including instant
+   * not_found/not_archived and fail-closed re-check refusals) so the caller
+   * can append its audit-log.jsonl entry immediately — never batched at the
+   * end, so a mid-run cancel/crash keeps every already-executed record.
+   */
+  onResult?: (result: CleanupResult) => Promise<void> | void;
 }
 
 export async function cleanupArchivedSessions(
@@ -89,6 +108,10 @@ export async function cleanupArchivedSessions(
   const { paseo, gateway } = dependencies;
   const budgetMs = dependencies.budgetMs ?? DEFAULT_CLEANUP_BUDGET_MS;
   const now = dependencies.now ?? (() => Date.now());
+  // Fix-ASC-Timeout: the budget clock starts at the function entry so the
+  // opening full-list read counts against the same synchronous budget.
+  const startedAt = now();
+  dependencies.onProgress?.({ phase: "scanning", detail: "正在读取会话列表…" });
   // One directory walk per batch for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
   const deleteProvider =
@@ -101,9 +124,45 @@ export async function cleanupArchivedSessions(
       }));
   const records = await gateway.listAgents(paseo);
   const results: CleanupResult[] = [];
-  const startedAt = now();
+  const total = agentIds.length;
+  let processed = 0;
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+  dependencies.onProgress?.({
+    phase: "running",
+    total,
+    processed: 0,
+    succeeded: 0,
+    skipped: 0,
+    failed: 0,
+    detail: null,
+  });
+
+  // Every settled item is pushed, immediately handed to onResult (audit write)
+  // and counted into the live progress — in that order, per item.
+  const settle = async (result: CleanupResult): Promise<void> => {
+    results.push(result);
+    await dependencies.onResult?.(result);
+    processed += 1;
+    if (result.status === "deleted") succeeded += 1;
+    else if (result.status === "not_found") skipped += 1;
+    else failed += 1;
+    dependencies.onProgress?.({
+      processed,
+      succeeded,
+      skipped,
+      failed,
+      detail: `已处理 ${processed} / ${total} 项`,
+    });
+  };
 
   for (let index = 0; index < agentIds.length; index += 1) {
+    // Fix-ASC-Timeout: cooperative cancellation — stop before the next item;
+    // an already-started item finishes (including its audit write) first.
+    if (dependencies.signal?.aborted) {
+      return { results, truncated: true, remainingIds: agentIds.slice(index) };
+    }
     // A2-4.2: budget gate BEFORE starting each next item. The first item is
     // always attempted (never swallowed), even with a zero budget.
     if (index > 0 && now() - startedAt >= budgetMs) {
@@ -112,7 +171,7 @@ export async function cleanupArchivedSessions(
     const agentId = agentIds[index]!;
     const record = records.find((candidate) => candidate.id === agentId);
     if (!record) {
-      results.push({
+      await settle({
         agentId,
         status: "not_found",
         providerDeleted: false,
@@ -124,7 +183,7 @@ export async function cleanupArchivedSessions(
       continue;
     }
     if (!record.archivedAt) {
-      results.push({
+      await settle({
         agentId,
         status: "not_archived",
         providerDeleted: false,
@@ -144,7 +203,7 @@ export async function cleanupArchivedSessions(
     // same batch time budget.
     const recheck = await recheckLiveBeforeDelete({ paseo, gateway, record });
     if (!recheck.ok) {
-      results.push(recheck.result);
+      await settle(recheck.result);
       continue;
     }
 
@@ -167,8 +226,9 @@ export async function cleanupArchivedSessions(
         },
       },
     });
-    results.push(result);
+    await settle(result);
   }
 
+  dependencies.onProgress?.({ phase: "finalizing" });
   return { results, truncated: false, remainingIds: [] };
 }

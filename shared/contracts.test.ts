@@ -3,13 +3,18 @@ import { describe, expect, test } from "vitest";
 import * as contracts from "./contracts";
 import {
   auditCategorySchema,
+  cancelOperationRpc,
   cleanupArchivedSessions,
   cleanupResultSchema,
   consistencyRepairRpc,
   crossHostOrphanChildSchema,
+  getOperationStatusRpc,
   isManualOnlyOrphanReason,
   MANUAL_ONLY_ORPHAN_REASONS,
   MAX_BATCH_SIZE,
+  MAX_OPERATION_TARGETS,
+  operationSnapshotSchema,
+  startOperationRpc,
   uncleanedNativeResidualSchema,
 } from "./contracts";
 
@@ -208,5 +213,151 @@ describe("single-batch cap (P2-C)", () => {
     expect(
       consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ids(MAX_BATCH_SIZE + 1) }).success,
     ).toBe(false);
+  });
+});
+
+describe("Fix-ASC-Timeout: background operation contracts", () => {
+  const ids = (count: number): string[] =>
+    Array.from({ length: count }, (_, index) => `agent-${index}`);
+
+  test("MAX_OPERATION_TARGETS is 2000", () => {
+    expect(MAX_OPERATION_TARGETS).toBe(2000);
+  });
+
+  test("op.start accepts the three kinds and defaults repair dryRun to true", () => {
+    expect(startOperationRpc.input.safeParse({ kind: "audit" }).success).toBe(true);
+    const repair = startOperationRpc.input.parse({
+      kind: "repair",
+      categories: ["orphanWorkspaceAgents"],
+    });
+    expect(repair.kind === "repair" && repair.dryRun).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({ kind: "cleanup", agentIds: ["agent-1"] }).success,
+    ).toBe(true);
+    expect(startOperationRpc.input.safeParse({ kind: "restore" }).success).toBe(false);
+  });
+
+  test.each(["ephemeralOrphans", "uncleanedNativeResiduals"])(
+    "op.start repair keeps the SAME irreversible gate: dryRun:false for %s needs confirmTargetIds",
+    (category) => {
+      expect(
+        startOperationRpc.input.safeParse({ kind: "repair", categories: [category], dryRun: false })
+          .success,
+      ).toBe(false);
+      expect(
+        startOperationRpc.input.safeParse({
+          kind: "repair",
+          categories: [category],
+          dryRun: false,
+          confirmTargetIds: [],
+        }).success,
+      ).toBe(false);
+      expect(
+        startOperationRpc.input.safeParse({
+          kind: "repair",
+          categories: [category],
+          dryRun: false,
+          confirmTargetIds: ["target-1"],
+        }).success,
+      ).toBe(true);
+    },
+  );
+
+  test("op.start repair gates mixed selections and accepts previews/reversible repairs", () => {
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["orphanWorkspaceAgents", "ephemeralOrphans"],
+        dryRun: false,
+      }).success,
+    ).toBe(false);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["ephemeralOrphans", "uncleanedNativeResiduals"],
+        dryRun: true,
+      }).success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["crossHostOrphanChildren"],
+        dryRun: false,
+      }).success,
+    ).toBe(true);
+  });
+
+  test("op.start caps cleanup agentIds and repair confirmTargetIds at MAX_OPERATION_TARGETS", () => {
+    expect(
+      startOperationRpc.input.safeParse({ kind: "cleanup", agentIds: ids(MAX_OPERATION_TARGETS) })
+        .success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({ kind: "cleanup", agentIds: ids(MAX_OPERATION_TARGETS + 1) })
+        .success,
+    ).toBe(false);
+    expect(startOperationRpc.input.safeParse({ kind: "cleanup", agentIds: [] }).success).toBe(false);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["ephemeralOrphans"],
+        dryRun: false,
+        confirmTargetIds: ids(MAX_OPERATION_TARGETS),
+      }).success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["ephemeralOrphans"],
+        dryRun: false,
+        confirmTargetIds: ids(MAX_OPERATION_TARGETS + 1),
+      }).success,
+    ).toBe(false);
+  });
+
+  test("op.status accepts an omitted or explicit operationId; op.cancel requires a non-empty id", () => {
+    expect(getOperationStatusRpc.input.safeParse({}).success).toBe(true);
+    expect(getOperationStatusRpc.input.safeParse({ operationId: "op-1" }).success).toBe(true);
+    expect(getOperationStatusRpc.output.safeParse({ operation: null }).success).toBe(true);
+    expect(cancelOperationRpc.input.safeParse({ operationId: "op-1" }).success).toBe(true);
+    expect(cancelOperationRpc.input.safeParse({ operationId: "" }).success).toBe(false);
+    expect(cancelOperationRpc.input.safeParse({}).success).toBe(false);
+  });
+
+  test("operationSnapshotSchema parses a full running snapshot and a terminal one", () => {
+    const running = {
+      id: "op-1",
+      kind: "repair",
+      status: "running",
+      startedAt: "2026-12-17T00:00:00.000Z",
+      finishedAt: null,
+      cancelRequested: false,
+      progress: {
+        phase: "running",
+        processed: 3,
+        total: 119,
+        succeeded: 2,
+        skipped: 1,
+        failed: 0,
+        detail: "已处理 3 / 119 项",
+      },
+      error: null,
+      categories: ["ephemeralOrphans"],
+      dryRun: false,
+      auditReport: null,
+      repairReport: null,
+      cleanupResults: null,
+    };
+    expect(operationSnapshotSchema.parse(running)).toEqual(running);
+    const terminal = {
+      ...running,
+      status: "completed",
+      finishedAt: "2026-12-17T00:01:00.000Z",
+      progress: { ...running.progress, phase: "finalizing", processed: 119, succeeded: 119 },
+      repairReport: { dryRun: false, results: [] },
+    };
+    expect(operationSnapshotSchema.parse(terminal).status).toBe("completed");
+    expect(operationSnapshotSchema.safeParse({ ...running, status: "paused" }).success).toBe(false);
+    expect(operationSnapshotSchema.safeParse({ ...running, progress: { ...running.progress, processed: -1 } }).success).toBe(false);
   });
 });

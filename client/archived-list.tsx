@@ -42,8 +42,20 @@ export interface ArchivedListProps {
   busy: boolean;
   /** The agent id being confirmed for deletion, or "batch" for the selection. */
   confirming: string | "batch" | null;
-  batchProgress: { processed: number; total: number } | null;
-  /** A2-4.2: ids left unprocessed by a server budget truncation (continuable). */
+  /**
+   * Fix-ASC-Timeout: live progress of the background cleanup task — exact
+   * processed/total plus the succeeded/skipped/failed counters.
+   */
+  batchProgress: {
+    processed: number;
+    total: number;
+    succeeded?: number;
+    skipped?: number;
+    failed?: number;
+  } | null;
+  /** The running cleanup task already has a pending cancel request. */
+  cleanupCancelRequested?: boolean;
+  /** A2-4.2: ids left unprocessed by a cancel/failure (continuable). */
   remainingCleanupIds: string[];
   onToggle: (agentId: string) => void;
   onToggleAll: () => void;
@@ -55,6 +67,8 @@ export interface ArchivedListProps {
   onAskItemDelete: (agentId: string) => void;
   /** The inline confirmation's "永久删除" action for one session. */
   onConfirmItemDelete: (agentId: string) => void;
+  /** Fix-ASC-Timeout: cooperatively cancel the running cleanup task. */
+  onCancelCleanup?: () => void;
   onContinue: () => void;
 }
 
@@ -69,6 +83,7 @@ export function ArchivedList({
   busy,
   confirming,
   batchProgress,
+  cleanupCancelRequested,
   remainingCleanupIds,
   onToggle,
   onToggleAll,
@@ -78,6 +93,7 @@ export function ArchivedList({
   onConfirmBatchDelete,
   onAskItemDelete,
   onConfirmItemDelete,
+  onCancelCleanup,
   onContinue,
 }: ArchivedListProps) {
   const allSelected = items.length > 0 && selected.size === items.length;
@@ -280,10 +296,20 @@ export function ArchivedList({
           <SettingsRow
             testID="batch-progress"
             label={`正在清理 ${batchProgress.processed} / ${batchProgress.total}…`}
-            hint="小批次串行提交，服务端单批有总时长预算保护"
+            hint={`服务端后台任务逐项执行并即时写入审计日志 · 成功 ${batchProgress.succeeded ?? 0} · 跳过 ${batchProgress.skipped ?? 0} · 失败 ${batchProgress.failed ?? 0}`}
           >
             <ActivityIndicator color={theme.colors.accent} />
           </SettingsRow>
+          {onCancelCleanup ? (
+            <SettingsAction
+              testID="cleanup-operation-cancel"
+              label={cleanupCancelRequested ? "正在取消…" : "取消清理任务"}
+              hint="协作式取消：当前会话干净收尾，其余会话不再处理，已完成部分保留"
+              actionLabel={cleanupCancelRequested ? "正在取消…" : "取消"}
+              onPress={onCancelCleanup}
+              disabled={cleanupCancelRequested}
+            />
+          ) : null}
         </SettingsCard>
       ) : null}
 
@@ -292,7 +318,7 @@ export function ArchivedList({
           <SettingsAction
             testID="cleanup-remaining"
             label={`继续清理剩余 ${remainingCleanupIds.length} 项`}
-            hint="服务端单次清理时间预算已用尽，这些会话尚未处理（已保持选中）；结果列表仅包含已完成部分，可继续清理。"
+            hint="任务已取消或中断，这些会话尚未处理（已保持选中）；结果列表仅包含已完成部分，可继续清理。"
             actionLabel="继续清理"
             onPress={onContinue}
             disabled={busy}

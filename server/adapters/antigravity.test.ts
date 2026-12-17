@@ -1,13 +1,23 @@
 import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { RunCommand } from "../run-command";
-import { antigravityAdapter } from "./antigravity";
+import { antigravityAdapter, directoryStaleness } from "./antigravity";
 import { ownershipOfIds } from "./registry";
 import type { NativeTarget } from "./types";
+
+// Fix-ASC-Timeout: wrap ONLY `rm` with a recording spy (delegating to the real
+// implementation) so the brain-orphan delete's Windows handle-retry options
+// can be asserted; every other fs/promises export stays real.
+const fsMocks = vi.hoisted(() => ({ rm: vi.fn() }));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  fsMocks.rm.mockImplementation(actual.rm);
+  return { ...actual, rm: fsMocks.rm };
+});
 
 const UUID = "123e4567-e89b-42d3-a456-426614174000";
 
@@ -520,5 +530,90 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
       env: {},
     });
     expect(result).toBe("missing");
+  });
+});
+
+/**
+ * Fix-ASC-Timeout: directoryStaleness short-circuits on the FIRST recent entry
+ * when a stale cutoff is supplied, so a disqualified brain candidate no longer
+ * costs a full recursive lstat of thousands of files. A qualifying (fully
+ * stale) directory is still walked completely with exact aggregates.
+ */
+const STALE_CUTOFF_MS = () => Date.now() - 7 * 24 * 60 * 60 * 1000;
+
+describe("directoryStaleness short-circuit (Fix-ASC-Timeout)", () => {
+  test("a recent directory mtime short-circuits before ANY descendant is visited", async () => {
+    const dir = path.join(root, "brain-candidate");
+    await mkdir(path.join(dir, "deep", "nested"), { recursive: true });
+    for (let index = 0; index < 30; index += 1) {
+      await writeFile(path.join(dir, "deep", "nested", `file-${index}.txt`), "x");
+    }
+    const old = STALE_DATE();
+    await utimes(path.join(dir, "deep", "nested"), old, old);
+    await utimes(path.join(dir, "deep"), old, old);
+    // The directory ITSELF is recent: the walk must stop before readdir.
+    const stale = await directoryStaleness(dir, STALE_CUTOFF_MS());
+    expect(stale.maxMs).toBeGreaterThan(STALE_CUTOFF_MS());
+    expect(stale.files).toBe(0);
+    expect(stale.bytes).toBe(0);
+  });
+
+  test("a recent child stops the walk before unrelated deep subtrees are counted", async () => {
+    const dir = path.join(root, "brain-candidate");
+    await mkdir(path.join(dir, "zzz-deep", "nested"), { recursive: true });
+    for (let index = 0; index < 50; index += 1) {
+      await writeFile(path.join(dir, "zzz-deep", "nested", `file-${index}.txt`), "x");
+    }
+    await writeFile(path.join(dir, "aaa-recent.txt"), "fresh");
+    const old = STALE_DATE();
+    await utimes(path.join(dir, "zzz-deep", "nested"), old, old);
+    await utimes(path.join(dir, "zzz-deep"), old, old);
+    await utimes(dir, old, old);
+
+    const stale = await directoryStaleness(dir, STALE_CUTOFF_MS());
+    expect(stale.maxMs).toBeGreaterThan(STALE_CUTOFF_MS());
+    // Without the short-circuit all 51 files would be counted; with it the
+    // recent file disqualifies the candidate and the walk stops (on NTFS the
+    // alphabetically-first recent file stops it before the 50 deep files).
+    expect(stale.files).toBeLessThanOrEqual(50);
+  });
+
+  test("a fully stale directory is still walked completely with exact aggregates", async () => {
+    await makeSummaryDb(root, []);
+    const dir = await makeBrainDir(root, UUID);
+    const stale = await directoryStaleness(dir, STALE_CUTOFF_MS());
+    expect(stale.files).toBe(2);
+    expect(stale.bytes).toBe("user-data".length + "note".length);
+    expect(stale.maxMs).toBeLessThanOrEqual(STALE_CUTOFF_MS());
+  });
+
+  test("without a cutoff the legacy full-walk behavior is unchanged", async () => {
+    const dir = path.join(root, "brain-candidate");
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "fresh.txt"), "fresh");
+    const stale = await directoryStaleness(dir);
+    expect(stale.files).toBe(1);
+    expect(stale.maxMs).toBeGreaterThan(STALE_CUTOFF_MS());
+  });
+});
+
+describe("brain orphan rm handle retries (Fix-ASC-Timeout)", () => {
+  test("deleteBrainOrphan passes bounded Windows handle-retry options to rm", async () => {
+    await makeSummaryDb(root, [[OTHER_UUID, 3]]);
+    const dir = await makeBrainDir(root, UUID);
+    fsMocks.rm.mockClear();
+    const result = await antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), {
+      home: root,
+      env: {},
+    });
+    expect(result).toBe("deleted");
+    expect(fsMocks.rm).toHaveBeenCalledWith(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: 50,
+    });
+    // The post-delete disk verification still runs: the directory is gone.
+    await expect(stat(dir)).rejects.toThrow();
   });
 });

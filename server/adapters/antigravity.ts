@@ -43,18 +43,35 @@ const ORPHAN_STALE_MS = 7 * 24 * 60 * 60 * 1000;
  * disqualifies the orphan), plus file/byte aggregates for the audit detail.
  * Symlinks are never followed (their own lstat mtime/size counts), so cycles
  * and out-of-root traversal are impossible. Read-only: no content is read.
+ *
+ * Fix-ASC-Timeout: when `staleCutoffMs` (= Date.now() - ORPHAN_STALE_MS) is
+ * supplied, the FIRST entry whose mtimeMs exceeds the cutoff disqualifies the
+ * candidate and short-circuits the remaining walk — a brain directory with a
+ * recent file no longer costs a full recursive lstat of thousands of files.
+ * A qualifying (fully stale) directory is still walked completely so `files`,
+ * `bytes` and `maxMs` stay exact. Without the cutoff the behavior is unchanged.
  */
-async function directoryStaleness(dir: string): Promise<{ maxMs: number; files: number; bytes: number }> {
+export async function directoryStaleness(
+  dir: string,
+  staleCutoffMs?: number,
+): Promise<{ maxMs: number; files: number; bytes: number }> {
   const self = await lstat(dir);
   let maxMs = self.mtimeMs;
   let files = 0;
   let bytes = 0;
+  let disqualified = staleCutoffMs !== undefined && self.mtimeMs > staleCutoffMs;
   async function walk(current: string): Promise<void> {
+    if (disqualified) return;
     const entries = await readdir(current, { withFileTypes: true });
     for (const entry of entries) {
+      if (disqualified) return;
       const childPath = path.join(current, entry.name);
       const info = await lstat(childPath);
       if (info.mtimeMs > maxMs) maxMs = info.mtimeMs;
+      if (staleCutoffMs !== undefined && info.mtimeMs > staleCutoffMs) {
+        disqualified = true;
+        return;
+      }
       if (entry.isDirectory()) {
         await walk(childPath);
       } else {
@@ -246,7 +263,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           if (info.isSymbolicLink() || !info.isDirectory()) continue;
           const real = await realpath(dirPath);
           if (!realBrainDir || !real.startsWith(realBrainDir + path.sep)) continue;
-          const stale = await directoryStaleness(dirPath);
+          const stale = await directoryStaleness(dirPath, Date.now() - ORPHAN_STALE_MS);
           if (Date.now() - stale.maxMs <= ORPHAN_STALE_MS) continue;
           items.push({
             provider: "antigravity",
@@ -391,14 +408,18 @@ async function deleteBrainOrphan(
       // Best-effort close.
     }
   }
-  const stale = await directoryStaleness(dirPath);
+  const stale = await directoryStaleness(dirPath, Date.now() - ORPHAN_STALE_MS);
   if (Date.now() - stale.maxMs <= ORPHAN_STALE_MS) {
     throw new Error(
       `Refusing Antigravity brain orphan delete: recent activity detected in ${id} (fail-closed)`,
     );
   }
   // fs.rm never follows symlinks: contained entries are unlinked, not chased.
-  await rm(dirPath, { recursive: true, force: true });
+  // Fix-ASC-Timeout: bounded retries absorb transient Windows file-handle
+  // holds (antivirus / indexer) so one locked entry does not fail the whole
+  // directory delete. The full signature re-verification above and the
+  // post-delete disk existence check below are unchanged.
+  await rm(dirPath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   if (await pathExists(dirPath)) {
     throw new Error(`Antigravity brain orphan ${id} deletion did not take effect on disk`);
   }

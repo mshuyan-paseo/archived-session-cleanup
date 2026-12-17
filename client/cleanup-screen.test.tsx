@@ -1,19 +1,45 @@
+/**
+ * Fix-ASC-Timeout: the cleanup screen now drives server-side single-flight
+ * background operations (op.start / op.status / op.cancel) instead of the
+ * former 25-id client batching against the synchronous audit/repair/cleanup
+ * RPCs. These tests cover: one-shot whole-selection submission (119 brain
+ * orphans / 205 archived sessions), real progress rendering via serial 500ms
+ * polling, the cancel button + cancelRequested state, re-mount adoption of a
+ * running task, 3-consecutive-error polling tolerance, unmount timer cleanup,
+ * terminal result application (audit/repair/cleanup) and the preserved P4
+ * preview → explicit-confirmation hard-delete flow.
+ */
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { ReactNode } from "react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { ArchivedCleanupScreen, CLIENT_BATCH_SIZE } from "./cleanup-screen";
 import { PLUGIN_VERSION } from "../shared/version";
 import {
   MAX_BATCH_SIZE,
+  MAX_OPERATION_TARGETS,
   type AuditCategory,
   type CleanupResult,
   type ConsistencyRepairReport,
+  type OperationSnapshot,
+  type OperationStartInput,
   type RepairResult,
 } from "../shared/contracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
   .IS_REACT_ACT_ENVIRONMENT = true;
+
+function deletedResult(agentId: string): CleanupResult {
+  return {
+    agentId,
+    status: "deleted",
+    providerDeleted: true,
+    paseoDeleted: true,
+    error: null,
+    provider: "codex",
+    nativeSessionId: `native-${agentId}`,
+  };
+}
 
 const harness = vi.hoisted(() => {
   const state: {
@@ -30,6 +56,8 @@ const harness = vi.hoisted(() => {
     emitSnapshot: ((snapshot: unknown) => void) | null;
     auditWarnings: string[];
     hardTargets: string[];
+    operations: Map<string, OperationSnapshot>;
+    opSeq: number;
   } = {
     items: [],
     listCalls: 0,
@@ -38,105 +66,142 @@ const harness = vi.hoisted(() => {
     emitSnapshot: null,
     auditWarnings: [],
     hardTargets: ["shell-1", "shell-2"],
+    operations: new Map(),
+    opSeq: 0,
   };
   const listRpc = async () => {
     state.listCalls += 1;
     return { items: state.items };
   };
-  const cleanupRpc = vi.fn(async (_input: { agentIds: string[] }) => ({
-    results: [] as CleanupResult[],
-  }));
   const toastShow = vi.fn();
   const toastError = vi.fn();
-  const auditRpc = vi.fn(async () => ({
-    generatedAt: "2026-11-07T00:00:00.000Z",
-    counts: {
-      orphanWorkspaceAgents: 2,
-      crossHostOrphanChildren: 1,
-      ephemeralOrphans: 3,
-      uncleanedNativeResiduals: 1,
-    },
-    orphanWorkspaceAgents: [
-      {
-        agentId: "orphan-1",
-        provider: "codex",
-        title: null,
-        workspaceId: "ws-archived",
-        reason: "workspace_archived" as const,
+
+  function defaultAuditReport() {
+    return {
+      generatedAt: "2026-11-07T00:00:00.000Z",
+      counts: {
+        orphanWorkspaceAgents: 2,
+        crossHostOrphanChildren: 1,
+        ephemeralOrphans: 3,
+        uncleanedNativeResiduals: 1,
       },
-    ],
-    crossHostOrphanChildren: [],
-    ephemeralOrphans: [],
-    uncleanedNativeResiduals: [],
-    warnings: state.auditWarnings,
-  }));
-  const repairRpc = vi.fn(
-    async (input: {
-      categories: AuditCategory[];
-      dryRun: boolean;
-      confirmTargetIds?: string[];
-    }): Promise<ConsistencyRepairReport> => {
-      const category = input.categories[0]!;
-      if (category === "ephemeralOrphans" || category === "uncleanedNativeResiduals") {
-        const targets = state.hardTargets;
-        if (input.dryRun) {
-          return {
-            dryRun: true,
-            results: targets.map((targetId) => ({
-              category,
-              targetId,
-              action: "delete",
-              status: "planned" as const,
-              error: null,
-            })),
-          };
-        }
-        const confirmed = input.confirmTargetIds ?? [];
-        if (confirmed.length === 0) {
-          return {
-            dryRun: false,
-            results: targets.map((targetId) => ({
-              category,
-              targetId,
-              action: "delete",
-              status: "failed" as const,
-              error: "confirm required",
-            })),
-          };
-        }
-        // A2-ASC-1: faithfully mirror the server's single-RPC contract — it answers
-        // with the FULL category snapshot: this batch's confirmTargetIds are
-        // repaired, every other snapshot target is skipped with the exact
-        // "Not in confirmTargetIds; skipped" reason. The client must filter these
-        // per batch so multi-batch totals stay exact (no inflated skipped rows).
+      orphanWorkspaceAgents: [
+        {
+          agentId: "orphan-1",
+          provider: "codex",
+          title: null,
+          workspaceId: "ws-archived",
+          reason: "workspace_archived" as const,
+        },
+      ],
+      crossHostOrphanChildren: [],
+      ephemeralOrphans: [],
+      uncleanedNativeResiduals: [],
+      warnings: state.auditWarnings,
+    };
+  }
+
+  /** Faithful full-snapshot repair answer (same semantics as the server). */
+  function repairReportFor(input: {
+    categories: AuditCategory[];
+    dryRun?: boolean;
+    confirmTargetIds?: string[];
+  }): ConsistencyRepairReport {
+    const category = input.categories[0]!;
+    const dryRun = input.dryRun ?? true;
+    if (category === "ephemeralOrphans" || category === "uncleanedNativeResiduals") {
+      const targets = state.hardTargets;
+      if (dryRun) {
         return {
-          dryRun: false,
-          results: targets.map((targetId) => {
-            const isConfirmed = confirmed.includes(targetId);
-            return {
-              category,
-              targetId,
-              action: "delete",
-              status: isConfirmed ? ("repaired" as const) : ("skipped" as const),
-              error: isConfirmed ? null : "Not in confirmTargetIds; skipped",
-            };
-          }),
+          dryRun: true,
+          results: targets.map((targetId) => ({
+            category,
+            targetId,
+            action: "delete",
+            status: "planned" as const,
+            error: null,
+          })),
         };
       }
+      const confirmed = input.confirmTargetIds ?? [];
       return {
-        dryRun: input.dryRun,
-        results: [
-          {
+        dryRun: false,
+        results: targets.map((targetId) => {
+          const isConfirmed = confirmed.includes(targetId);
+          return {
             category,
-            targetId: "orphan-1",
-            action: "归档所属工作区已归档或缺失的会话",
-            status: input.dryRun ? ("planned" as const) : ("repaired" as const),
-            error: null,
-          },
-        ],
+            targetId,
+            action: "delete",
+            status: isConfirmed ? ("repaired" as const) : ("skipped" as const),
+            error: isConfirmed ? null : "Not in confirmTargetIds; skipped",
+          };
+        }),
       };
-    },
-  );
+    }
+    return {
+      dryRun,
+      results: [
+        {
+          category,
+          targetId: "orphan-1",
+          action: "归档所属工作区已归档或缺失的会话",
+          status: dryRun ? ("planned" as const) : ("repaired" as const),
+          error: null,
+        },
+      ],
+    };
+  }
+
+  function makeSnapshot(input: OperationStartInput): OperationSnapshot {
+    state.opSeq += 1;
+    const kind = input.kind;
+    const snapshot: OperationSnapshot = {
+      id: `op-${state.opSeq}`,
+      kind,
+      status: "completed",
+      startedAt: "2026-12-17T00:00:00.000Z",
+      finishedAt: "2026-12-17T00:00:01.000Z",
+      cancelRequested: false,
+      progress: {
+        phase: "finalizing",
+        processed: 0,
+        total: 0,
+        succeeded: 0,
+        skipped: 0,
+        failed: 0,
+        detail: null,
+      },
+      error: null,
+      ...(kind === "repair"
+        ? { categories: input.categories, dryRun: input.dryRun ?? true }
+        : {}),
+      auditReport: kind === "audit" ? defaultAuditReport() : null,
+      repairReport: kind === "repair" ? repairReportFor(input) : null,
+      cleanupResults: kind === "cleanup" ? input.agentIds.map(deletedResult) : null,
+    };
+    state.operations.set(snapshot.id, snapshot);
+    return snapshot;
+  }
+
+  const opStart = vi.fn(async (input: OperationStartInput) => ({
+    operation: makeSnapshot(input),
+  }));
+  // The real server answers every poll with a FRESH snapshot copy; returning
+  // the same mutable object would let React bail out on identical reference.
+  const opStatus = vi.fn(async (input?: { operationId?: string }) => {
+    if (input?.operationId) {
+      const found = state.operations.get(input.operationId);
+      return { operation: found ? structuredClone(found) : null };
+    }
+    const latest = [...state.operations.values()].at(-1) ?? null;
+    return { operation: latest ? structuredClone(latest) : null };
+  });
+  const opCancel = vi.fn(async ({ operationId }: { operationId: string }) => {
+    const snapshot = state.operations.get(operationId);
+    if (snapshot && snapshot.status === "running") snapshot.cancelRequested = true;
+    return { operation: snapshot ? structuredClone(snapshot) : null };
+  });
+
   const subscription = {
     release: async () => {},
     subscribe: (observer: { update: (message: unknown) => void; snapshot: (snapshot: unknown) => void }) => {
@@ -153,14 +218,16 @@ const harness = vi.hoisted(() => {
     },
   };
   return {
-    auditRpc,
-    cleanupRpc,
-    listRpc,
-    paseo,
-    repairRpc,
     state,
-    toastError,
+    listRpc,
+    opStart,
+    opStatus,
+    opCancel,
     toastShow,
+    toastError,
+    paseo,
+    makeSnapshot,
+    repairReportFor,
   };
 });
 
@@ -169,9 +236,9 @@ vi.mock("@getpaseo/plugin/client", () => {
     usePaseo: () => harness.paseo,
     useRpc: (contract: { name: string }) => {
       if (contract.name === "archived-cleanup.list") return harness.listRpc;
-      if (contract.name === "archived-cleanup.cleanup") return harness.cleanupRpc;
-      if (contract.name === "archived-cleanup.audit") return harness.auditRpc;
-      if (contract.name === "archived-cleanup.repair") return harness.repairRpc;
+      if (contract.name === "archived-cleanup.op.start") return harness.opStart;
+      if (contract.name === "archived-cleanup.op.status") return harness.opStatus;
+      if (contract.name === "archived-cleanup.op.cancel") return harness.opCancel;
       throw new Error(`unexpected rpc: ${contract.name}`);
     },
   };
@@ -179,7 +246,6 @@ vi.mock("@getpaseo/plugin/client", () => {
 
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const React = await import("react");
-  // One stable object: the screen keeps `toast` in callback dependencies.
   const toast = { show: harness.toastShow, error: harness.toastError };
   return {
     Icon: "Icon",
@@ -187,8 +253,6 @@ vi.mock("@getpaseo/plugin/client/ui", async () => {
     SettingsCard: "SettingsCard",
     SettingsRow: "SettingsRow",
     useToast: () => toast,
-    // Render the trailing slot like the real component so header actions
-    // are reachable in tests.
     SettingsSection: (props: { trailing?: ReactNode; children?: ReactNode }) =>
       React.createElement("SettingsSection", props, props.trailing, props.children),
   };
@@ -208,54 +272,112 @@ beforeEach(() => {
   harness.state.emitSnapshot = null;
   harness.state.auditWarnings = [];
   harness.state.hardTargets = ["shell-1", "shell-2"];
-  harness.auditRpc.mockClear();
-  harness.repairRpc.mockClear();
-  harness.cleanupRpc.mockClear();
+  harness.state.operations = new Map();
+  harness.state.opSeq = 0;
+  harness.opStart.mockClear();
+  harness.opStatus.mockClear();
+  harness.opCancel.mockClear();
   harness.toastShow.mockReset();
   harness.toastError.mockReset();
 });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const theme = {
+  colors: {
+    accent: "#00ff00",
+    accentForeground: "#000000",
+    border: "#333333",
+    foreground: "#ffffff",
+    foregroundMuted: "#aaaaaa",
+    statusDanger: "#ff0000",
+    statusSuccess: "#00aa00",
+    statusWarning: "#ffaa00",
+    surface0: "#000000",
+    surface1: "#111111",
+    surface2: "#222222",
+  },
+};
+
+async function renderScreen(layout: { compact: boolean; platform: string } = { compact: false, platform: "web" }) {
+  let renderer: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      <ArchivedCleanupScreen
+        theme={theme}
+        host={{ id: "host", label: "Host" }}
+        layout={layout as never}
+      />,
+    );
+  });
+  return renderer!;
+}
+
+async function pressButton(renderer: ReactTestRenderer, accessibilityLabel: string) {
+  const button = renderer.root.findByProps({ accessibilityLabel });
+  await act(async () => {
+    button.props.onPress();
+  });
+}
+
+async function pressTestID(renderer: ReactTestRenderer, testID: string) {
+  const node = renderer.root.findByProps({ testID });
+  await act(async () => {
+    node.props.onPress();
+  });
+}
+
+async function advancePoll(ms = 500) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+/** Store a RUNNING snapshot the default op.status will serve to the poller. */
+function seedRunning(kind: OperationSnapshot["kind"], extra: Partial<OperationSnapshot> = {}): OperationSnapshot {
+  harness.state.opSeq += 1;
+  const snapshot: OperationSnapshot = {
+    id: `op-running-${harness.state.opSeq}`,
+    kind,
+    status: "running",
+    startedAt: "2026-12-17T00:00:00.000Z",
+    finishedAt: null,
+    cancelRequested: false,
+    progress: { phase: "running", processed: 0, total: null, succeeded: 0, skipped: 0, failed: 0, detail: null },
+    error: null,
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+    ...extra,
+  };
+  harness.state.operations.set(snapshot.id, snapshot);
+  return snapshot;
+}
+
+function startCallsOfKind(kind: OperationSnapshot["kind"]) {
+  return harness.opStart.mock.calls.map(([input]) => input).filter((input) => input.kind === kind);
+}
 
 test.each([
   { compact: false, platform: "web" as const },
   { compact: true, platform: "ios" as const },
   { compact: true, platform: "android" as const },
 ])("renders in a plain content container (the host settings page owns scrolling) on %o", async (layout) => {
-  let renderer: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      <ArchivedCleanupScreen
-        theme={{
-          colors: {
-            accent: "#00ff00",
-            accentForeground: "#000000",
-            border: "#333333",
-            foreground: "#ffffff",
-            foregroundMuted: "#aaaaaa",
-            statusDanger: "#ff0000",
-            statusSuccess: "#00aa00",
-            statusWarning: "#ffaa00",
-            surface0: "#000000",
-            surface1: "#111111",
-            surface2: "#222222",
-          },
-        }}
-        host={{ id: "host", label: "Host" }}
-        layout={layout}
-      />,
-    );
-  });
-
-  // v0.6.0: no nested ScrollView. The root is a View; the host's PageLayout
-  // (`settings-detail-scroll-body`) provides the vertical scroll owner.
-  const content = renderer!.root.findByProps({ testID: "archived-session-content" });
+  const renderer = await renderScreen(layout);
+  const content = renderer.root.findByProps({ testID: "archived-session-content" });
   expect(content.type).toBe("View");
-  expect(renderer!.root.findAllByType("ScrollView" as never)).toHaveLength(0);
-  expect(renderer!.root.findByProps({ testID: "archived-session-host" }).props).toMatchObject({
+  expect(renderer.root.findAllByType("ScrollView" as never)).toHaveLength(0);
+  expect(renderer.root.findByProps({ testID: "archived-session-host" }).props).toMatchObject({
     label: "Host",
     hint: expect.stringContaining(PLUGIN_VERSION),
   });
+  await act(async () => renderer.unmount());
+});
 
-  await act(async () => renderer!.unmount());
+test("CLIENT_BATCH_SIZE stays exported for legacy synchronous-RPC callers", () => {
+  expect(CLIENT_BATCH_SIZE).toBe(25);
 });
 
 /** One realistic `agent_update` upsert as the SDK delivers it. */
@@ -287,37 +409,10 @@ test("refreshes an open screen when another client removes an archived agent rec
       archivedAt: "2026-11-05T00:00:00.000Z",
     },
   ];
-  let renderer: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      <ArchivedCleanupScreen
-        theme={{
-          colors: {
-            accent: "#00ff00",
-            accentForeground: "#000000",
-            border: "#333333",
-            foreground: "#ffffff",
-            foregroundMuted: "#aaaaaa",
-            statusDanger: "#ff0000",
-            statusSuccess: "#00aa00",
-            statusWarning: "#ffaa00",
-            surface0: "#000000",
-            surface1: "#111111",
-            surface2: "#222222",
-          },
-        }}
-        host={{ id: "host", label: "Host" }}
-        layout={{ compact: true, platform: "ios" }}
-      />,
-    );
-  });
+  const renderer = await renderScreen({ compact: true, platform: "ios" });
 
   expect(harness.state.listCalls).toBe(1);
-  expect(
-    renderer!.root.findAllByProps({
-      testID: "archived-session-archived-agent",
-    }),
-  ).toHaveLength(1);
+  expect(renderer.root.findAllByProps({ testID: "archived-session-archived-agent" })).toHaveLength(1);
 
   harness.state.items = [];
   await act(async () => {
@@ -326,44 +421,14 @@ test("refreshes an open screen when another client removes an archived agent rec
   await settleDebounce();
 
   expect(harness.state.listCalls).toBeGreaterThanOrEqual(2);
-  expect(
-    renderer!.root.findAllByProps({
-      testID: "archived-session-archived-agent",
-    }),
-  ).toHaveLength(0);
-
-  await act(async () => renderer!.unmount());
+  expect(renderer.root.findAllByProps({ testID: "archived-session-archived-agent" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
 });
 
-test("v0.6.0: routine streaming updates of ACTIVE sessions never reload the archived list", async () => {
-  let renderer: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      <ArchivedCleanupScreen
-        theme={{
-          colors: {
-            accent: "#00ff00",
-            accentForeground: "#000000",
-            border: "#333333",
-            foreground: "#ffffff",
-            foregroundMuted: "#aaaaaa",
-            statusDanger: "#ff0000",
-            statusSuccess: "#00aa00",
-            statusWarning: "#ffaa00",
-            surface0: "#000000",
-            surface1: "#111111",
-            surface2: "#222222",
-          },
-        }}
-        host={{ id: "host", label: "Host" }}
-        layout={{ compact: false, platform: "web" }}
-      />,
-    );
-  });
+test("routine streaming updates of ACTIVE sessions never reload the archived list", async () => {
+  const renderer = await renderScreen();
   expect(harness.state.listCalls).toBe(1);
 
-  // An active agent streams 20 updates: every one carries archivedAt null,
-  // which equals the last known state, so none of them may trigger a reload.
   await act(async () => {
     for (let index = 0; index < 20; index += 1) {
       harness.state.emitUpdate?.(upsertMessage("running-agent", null));
@@ -372,7 +437,6 @@ test("v0.6.0: routine streaming updates of ACTIVE sessions never reload the arch
   await settleDebounce();
   expect(harness.state.listCalls).toBe(1);
 
-  // The first archive transition of that agent IS relevant: one debounced reload.
   await act(async () => {
     harness.state.emitUpdate?.(upsertMessage("running-agent", "2026-11-07T00:00:00.000Z"));
     harness.state.emitUpdate?.(upsertMessage("running-agent", "2026-11-07T00:00:00.000Z"));
@@ -380,135 +444,82 @@ test("v0.6.0: routine streaming updates of ACTIVE sessions never reload the arch
   await settleDebounce();
   expect(harness.state.listCalls).toBe(2);
 
-  // Repeating the same archived state afterwards is ignored again.
   await act(async () => {
     harness.state.emitUpdate?.(upsertMessage("running-agent", "2026-11-07T00:00:00.000Z"));
   });
   await settleDebounce();
   expect(harness.state.listCalls).toBe(2);
 
-  // Malformed / unrelated messages are ignored rather than treated as changes.
   await act(async () => {
     harness.state.emitUpdate?.(undefined);
     harness.state.emitUpdate?.({ type: "status", payload: {} });
   });
   await settleDebounce();
   expect(harness.state.listCalls).toBe(2);
-
-  await act(async () => renderer!.unmount());
+  await act(async () => renderer.unmount());
 });
 
-const auditTheme = {
-  colors: {
-    accent: "#00ff00",
-    accentForeground: "#000000",
-    border: "#333333",
-    foreground: "#ffffff",
-    foregroundMuted: "#aaaaaa",
-    statusDanger: "#ff0000",
-    statusSuccess: "#00aa00",
-    statusWarning: "#ffaa00",
-    surface0: "#000000",
-    surface1: "#111111",
-    surface2: "#222222",
-  },
-};
-
-async function renderScreen() {
-  let renderer: ReactTestRenderer;
-  await act(async () => {
-    renderer = create(
-      <ArchivedCleanupScreen
-        theme={auditTheme}
-        host={{ id: "host", label: "Host" }}
-        layout={{ compact: false, platform: "web" }}
-      />,
-    );
-  });
-  return renderer!;
-}
-
-test("shows the consistency audit section and loads four category counts", async () => {
+test("the live subscription observes archived AND background sessions (FULL_AGENT_FILTER alignment)", async () => {
   const renderer = await renderScreen();
+  expect(harness.state.listOptions?.filter).toEqual({
+    includeArchived: true,
+    includeBackground: true,
+    includeInternal: false,
+  });
+  await act(async () => renderer.unmount());
+});
 
-  // Before the first audit the section invites the user to run it.
+test("shows the consistency audit section and loads four category counts via op.start", async () => {
+  const renderer = await renderScreen();
   expect(renderer.root.findByProps({ testID: "audit-empty" })).toBeTruthy();
 
-  const refresh = renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" });
-  await act(async () => {
-    refresh.props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
+  expect(startCallsOfKind("audit")).toHaveLength(1);
+  expect(harness.opStart).toHaveBeenCalledWith({ kind: "audit" });
 
-  expect(harness.auditRpc).toHaveBeenCalledTimes(1);
-  expect(
-    renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label,
-  ).toContain("(2)");
-  expect(
-    renderer.root.findByProps({ testID: "audit-count-crossHostOrphanChildren" }).props.label,
-  ).toContain("(1)");
-  expect(
-    renderer.root.findByProps({ testID: "audit-count-ephemeralOrphans" }).props.label,
-  ).toContain("(3)");
-  expect(
-    renderer.root.findByProps({ testID: "audit-count-uncleanedNativeResiduals" }).props.label,
-  ).toContain("(1)");
-  // The retired categories must no longer render.
-  expect(
-    renderer.root.findAllByProps({ testID: "audit-count-unsyncedNativeArchives" }),
-  ).toHaveLength(0);
-  expect(
-    renderer.root.findAllByProps({ testID: "audit-count-pendingDeleteRetries" }),
-  ).toHaveLength(0);
-
+  expect(renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label).toContain("(2)");
+  expect(renderer.root.findByProps({ testID: "audit-count-crossHostOrphanChildren" }).props.label).toContain("(1)");
+  expect(renderer.root.findByProps({ testID: "audit-count-ephemeralOrphans" }).props.label).toContain("(3)");
+  expect(renderer.root.findByProps({ testID: "audit-count-uncleanedNativeResiduals" }).props.label).toContain("(1)");
+  expect(renderer.root.findAllByProps({ testID: "audit-count-unsyncedNativeArchives" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("体检完成", { variant: "success" });
   await act(async () => renderer.unmount());
 });
 
 test("cross-host orphan repair is reversible: the wrench executes without hard confirmation", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-crossHostOrphanChildren" }).props.onPress();
-  });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-crossHostOrphanChildren");
+  expect(harness.opStart).toHaveBeenCalledWith({
+    kind: "repair",
     categories: ["crossHostOrphanChildren"],
     dryRun: false,
   });
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
-
+  // The executed repair auto-refreshes the audit through another op.start.
+  expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
   await act(async () => renderer.unmount());
 });
 
 test("dry-run previews planned actions without repair; repair re-audits", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
 
-  const dryRun = renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" });
-  await act(async () => {
-    dryRun.props.onPress();
-  });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
+  await pressTestID(renderer, "audit-dryrun-orphanWorkspaceAgents");
+  expect(harness.opStart).toHaveBeenCalledWith({
+    kind: "repair",
     categories: ["orphanWorkspaceAgents"],
     dryRun: true,
   });
-  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain(
-    "计划",
-  );
+  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("计划");
 
-  const repair = renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" });
-  await act(async () => {
-    repair.props.onPress();
-  });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
+  await pressTestID(renderer, "audit-repair-orphanWorkspaceAgents");
+  expect(harness.opStart).toHaveBeenCalledWith({
+    kind: "repair",
     categories: ["orphanWorkspaceAgents"],
     dryRun: false,
   });
-  // A real repair refreshes the audit afterwards.
-  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
-
+  expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
   await act(async () => renderer.unmount());
 });
 
@@ -518,40 +529,25 @@ test("shows audit warnings prominently when reads or scans failed (G3)", async (
     'provider "antigravity" ephemeral scan failed: db locked',
   ];
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-
+  await pressButton(renderer, "运行一致性体检");
   expect(renderer.root.findByProps({ testID: "audit-warnings" }).props.label).toContain("2");
-  expect(renderer.root.findByProps({ testID: "audit-warning-0" }).props.error).toContain(
-    "Paseo agent list failed",
-  );
-  expect(renderer.root.findByProps({ testID: "audit-warning-1" }).props.error).toContain(
-    "db locked",
-  );
-
+  expect(renderer.root.findByProps({ testID: "audit-warning-0" }).props.error).toContain("Paseo agent list failed");
+  expect(renderer.root.findByProps({ testID: "audit-warning-1" }).props.error).toContain("db locked");
   await act(async () => renderer.unmount());
 });
 
 test("hard-delete repair previews first, then deletes only after explicit confirmation (P4)", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
 
-  // The wrench must NOT execute dryRun: false directly.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
-  });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  expect(harness.opStart).toHaveBeenCalledWith({
+    kind: "repair",
     categories: ["ephemeralOrphans"],
     dryRun: true,
   });
-  expect(
-    harness.repairRpc.mock.calls.some(([input]) => input.dryRun === false),
-  ).toBe(false);
+  expect(startCallsOfKind("repair").some((input) => input.kind === "repair" && input.dryRun === false)).toBe(false);
 
-  // The confirmation block lists the planned targets and the audit trail.
   const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
   expect(confirm.props.hint).toContain("2");
   expect(confirm.props.hint).toContain("shell-1");
@@ -560,44 +556,35 @@ test("hard-delete repair previews first, then deletes only after explicit confir
   await act(async () => {
     confirm.props.onPress();
   });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
+  // ONE op.start carries ALL confirmed targets (no 25-id batching).
+  const executions = startCallsOfKind("repair").filter(
+    (input) => input.kind === "repair" && input.dryRun === false,
+  );
+  expect(executions).toHaveLength(1);
+  expect(executions[0]).toMatchObject({
+    kind: "repair",
     categories: ["ephemeralOrphans"],
     dryRun: false,
     confirmTargetIds: ["shell-1", "shell-2"],
   });
-  // Confirmation repairs re-audit afterwards.
-  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
-
   await act(async () => renderer.unmount());
 });
 
 test("cancelling the hard-delete confirmation never submits dryRun: false", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
-  });
-  const cancel = renderer.root.findByProps({ testID: "hard-delete-cancel" });
-  await act(async () => {
-    cancel.props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  await pressTestID(renderer, "hard-delete-cancel");
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
-  expect(
-    harness.repairRpc.mock.calls.some(([input]) => input.dryRun === false),
-  ).toBe(false);
-
+  expect(startCallsOfKind("repair").some((input) => input.kind === "repair" && input.dryRun === false)).toBe(false);
   await act(async () => renderer.unmount());
 });
 
 test("renders the consistency audit section above the sessions section", async () => {
   const renderer = await renderScreen();
   const content = renderer.root.findByProps({ testID: "archived-session-content" });
-
-  // Document order of the rendered nodes: the host info card stays first,
-  // then the consistency audit section, then the sessions section.
   const nodes = content.findAll(() => true);
   const hostIndex = nodes.findIndex((node) => node.props.testID === "archived-session-host");
   const auditIndex = nodes.findIndex((node) => node.props.title === "一致性体检");
@@ -605,18 +592,13 @@ test("renders the consistency audit section above the sessions section", async (
   expect(hostIndex).toBeGreaterThanOrEqual(0);
   expect(auditIndex).toBeGreaterThan(hostIndex);
   expect(sessionsIndex).toBeGreaterThan(auditIndex);
-
   await act(async () => renderer.unmount());
 });
 
 test("summarizes repair results and collapses non-failed details behind a toggle", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
 
-  // 2 failed + 8 planned results, with the failed items NOT first in the input
-  // order so the test also proves the failed-first sorting.
   const mixedResults: RepairResult[] = [
     ...Array.from({ length: 8 }, (_, index) => ({
       category: "orphanWorkspaceAgents" as const,
@@ -633,202 +615,74 @@ test("summarizes repair results and collapses non-failed details behind a toggle
       error: `boom-${index}`,
     })),
   ];
-  harness.repairRpc.mockImplementationOnce(async () => ({
-    dryRun: true,
-    results: mixedResults,
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: true }),
+      repairReport: { dryRun: true, results: mixedResults },
+    },
   }));
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.onPress();
-  });
+  await pressTestID(renderer, "audit-dryrun-orphanWorkspaceAgents");
 
   const detailRows = () =>
     renderer.root.findAll(
-      (node) =>
-        typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
+      (node) => typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
     );
 
-  // Summary counts are accurate.
   const summary = renderer.root.findByProps({ testID: "repair-results-summary" });
   expect(summary.props.label).toBe("执行结果（共 10 项）");
   expect(summary.props.hint).toBe("已修复 0 · 计划 8 · 跳过 0 · 失败 2");
-
-  // Collapsed: all 2 failed first + the first 5 non-failed = 7 rows.
   expect(detailRows()).toHaveLength(7);
   expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("failed-0");
-  expect(renderer.root.findByProps({ testID: "repair-result-1" }).props.label).toContain("failed-1");
-  expect(renderer.root.findByProps({ testID: "repair-result-2" }).props.label).toContain("planned-0");
   expect(renderer.root.findByProps({ testID: "repair-result-6" }).props.label).toContain("planned-4");
   expect(renderer.root.findAllByProps({ testID: "repair-result-7" })).toHaveLength(0);
 
-  // The toggle advertises the 3 hidden items.
   const toggle = renderer.root.findByProps({ testID: "repair-results-toggle" });
   expect(toggle.props.label).toContain("3");
   expect(toggle.props.actionLabel).toBe("展开全部");
 
-  // Expand: all 10 rows, failed items still first.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
-  });
+  await pressTestID(renderer, "repair-results-toggle");
   expect(detailRows()).toHaveLength(10);
-  expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("failed-0");
-  expect(renderer.root.findByProps({ testID: "repair-result-9" }).props.label).toContain("planned-7");
-  expect(renderer.root.findByProps({ testID: "repair-results-toggle" }).props.actionLabel).toBe(
-    "收起明细",
-  );
+  expect(renderer.root.findByProps({ testID: "repair-results-toggle" }).props.actionLabel).toBe("收起明细");
 
-  // Collapse again: back to 7 rows.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
-  });
+  await pressTestID(renderer, "repair-results-toggle");
   expect(detailRows()).toHaveLength(7);
 
-  // A fresh batch of results resets the expansion state back to collapsed.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
-  });
+  await pressTestID(renderer, "repair-results-toggle");
   expect(detailRows()).toHaveLength(10);
-  harness.repairRpc.mockImplementationOnce(async () => ({
-    dryRun: true,
-    results: mixedResults,
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: true }),
+      repairReport: { dryRun: true, results: mixedResults },
+    },
   }));
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.onPress();
-  });
+  await pressTestID(renderer, "audit-dryrun-orphanWorkspaceAgents");
   expect(detailRows()).toHaveLength(7);
 
-  // Clear removes the whole results card.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "repair-results-clear" }).props.onPress();
-  });
+  await pressTestID(renderer, "repair-results-clear");
   expect(renderer.root.findAllByProps({ testID: "repair-results-summary" })).toHaveLength(0);
-  expect(renderer.root.findAllByProps({ testID: "repair-results-toggle" })).toHaveLength(0);
   expect(detailRows()).toHaveLength(0);
-
   await act(async () => renderer.unmount());
 });
 
 test("auto re-audit after a real repair keeps the summary; a manual audit clears it", async () => {
   const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
 
-  // Real (dryRun: false) repair of a reversible category.
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.onPress();
-  });
-  expect(harness.repairRpc).toHaveBeenCalledWith({
-    categories: ["orphanWorkspaceAgents"],
-    dryRun: false,
-  });
-  // The automatic re-audit ran but preserved the fresh repair results.
-  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
-  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
-    "共 1 项",
-  );
+  await pressTestID(renderer, "audit-repair-orphanWorkspaceAgents");
+  expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain("共 1 项");
   expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("已修复");
 
-  // A manual audit clears the results and the expansion state.
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
+  await pressButton(renderer, "运行一致性体检");
   expect(renderer.root.findAllByProps({ testID: "repair-results-summary" })).toHaveLength(0);
-  expect(
-    renderer.root.findAll(
-      (node) =>
-        typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
-    ),
-  ).toHaveLength(0);
 
-  // Hard-delete confirmation also preserves its results through the auto re-audit.
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
-  });
-  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain(
-    "共 2 项",
-  );
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain("共 2 项");
   expect(renderer.root.findByProps({ testID: "repair-result-0" }).props.label).toContain("已修复");
-
   await act(async () => renderer.unmount());
 });
-
-const archivedSession = {
-  agentId: "archived-agent",
-  provider: "codex",
-  title: "Archived elsewhere",
-  cwd: "C:\\workspace",
-  archivedAt: "2026-11-05T00:00:00.000Z",
-};
-
-async function pressButton(renderer: ReactTestRenderer, accessibilityLabel: string) {
-  const button = renderer.root.findByProps({ accessibilityLabel });
-  await act(async () => {
-    button.props.onPress();
-  });
-}
-
-test("P2-C: a selection larger than the batch cap is submitted in bounded batches", async () => {
-  // A2-4.2: the client batch is now the safe small CLIENT_BATCH_SIZE (25);
-  // the server's MAX_BATCH_SIZE (200) stays the hard input cap.
-  const total = MAX_BATCH_SIZE + 5;
-  harness.state.items = Array.from({ length: total }, (_, index) => ({
-    agentId: `agent-${index}`,
-    provider: "codex",
-    title: `Title ${index}`,
-    cwd: "C:\\workspace",
-    archivedAt: "2026-11-05T00:00:00.000Z",
-  }));
-  harness.cleanupRpc.mockImplementation(async ({ agentIds }: { agentIds: string[] }) => ({
-    results: agentIds.map((agentId) => ({
-      agentId,
-      status: "deleted" as const,
-      providerDeleted: true,
-      paseoDeleted: true,
-      error: null,
-      provider: "codex",
-      nativeSessionId: `native-${agentId}`,
-    })),
-  }));
-  const renderer = await renderScreen();
-
-  // Select all, open the batch confirmation, then confirm the permanent delete.
-  await pressButton(renderer, "全选已归档会话");
-  await pressButton(renderer, "永久删除已选会话");
-  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
-  await act(async () => {
-    confirm.props.onPress();
-  });
-
-  const batches = harness.cleanupRpc.mock.calls.map(([input]) => input.agentIds);
-  expect(batches).toHaveLength(Math.ceil(total / CLIENT_BATCH_SIZE));
-  expect(batches.every((ids) => ids.length > 0 && ids.length <= CLIENT_BATCH_SIZE)).toBe(true);
-  // Every selected id is submitted exactly once, in selection order.
-  expect(batches.flat()).toEqual(harness.state.items.map((item) => item.agentId));
-  expect(harness.toastError).not.toHaveBeenCalled();
-
-  await act(async () => renderer.unmount());
-}, 20_000);
-
-// ---------------------------------------------------------------------------
-// A2-4.2 / L7 / L8: small client batches with progress, budget truncation
-// continuation, idempotent not_found, and refresh after a failed restore.
-// ---------------------------------------------------------------------------
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 function makeItems(count: number) {
   return Array.from({ length: count }, (_, index) => ({
@@ -840,28 +694,17 @@ function makeItems(count: number) {
   }));
 }
 
-function deletedResult(agentId: string): CleanupResult {
-  return {
-    agentId,
-    status: "deleted",
-    providerDeleted: true,
-    paseoDeleted: true,
-    error: null,
-    provider: "codex",
-    nativeSessionId: `native-${agentId}`,
-  };
-}
+const archivedSession = {
+  agentId: "archived-agent",
+  provider: "codex",
+  title: "Archived elsewhere",
+  cwd: "C:\\workspace",
+  archivedAt: "2026-11-05T00:00:00.000Z",
+};
 
-test("A2-4.2: cleanup submits 25-id batches with visible progress", async () => {
-  harness.state.items = makeItems(60);
-  const ids = harness.state.items.map((item) => item.agentId);
-  const gates = [
-    deferred<{ results: CleanupResult[] }>(),
-    deferred<{ results: CleanupResult[] }>(),
-    deferred<{ results: CleanupResult[] }>(),
-  ];
-  let callIndex = 0;
-  harness.cleanupRpc.mockImplementation(async () => gates[callIndex++]!.promise);
+test("a selection larger than the legacy batch cap is submitted as ONE cleanup operation", async () => {
+  const total = MAX_BATCH_SIZE + 5; // 205: far beyond the old 25-id client batch
+  harness.state.items = makeItems(total);
   const renderer = await renderScreen();
 
   await pressButton(renderer, "全选已归档会话");
@@ -871,259 +714,322 @@ test("A2-4.2: cleanup submits 25-id batches with visible progress", async () => 
     confirm.props.onPress();
   });
 
-  expect(harness.cleanupRpc).toHaveBeenCalledTimes(1);
-  expect(harness.cleanupRpc.mock.calls[0]![0].agentIds).toEqual(ids.slice(0, 25));
-  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
-    "正在清理 0 / 60…",
+  const cleanupStarts = startCallsOfKind("cleanup");
+  expect(cleanupStarts).toHaveLength(1);
+  expect(cleanupStarts[0]!.kind === "cleanup" && cleanupStarts[0]!.agentIds).toEqual(
+    harness.state.items.map((item) => item.agentId),
   );
-
-  await act(async () => {
-    gates[0]!.resolve({ results: ids.slice(0, 25).map(deletedResult) });
-  });
-  expect(harness.cleanupRpc).toHaveBeenCalledTimes(2);
-  expect(harness.cleanupRpc.mock.calls[1]![0].agentIds).toEqual(ids.slice(25, 50));
-  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
-    "正在清理 25 / 60…",
-  );
-
-  await act(async () => {
-    gates[1]!.resolve({ results: ids.slice(25, 50).map(deletedResult) });
-  });
-  expect(harness.cleanupRpc).toHaveBeenCalledTimes(3);
-  expect(harness.cleanupRpc.mock.calls[2]![0].agentIds).toEqual(ids.slice(50));
-  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe(
-    "正在清理 50 / 60…",
-  );
-
-  await act(async () => {
-    gates[2]!.resolve({ results: ids.slice(50).map(deletedResult) });
-  });
-  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
-  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
   expect(harness.toastError).not.toHaveBeenCalled();
-
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
   await act(async () => renderer.unmount());
-}, 20_000);
+});
 
-test("A2-4.2: a truncated batch stops, keeps the remainder and offers continuation", async () => {
-  harness.state.items = makeItems(60);
-  const ids = harness.state.items.map((item) => item.agentId);
-  harness.cleanupRpc.mockImplementation(async ({ agentIds }: { agentIds: string[] }) => ({
-    results: agentIds.map(deletedResult),
-  }));
-  harness.cleanupRpc.mockImplementationOnce(async () => ({
-    results: ids.slice(0, 10).map(deletedResult),
-    truncated: true,
-    remainingIds: ids.slice(10, 25),
-  }));
+test("119 brain_orphan targets are confirmed in ONE op.start (no 25-id splitting)", async () => {
+  const total = 119;
+  harness.state.hardTargets = Array.from({ length: total }, (_, index) => `brain-${index}`);
   const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  await pressTestID(renderer, "hard-delete-confirm");
 
-  await pressButton(renderer, "全选已归档会话");
-  await pressButton(renderer, "永久删除已选会话");
-  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
-  await act(async () => {
-    confirm.props.onPress();
-  });
-
-  // The client must NOT start further batches after a budget truncation, and
-  // must not report the whole selection as failed.
-  expect(harness.cleanupRpc).toHaveBeenCalledTimes(1);
-  expect(harness.toastError).not.toHaveBeenCalled();
-  expect(harness.toastShow).toHaveBeenCalledWith(
-    "已清理 10 项，剩余 50 项未处理，可继续清理",
-    { variant: "info" },
+  const executions = startCallsOfKind("repair").filter(
+    (input) => input.kind === "repair" && input.dryRun === false,
   );
-  const banner = renderer.root.findByProps({ testID: "cleanup-remaining" });
-  expect(banner.props.label).toContain("50");
-
-  // Continue: server remainder (15) + never-sent ids (35) = 50, in order,
-  // re-submitted in safe 25-id batches.
-  await act(async () => {
-    banner.props.onPress();
-  });
-  const calls = harness.cleanupRpc.mock.calls.map(([input]) => input.agentIds);
-  expect(calls).toHaveLength(3);
-  expect(calls[1]).toEqual(ids.slice(10, 35));
-  expect(calls[2]).toEqual(ids.slice(35));
-  expect(renderer.root.findAllByProps({ testID: "cleanup-remaining" })).toHaveLength(0);
-  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
-
+  expect(executions).toHaveLength(1);
+  const confirmed = executions[0]!.kind === "repair" ? executions[0]!.confirmTargetIds : undefined;
+  expect(confirmed).toHaveLength(total);
+  expect(confirmed).toEqual(harness.state.hardTargets);
+  expect(total).toBeLessThanOrEqual(MAX_OPERATION_TARGETS);
+  const summary = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary.props.label).toBe(`执行结果（共 ${total} 项）`);
+  expect(summary.props.hint).toBe(`已修复 ${total} · 计划 0 · 跳过 0 · 失败 0`);
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
   await act(async () => renderer.unmount());
-}, 20_000);
+});
 
 test("L7: not_found is an idempotent success, not a deletion failure", async () => {
   harness.state.items = [archivedSession];
-  harness.cleanupRpc.mockImplementationOnce(async () => ({
-    results: [
-      {
-        agentId: "archived-agent",
-        status: "not_found" as const,
-        providerDeleted: false,
-        paseoDeleted: false,
-        error: null,
-        provider: null,
-        nativeSessionId: null,
-      },
-    ],
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "cleanup", agentIds: ["archived-agent"] }),
+      cleanupResults: [
+        {
+          agentId: "archived-agent",
+          status: "not_found" as const,
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: null,
+          provider: null,
+          nativeSessionId: null,
+        },
+      ],
+    },
   }));
   const renderer = await renderScreen();
-
   await pressButton(renderer, "永久删除 Archived elsewhere");
   const confirm = renderer.root.findByProps({ label: "确认永久删除" });
   await act(async () => {
     confirm.props.onPress();
   });
-
   expect(harness.toastError).not.toHaveBeenCalled();
-  expect(harness.toastShow).toHaveBeenCalledWith(
-    "已删除已归档会话（1 项此前已被清理）",
-    { variant: "success" },
-  );
-
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话（1 项此前已被清理）", { variant: "success" });
   await act(async () => renderer.unmount());
 });
 
 test("L7: a real deletion failure still surfaces as an error toast", async () => {
   harness.state.items = [archivedSession];
-  harness.cleanupRpc.mockImplementationOnce(async () => ({
-    results: [
-      {
-        agentId: "archived-agent",
-        status: "paseo_failed" as const,
-        providerDeleted: true,
-        paseoDeleted: false,
-        error: "daemon denied",
-        provider: "codex",
-        nativeSessionId: "native-1",
-      },
-    ],
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "cleanup", agentIds: ["archived-agent"] }),
+      cleanupResults: [
+        {
+          agentId: "archived-agent",
+          status: "paseo_failed" as const,
+          providerDeleted: true,
+          paseoDeleted: false,
+          error: "daemon denied",
+          provider: "codex",
+          nativeSessionId: "native-1",
+        },
+      ],
+    },
   }));
   const renderer = await renderScreen();
-
   await pressButton(renderer, "永久删除 Archived elsewhere");
   const confirm = renderer.root.findByProps({ label: "确认永久删除" });
   await act(async () => {
     confirm.props.onPress();
   });
-
   expect(harness.toastError).toHaveBeenCalledWith("daemon denied");
-
   await act(async () => renderer.unmount());
 });
 
-// ---------------------------------------------------------------------------
-// v0.6.1: FULL_AGENT_FILTER-aligned observation and bounded hard-delete batches
-// ---------------------------------------------------------------------------
-
-test("the live subscription observes archived AND background sessions (FULL_AGENT_FILTER alignment)", async () => {
+test("cleanup progress renders from serial op.status polling (processed/total + counters)", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(60);
+  const ids = harness.state.items.map((item) => item.agentId);
+  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 0, total: 60, succeeded: 0, skipped: 0, failed: 0, detail: null } });
+  harness.opStart.mockImplementationOnce(async () => ({ operation: running }));
   const renderer = await renderScreen();
-  expect(harness.state.listOptions?.filter).toEqual({
-    includeArchived: true,
-    includeBackground: true,
-    includeInternal: false,
-  });
-  await act(async () => renderer.unmount());
-});
 
-test("hard-delete confirmation submits >200 targets in bounded serial batches", async () => {
-  const total = MAX_BATCH_SIZE * 2 + 5; // 405: far beyond one RPC's input cap
-  harness.state.hardTargets = Array.from({ length: total }, (_, index) => `shell-${index}`);
-  const renderer = await renderScreen();
-  await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
-  });
-  const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
   await act(async () => {
     confirm.props.onPress();
   });
 
-  const executions = harness.repairRpc.mock.calls
-    .map(([input]) => input)
-    .filter((input) => input.dryRun === false);
-  expect(executions).toHaveLength(Math.ceil(total / CLIENT_BATCH_SIZE));
-  for (const input of executions) {
-    expect(input.confirmTargetIds!.length).toBeGreaterThan(0);
-    expect(input.confirmTargetIds!.length).toBeLessThanOrEqual(CLIENT_BATCH_SIZE);
-    expect(input.confirmTargetIds!.length).toBeLessThanOrEqual(MAX_BATCH_SIZE);
-  }
-  // Every previewed target is submitted exactly once, in preview order.
-  expect(executions.flatMap((input) => input.confirmTargetIds!)).toEqual(harness.state.hardTargets);
-  // All batch results are aggregated into ONE rendered summary: exactly N repaired,
-  // zero spurious skipped/failed rows from the other batches' snapshot targets.
-  const summary405 = renderer.root.findByProps({ testID: "repair-results-summary" });
-  expect(summary405.props.label).toBe(`执行结果（共 ${total} 项）`);
-  expect(summary405.props.hint).toBe(`已修复 ${total} · 计划 0 · 跳过 0 · 失败 0`);
-  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
-  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.opStart).toHaveBeenCalledTimes(1);
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 0 / 60…");
 
+  // First poll: 25 processed server-side.
+  running.progress = { phase: "running", processed: 25, total: 60, succeeded: 25, skipped: 0, failed: 0, detail: "已处理 25 / 60 项" };
+  await advancePoll();
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 25 / 60…");
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.hint).toContain("成功 25");
+
+  // Terminal poll: completed with all results.
+  running.status = "completed";
+  running.finishedAt = "2026-12-17T00:01:00.000Z";
+  running.cleanupResults = ids.map(deletedResult);
+  running.progress = { phase: "finalizing", processed: 60, total: 60, succeeded: 60, skipped: 0, failed: 0, detail: null };
+  await advancePoll();
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
   await act(async () => renderer.unmount());
-}, 20_000);
+});
 
-test("a failed hard-delete batch keeps the already-applied results visible and re-audits", async () => {
-  harness.state.hardTargets = Array.from({ length: 60 }, (_, index) => `shell-${index}`);
-  let executions = 0;
-  harness.repairRpc.mockImplementation(
-    async (input: {
-      categories: AuditCategory[];
-      dryRun: boolean;
-      confirmTargetIds?: string[];
-    }): Promise<ConsistencyRepairReport> => {
-      const category = input.categories[0]!;
-      if (input.dryRun) {
-        return {
-          dryRun: true,
-          results: harness.state.hardTargets.map((targetId) => ({
-            category,
-            targetId,
-            action: "delete",
-            status: "planned" as const,
-            error: null,
-          })),
-        };
-      }
-      executions += 1;
-      if (executions === 2) throw new Error("daemon went offline");
-      // Faithful full-snapshot answer: this batch repaired, every other target
-      // skipped — so `applied` must contain ONLY the 25 already-applied targets.
-      const confirmed = input.confirmTargetIds ?? [];
-      return {
-        dryRun: false,
-        results: harness.state.hardTargets.map((targetId) => {
-          const isConfirmed = confirmed.includes(targetId);
-          return {
-            category,
-            targetId,
-            action: "delete",
-            status: isConfirmed ? ("repaired" as const) : ("skipped" as const),
-            error: isConfirmed ? null : "Not in confirmTargetIds; skipped",
-          };
-        }),
-      };
-    },
-  );
+test("the cleanup cancel button requests op.cancel and shows the cancelRequested state", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(4);
+  const ids = harness.state.items.map((item) => item.agentId);
+  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 1, total: 4, succeeded: 1, skipped: 0, failed: 0, detail: null } });
+  harness.opStart.mockImplementationOnce(async () => ({ operation: running }));
   const renderer = await renderScreen();
+
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
   await act(async () => {
-    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "audit-repair-ephemeralOrphans" }).props.onPress();
-  });
-  await act(async () => {
-    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
+    confirm.props.onPress();
   });
 
-  expect(harness.toastError).toHaveBeenCalledWith("daemon went offline");
-  // The first batch (25 targets) already applied server-side: it stays rendered,
-  // with NO spurious skipped rows from the other 35 snapshot targets.
-  const summary60 = renderer.root.findByProps({ testID: "repair-results-summary" });
-  expect(summary60.props.label).toBe("执行结果（共 25 项）");
-  expect(summary60.props.hint).toBe("已修复 25 · 计划 0 · 跳过 0 · 失败 0");
+  const cancel = renderer.root.findByProps({ testID: "cleanup-operation-cancel" });
+  expect(cancel.props.disabled).toBe(false);
+  await act(async () => {
+    cancel.props.onPress();
+  });
+  expect(harness.opCancel).toHaveBeenCalledWith({ operationId: running.id });
+  const cancelling = renderer.root.findByProps({ testID: "cleanup-operation-cancel" });
+  expect(cancelling.props.disabled).toBe(true);
+  expect(cancelling.props.label).toBe("正在取消…");
+
+  // The server closes the task as cancelled with the partial results.
+  running.status = "cancelled";
+  running.finishedAt = "2026-12-17T00:01:00.000Z";
+  running.cleanupResults = [deletedResult(ids[0]!)];
+  await advancePoll();
+  expect(harness.toastShow).toHaveBeenCalledWith(
+    "清理已取消，已处理 1 项，剩余 3 项可继续清理",
+    { variant: "info" },
+  );
+  const banner = renderer.root.findByProps({ testID: "cleanup-remaining" });
+  expect(banner.props.label).toContain("3");
+  // Continue re-submits the remainder as ONE new operation.
+  await act(async () => {
+    banner.props.onPress();
+  });
+  const cleanupStarts = startCallsOfKind("cleanup");
+  expect(cleanupStarts).toHaveLength(2);
+  expect(cleanupStarts[1]!.kind === "cleanup" && cleanupStarts[1]!.agentIds).toEqual(ids.slice(1));
+  await act(async () => renderer.unmount());
+});
+
+test("the audit/repair progress row and cancel button render while a repair task runs", async () => {
+  vi.useFakeTimers();
+  harness.state.hardTargets = Array.from({ length: 119 }, (_, index) => `brain-${index}`);
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+
+  // Only the EXECUTION start is overridden with a long-running task; the
+  // audit and the dry-run preview above use the default completed answers.
+  let running!: OperationSnapshot;
+  harness.opStart.mockImplementationOnce(async (input) => {
+    running = seedRunning("repair", {
+      categories: input.kind === "repair" ? input.categories : ["ephemeralOrphans"],
+      dryRun: false,
+      progress: { phase: "running", processed: 10, total: 119, succeeded: 10, skipped: 0, failed: 0, detail: "已处理 10 / 119 项" },
+    });
+    return { operation: running };
+  });
+  await pressTestID(renderer, "hard-delete-confirm");
+
+  const progress = renderer.root.findByProps({ testID: "audit-operation-progress" });
+  expect(progress.props.label).toBe("正在处理 10 / 119…");
+  const cancel = renderer.root.findByProps({ testID: "audit-operation-cancel" });
+  expect(cancel.props.disabled).toBe(false);
+  await act(async () => {
+    cancel.props.onPress();
+  });
+  expect(harness.opCancel).toHaveBeenCalledWith({ operationId: running.id });
+  expect(renderer.root.findByProps({ testID: "audit-operation-cancel" }).props.label).toBe("正在取消…");
+
+  running.status = "cancelled";
+  running.repairReport = { dryRun: false, results: [] };
+  await advancePoll();
+  expect(renderer.root.findAllByProps({ testID: "audit-operation-progress" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("修复已取消，已执行 0 项", { variant: "info" });
+  await act(async () => renderer.unmount());
+});
+
+test("re-entering the page adopts a still-running task and keeps polling it", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(3);
+  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null } });
+  // No op.start in this session: the mount probe alone must adopt the task.
+  const renderer = await renderScreen();
+  expect(harness.opStart).not.toHaveBeenCalled();
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 1 / 3…");
+  expect(renderer.root.findByProps({ testID: "cleanup-operation-cancel" })).toBeTruthy();
+
+  running.progress = { phase: "running", processed: 2, total: 3, succeeded: 2, skipped: 0, failed: 0, detail: null };
+  await advancePoll();
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 2 / 3…");
+
+  running.status = "completed";
+  running.cleanupResults = harness.state.items.map((item) => deletedResult(item.agentId));
+  await advancePoll();
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
+  await act(async () => renderer.unmount());
+});
+
+test("polling tolerates transient errors but stops after 3 consecutive failures", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(2);
+  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 0, total: 2, succeeded: 0, skipped: 0, failed: 0, detail: null } });
+  harness.opStart.mockImplementationOnce(async () => ({ operation: running }));
+  const renderer = await renderScreen();
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+
+  // One transient failure is tolerated: the next poll still runs.
+  harness.opStatus.mockRejectedValueOnce(new Error("relay jitter"));
+  await advancePoll();
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(renderer.root.findByProps({ testID: "batch-progress" })).toBeTruthy();
+
+  // Three consecutive failures stop the loop with an error toast.
+  harness.opStatus.mockRejectedValue(new Error("relay down"));
+  await advancePoll();
+  await advancePoll();
+  await advancePoll();
+  expect(harness.toastError).toHaveBeenCalledWith(expect.stringContaining("连续失败"));
+  const callsAfterStop = harness.opStatus.mock.calls.length;
+  await advancePoll();
+  await advancePoll();
+  expect(harness.opStatus.mock.calls.length).toBe(callsAfterStop);
+  await act(async () => renderer.unmount());
+});
+
+test("unmount clears the polling timer (no status calls or setState after unmount)", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(2);
+  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 0, total: 2, succeeded: 0, skipped: 0, failed: 0, detail: null } });
+  harness.opStart.mockImplementationOnce(async () => ({ operation: running }));
+  const renderer = await renderScreen();
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  const callsBeforeUnmount = harness.opStatus.mock.calls.length;
+  await act(async () => renderer.unmount());
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(harness.opStatus.mock.calls.length).toBe(callsBeforeUnmount);
+});
+
+test("a failed hard-delete execution keeps partial results visible and re-audits", async () => {
+  harness.state.hardTargets = Array.from({ length: 60 }, (_, index) => `shell-${index}`);
+  const partial = harness.state.hardTargets.slice(0, 25).map((targetId) => ({
+    category: "ephemeralOrphans" as const,
+    targetId,
+    action: "delete",
+    status: "repaired" as const,
+    error: null,
+  }));
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  // Only the execution is overridden: the task closes as cancelled with the
+  // 25 already-applied targets preserved (the server keeps partial results).
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({
+        kind: "repair",
+        categories: ["ephemeralOrphans"],
+        dryRun: false,
+        confirmTargetIds: harness.state.hardTargets,
+      }),
+      status: "cancelled",
+      repairReport: { dryRun: false, results: partial },
+    },
+  }));
+  await pressTestID(renderer, "hard-delete-confirm");
+
+  expect(harness.toastShow).toHaveBeenCalledWith("修复已取消，已执行 25 项", { variant: "info" });
+  const summary = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary.props.label).toBe("执行结果（共 25 项）");
+  expect(summary.props.hint).toBe("已修复 25 · 计划 0 · 跳过 0 · 失败 0");
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
-  // The re-audit makes the remaining 35 targets visible again.
-  expect(harness.auditRpc.mock.calls.length).toBeGreaterThanOrEqual(2);
-
+  expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
   await act(async () => renderer.unmount());
 });

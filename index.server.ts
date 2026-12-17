@@ -2,10 +2,13 @@ import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 import {
+  cancelOperationRpc,
   cleanupArchivedSessions,
   consistencyAuditRpc,
   consistencyRepairRpc,
+  getOperationStatusRpc,
   listArchivedSessions,
+  startOperationRpc,
   type CleanupResult,
 } from "./shared/contracts";
 import { runConsistencyAudit, runConsistencyRepair } from "./server/audit/reconciler";
@@ -13,6 +16,7 @@ import {
   appendDeletionAuditEntry,
   type DeletionAuditStatus,
 } from "./server/audit/audit-log";
+import { createOperationManager } from "./server/operation-manager";
 import { createPaseoGateway } from "./server/paseo/gateway";
 import { createProviderLaunchResolver } from "./server/provider-launch";
 import { createArchiveGuard } from "./server/safety/archive-guard";
@@ -36,6 +40,35 @@ function cleanupAuditStatus(status: CleanupResult["status"]): DeletionAuditStatu
       return "skipped";
     default:
       return "failed";
+  }
+}
+
+/**
+ * Fix-ASC-Timeout: the ONE shared "append one audit-log.jsonl line for a
+ * cleanup result" helper (DRY). Both the synchronous cleanup RPC and the
+ * OperationManager background cleanup call it per item the moment the item
+ * settles, so a mid-run cancel/crash/restart never loses an executed record.
+ * Provider/native ids were pre-extracted BEFORE deletion and travel with the
+ * result, so the audit never records nulls for a successfully deleted session.
+ * A failed append is logged, never thrown into the deletion loop.
+ */
+async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
+  try {
+    await appendDeletionAuditEntry(
+      {
+        timestamp: new Date().toISOString(),
+        source: "cleanup_rpc",
+        category: "archivedSessions",
+        targetId: result.agentId,
+        provider: result.provider,
+        nativeSessionId: result.nativeSessionId,
+        status: cleanupAuditStatus(result.status),
+        error: result.error,
+      },
+      {},
+    );
+  } catch (error) {
+    console.warn("[archived-session-cleanup] audit log write failed", error);
   }
 }
 
@@ -114,6 +147,37 @@ export default function contribute(server: PluginServerContext) {
       console.warn("[archived-session-cleanup] gateway observation error", error),
   });
 
+  // Fix-ASC-Timeout: the single-flight background task manager. The factories
+  // mirror the synchronous handlers' wiring exactly (same gateway, guarded
+  // archiving, config-backed launch resolution, observer suppression and the
+  // shared per-item audit writer). `context.paseo` is the plugin-level
+  // singleton that stays alive after the fast op.start RPC returns, so the
+  // background executor keeps a valid API until plugin unload.
+  const operationManager = createOperationManager({
+    createAuditDependencies: ({ paseo, signal, onProgress }) => ({
+      paseo,
+      gateway,
+      pendingStore,
+      env: process.env,
+      signal,
+      onProgress,
+      archiveAgent: (agentId, prefetchedAgents) =>
+        guard.archiveAgentSafely({ paseo, gateway, agentId, prefetchedAgents }),
+      launchResolver: createProviderLaunchResolver({ paseo }),
+    }),
+    createCleanupDependencies: ({ paseo, signal, onProgress }) => ({
+      paseo,
+      gateway,
+      signal,
+      onProgress,
+      onResult: appendCleanupResultAudit,
+      suppressAgentDeletion: (agentId) => observer.suppressAgentDeletion(agentId),
+      unsuppressAgentDeletion: (agentId) => observer.unsuppressAgentDeletion(agentId),
+      launchResolver: createProviderLaunchResolver({ paseo }),
+      env: process.env,
+    }),
+  });
+
   server.handle(listArchivedSessions, async (_input, context) => ({
     items: await listArchivedSessionsService(context.paseo, gateway),
   }));
@@ -122,6 +186,10 @@ export default function contribute(server: PluginServerContext) {
     const { results, truncated, remainingIds } = await cleanupArchivedSessionsService(agentIds, {
       paseo: context.paseo,
       gateway,
+      // Fix-ASC-Timeout: per-item immediate audit through the shared helper
+      // (the former end-of-RPC loop is gone; a host timeout mid-batch can no
+      // longer lose the already-executed records).
+      onResult: appendCleanupResultAudit,
       // Registered before gateway.deleteAgent so the observer never enqueues
       // a residual for this plugin's own confirmed cleanup; rolled back if the
       // delete fails so a later genuine external deletion is not swallowed.
@@ -131,26 +199,6 @@ export default function contribute(server: PluginServerContext) {
       // (one config read per RPC), fail-closed on config failures.
       launchResolver: createProviderLaunchResolver({ paseo: context.paseo }),
     });
-    // Every cleanup result lands in the persistent audit log. Provider and
-    // native id were pre-extracted BEFORE deletion and travel with the result,
-    // so the audit never records nulls for a successfully deleted session.
-    for (const result of results) {
-      await appendDeletionAuditEntry(
-        {
-          timestamp: new Date().toISOString(),
-          source: "cleanup_rpc",
-          category: "archivedSessions",
-          targetId: result.agentId,
-          provider: result.provider,
-          nativeSessionId: result.nativeSessionId,
-          status: cleanupAuditStatus(result.status),
-          error: result.error,
-        },
-        {},
-      ).catch((error) =>
-        console.warn("[archived-session-cleanup] audit log write failed", error),
-      );
-    }
     // A2-4.2: truncated/remainingIds travel with the completed part so the
     // client can queue the never-started ids for a user-visible continue.
     return { results, truncated, remainingIds };
@@ -181,6 +229,22 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
+  // Fix-ASC-Timeout: the three <50ms fast-return operation RPCs. The long work
+  // runs in the plugin server's background task, not inside the host's 30s
+  // RPC window; the client polls op.status and cooperatively cancels via
+  // op.cancel.
+  server.handle(startOperationRpc, async (input, context) => ({
+    operation: operationManager.start(input, context.paseo),
+  }));
+
+  server.handle(getOperationStatusRpc, async ({ operationId }) => ({
+    operation: operationManager.status(operationId),
+  }));
+
+  server.handle(cancelOperationRpc, async ({ operationId }) => ({
+    operation: operationManager.cancel(operationId),
+  }));
+
   return async () => {
     stopObservation();
     for (const remove of hookRemovers) {
@@ -193,6 +257,9 @@ export default function contribute(server: PluginServerContext) {
     // A2-4.3: cancel every pending reclaim debounce timer BEFORE the gateway
     // goes away, so no late cross-host RPC can fire against a disposed gateway.
     reclaimer.dispose();
+    // Fix-ASC-Timeout: abort + await any in-flight background task BEFORE the
+    // gateway is disposed, so no executor keeps deleting against a dead client.
+    await operationManager.dispose();
     await gateway.dispose();
   };
 }

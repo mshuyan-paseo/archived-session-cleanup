@@ -11,15 +11,18 @@
  * react-native here (ADOPTION §4): the aliases provide the doubles, and stub
  * data is validated by the repo's real zod schemas.
  *
- * Coverage (client/cleanup-screen.tsx): loading / empty / full / error /
- * repair-results collapse+expand / busy-disabled (cleanup + hard-delete) /
- * compact / budget-truncation remainder. The settings-screen registration and
- * the settings-container render path are covered by
- * settings-entry.structure.test.tsx.
+ * Fix-ASC-Timeout: the screen drives server-side background operations
+ * (op.start/op.status/op.cancel). Terminal-on-start snapshots exercise the
+ * result-application structure without timers; running snapshots + fake timers
+ * exercise the live progress card, the cancel buttons and the busy-disabled
+ * states. Coverage: loading / empty / full / error / repair-results
+ * collapse+expand / busy-disabled (cleanup + hard-delete) / compact /
+ * cancel-remainder / brain-orphan warning. The settings-screen registration and
+ * the settings-container render path are covered by settings-entry.structure.test.tsx.
  */
 import { act } from "react-test-renderer";
 import { createElement as h } from "react";
-import { beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import {
   assertCleanStructure,
@@ -29,10 +32,9 @@ import {
 import { harness, resetHarness } from "../../scripts/ui-structure/harness-state";
 import { ArchivedCleanupScreen } from "../../client/cleanup-screen";
 import {
-  cleanupArchivedSessions,
-  consistencyAuditRpc,
-  consistencyRepairRpc,
   listArchivedSessions,
+  operationSnapshotSchema,
+  type OperationSnapshot,
 } from "../../shared/contracts";
 
 const theme = {
@@ -77,7 +79,7 @@ function stubList(count: number) {
     });
 }
 
-const auditReport = consistencyAuditRpc.output.parse({
+const auditReport = {
   generatedAt: "2026-12-11T00:00:00.000Z",
   counts: {
     orphanWorkspaceAgents: 2,
@@ -98,10 +100,10 @@ const auditReport = consistencyAuditRpc.output.parse({
   ephemeralOrphans: [],
   uncleanedNativeResiduals: [],
   warnings: ["provider scan warning"],
-});
+};
 
 /** 2 failed + 8 planned: collapsed shows 7 rows, expanded shows all 10. */
-const repairPreview = consistencyRepairRpc.output.parse({
+const repairPreview = {
   dryRun: true,
   results: [
     ...Array.from({ length: 8 }, (_, index) => ({
@@ -119,15 +121,87 @@ const repairPreview = consistencyRepairRpc.output.parse({
       error: `boom-${index}`,
     })),
   ],
-});
+};
+
+let opSeq = 0;
+function snapshotFor(input: any, overrides: Record<string, unknown> = {}): OperationSnapshot {
+  opSeq += 1;
+  const kind = input.kind;
+  return operationSnapshotSchema.parse({
+    id: `op-structure-${opSeq}`,
+    kind,
+    status: "completed",
+    startedAt: "2026-12-17T00:00:00.000Z",
+    finishedAt: "2026-12-17T00:00:01.000Z",
+    cancelRequested: false,
+    progress: { phase: "finalizing", processed: 0, total: 0, succeeded: 0, skipped: 0, failed: 0, detail: null },
+    error: null,
+    ...(kind === "repair" ? { categories: input.categories, dryRun: input.dryRun ?? true } : {}),
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+    ...overrides,
+  });
+}
+
+function deletedResult(agentId: string) {
+  return {
+    agentId,
+    status: "deleted",
+    providerDeleted: true,
+    paseoDeleted: true,
+    error: null,
+    provider: "codex",
+    nativeSessionId: `native-${agentId}`,
+  };
+}
+
+/** Default: every operation completes immediately with a faithful report. */
+function stubTerminalOperations() {
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind === "audit") return { operation: snapshotFor(input, { auditReport }) };
+    if (input.kind === "repair") {
+      if (input.dryRun === false) {
+        const confirmed = new Set(input.confirmTargetIds ?? []);
+        return {
+          operation: snapshotFor(input, {
+            repairReport: {
+              dryRun: false,
+              results: (input.categories ?? []).flatMap((category: string) =>
+                category === "ephemeralOrphans" || category === "uncleanedNativeResiduals"
+                  ? [...confirmed].map((targetId) => ({
+                      category,
+                      targetId,
+                      action: "delete",
+                      status: "repaired",
+                      error: null,
+                    }))
+                  : [
+                      {
+                        category,
+                        targetId: "orphan-1",
+                        action: "归档所属工作区已归档或缺失的会话",
+                        status: "repaired",
+                        error: null,
+                      },
+                    ],
+              ),
+            },
+          }),
+        };
+      }
+      return { operation: snapshotFor(input, { repairReport: repairPreview }) };
+    }
+    return {
+      operation: snapshotFor(input, { cleanupResults: input.agentIds.map(deletedResult) }),
+    };
+  };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: null });
+  harness.rpcImpls["archived-cleanup.op.cancel"] = async () => ({ operation: null });
+}
 
 type Renderer = Awaited<ReturnType<typeof renderStructure>>;
 
-/**
- * Row doubles are forwardRef components: findAllByProps matches BOTH the
- * component instance and its rendered host node. Count/locate on host nodes
- * only (typeof node.type === "string") — the same tree toJSON() exposes.
- */
 function hostAll(renderer: Renderer, predicate: (props: any) => boolean) {
   return renderer.root.findAll((node) => typeof node.type === "string" && predicate(node.props));
 }
@@ -144,11 +218,15 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+async function advancePoll(ms = 500) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
 beforeEach(() => {
   resetHarness();
-  // v3-r2: the standard PaseoApi mock never fabricates protocol wire list
-  // results — inject the full result (including the subscription handle) that
-  // the screen's observation effect consumes (ADOPTION §6 injection surface).
+  opSeq = 0;
   harness.paseoListResults.agents = {
     requestId: "req-structure",
     subscriptionId: "sub-structure",
@@ -156,6 +234,11 @@ beforeEach(() => {
     pageInfo: { prevCursor: null, hasMore: false, nextCursor: null },
     subscription: { release: async () => {}, subscribe: () => {} },
   };
+  stubTerminalOperations();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 test("loading: structure clean while the list RPC is pending", async () => {
@@ -183,13 +266,10 @@ test("empty: structure clean with no archived sessions", async () => {
 
 test("full data: audit, warnings and repair preview collapse/expand stay structure clean", async () => {
   stubList(3);
-  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
-  harness.rpcImpls["archived-cleanup.repair"] = async () => repairPreview;
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   assertCleanStructure(renderer.toJSON());
   expect(hostAll(renderer, (props) => props.testID === "audit-empty")).toHaveLength(1);
 
-  // Run the audit: category rows + warnings card render.
   await act(async () => {
     renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
@@ -197,7 +277,6 @@ test("full data: audit, warnings and repair preview collapse/expand stay structu
   expect(renderer.root.findByProps({ testID: "audit-count-orphanWorkspaceAgents" }).props.label).toContain("(2)");
   expect(hostAll(renderer, (props) => props.testID === "audit-warnings")).toHaveLength(1);
 
-  // Dry-run preview: collapsed repair results (2 failed + first 5 = 7 rows).
   await act(async () => {
     renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.onPress();
   });
@@ -205,14 +284,12 @@ test("full data: audit, warnings and repair preview collapse/expand stay structu
   expect(renderer.root.findByProps({ testID: "repair-results-summary" }).props.label).toContain("10");
   expect(detailRowCount(renderer)).toBe(7);
 
-  // Expand the collapsible area: all 10 rows.
   await act(async () => {
     renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
   });
   assertCleanStructure(renderer.toJSON());
   expect(detailRowCount(renderer)).toBe(10);
 
-  // Collapse again: back to 7 rows.
   await act(async () => {
     renderer.root.findByProps({ testID: "repair-results-toggle" }).props.onPress();
   });
@@ -229,7 +306,7 @@ test("error: list and audit RPC failures keep structure clean", async () => {
   assertCleanStructure(renderer.toJSON());
   expect(harness.toastCalls.some((call) => call.kind === "error" && call.message === "daemon offline")).toBe(true);
 
-  harness.rpcImpls["archived-cleanup.audit"] = async () => {
+  harness.rpcImpls["archived-cleanup.op.start"] = async () => {
     throw new Error("audit rpc down");
   };
   await act(async () => {
@@ -241,9 +318,23 @@ test("error: list and audit RPC failures keep structure clean", async () => {
 });
 
 test("busy/disabled: cleanup in flight keeps structure clean and controls disabled", async () => {
+  vi.useFakeTimers();
   stubList(2);
-  const gate = deferred<any>();
-  harness.rpcImpls["archived-cleanup.cleanup"] = () => gate.promise;
+  const running = operationSnapshotSchema.parse({
+    id: "op-cleanup-running",
+    kind: "cleanup",
+    status: "running",
+    startedAt: "2026-12-17T00:00:00.000Z",
+    finishedAt: null,
+    cancelRequested: false,
+    progress: { phase: "running", processed: 0, total: 2, succeeded: 0, skipped: 0, failed: 0, detail: null },
+    error: null,
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+  });
+  harness.rpcImpls["archived-cleanup.op.start"] = async () => ({ operation: running });
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: running });
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
 
   await act(async () => {
@@ -256,52 +347,59 @@ test("busy/disabled: cleanup in flight keeps structure clean and controls disabl
     renderer.root.findByProps({ label: "确认批量删除" }).props.onPress();
   });
 
-  // Busy: progress card rendered, structure clean, header controls disabled.
   assertCleanStructure(renderer.toJSON());
   expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toContain("正在清理");
+  expect(hostAll(renderer, (props) => props.testID === "cleanup-operation-cancel")).toHaveLength(1);
   expect(renderer.root.findByProps({ accessibilityLabel: "永久删除已选会话" }).props.disabled).toBe(true);
   expect(renderer.root.findByProps({ accessibilityLabel: "刷新已归档会话" }).props.disabled).toBe(true);
   expect(renderer.root.findByProps({ accessibilityLabel: "选择 Title 0 以清理" }).props.disabled).toBe(true);
 
-  await act(async () => {
-    gate.resolve(
-      cleanupArchivedSessions.output.parse({
-        results: ["agent-0", "agent-1"].map((agentId) => ({
-          agentId,
-          status: "deleted",
-          providerDeleted: true,
-          paseoDeleted: true,
-          error: null,
-          provider: "codex",
-          nativeSessionId: `native-${agentId}`,
-        })),
-        truncated: false,
-        remainingIds: [],
-      }),
-    );
-  });
+  // Terminal poll: completed → progress card removed, structure clean.
+  const completed = { ...running, status: "completed" as const, finishedAt: "2026-12-17T00:01:00.000Z", cleanupResults: ["agent-0", "agent-1"].map(deletedResult) };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: completed });
+  await advancePoll();
   assertCleanStructure(renderer.toJSON());
   expect(hostAll(renderer, (props) => props.testID === "batch-progress")).toHaveLength(0);
   await unmountStructure(renderer);
 });
 
 test("hard-delete confirmation: pending execution disables cancel, structure stays clean", async () => {
+  vi.useFakeTimers();
   stubList(1);
-  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
-  const execution = deferred<any>();
+  const running = operationSnapshotSchema.parse({
+    id: "op-repair-running",
+    kind: "repair",
+    status: "running",
+    startedAt: "2026-12-17T00:00:00.000Z",
+    finishedAt: null,
+    cancelRequested: false,
+    progress: { phase: "running", processed: 0, total: 1, succeeded: 0, skipped: 0, failed: 0, detail: null },
+    error: null,
+    categories: ["ephemeralOrphans"],
+    dryRun: false,
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+  });
   let repairCalls = 0;
-  harness.rpcImpls["archived-cleanup.repair"] = async () => {
-    repairCalls += 1;
-    if (repairCalls === 1) {
-      return consistencyRepairRpc.output.parse({
-        dryRun: true,
-        results: [
-          { category: "ephemeralOrphans", targetId: "shell-1", action: "delete", status: "planned", error: null },
-        ],
-      });
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind === "repair" && input.dryRun === false) {
+      repairCalls += 1;
+      return { operation: running };
     }
-    return execution.promise;
+    if (input.kind === "repair") {
+      return {
+        operation: snapshotFor(input, {
+          repairReport: {
+            dryRun: true,
+            results: [{ category: "ephemeralOrphans", targetId: "shell-1", action: "delete", status: "planned", error: null }],
+          },
+        }),
+      };
+    }
+    return { operation: snapshotFor(input, { auditReport }) };
   };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: running });
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   await act(async () => {
     renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
@@ -312,64 +410,42 @@ test("hard-delete confirmation: pending execution disables cancel, structure sta
   assertCleanStructure(renderer.toJSON());
   expect(hostAll(renderer, (props) => props.testID === "hard-delete-confirm")).toHaveLength(1);
 
-  // Confirm: execution pending → cancel disabled, structure clean.
   await act(async () => {
     renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
   });
   assertCleanStructure(renderer.toJSON());
+  expect(repairCalls).toBe(1);
   expect(renderer.root.findByProps({ testID: "hard-delete-cancel" }).props.disabled).toBe(true);
+  expect(hostAll(renderer, (props) => props.testID === "audit-operation-progress")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "audit-operation-cancel")).toHaveLength(1);
 
-  await act(async () => {
-    execution.resolve(
-      consistencyRepairRpc.output.parse({
-        dryRun: false,
-        results: [
-          { category: "ephemeralOrphans", targetId: "shell-1", action: "delete", status: "repaired", error: null },
-        ],
-      }),
-    );
-  });
+  const completed = {
+    ...running,
+    status: "completed" as const,
+    finishedAt: "2026-12-17T00:01:00.000Z",
+    repairReport: { dryRun: false, results: [{ category: "ephemeralOrphans", targetId: "shell-1", action: "delete", status: "repaired", error: null }] },
+  };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: completed });
+  await advancePoll();
   assertCleanStructure(renderer.toJSON());
   await unmountStructure(renderer);
 });
 
-test("budget truncation: remainder banner and continuation stay structure clean", async () => {
+test("cancel remainder: banner and continuation stay structure clean", async () => {
   stubList(2);
   let cleanupCalls = 0;
-  harness.rpcImpls["archived-cleanup.cleanup"] = async () => {
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind !== "cleanup") return { operation: snapshotFor(input, { auditReport }) };
     cleanupCalls += 1;
     if (cleanupCalls === 1) {
-      return cleanupArchivedSessions.output.parse({
-        results: [
-          {
-            agentId: "agent-0",
-            status: "deleted",
-            providerDeleted: true,
-            paseoDeleted: true,
-            error: null,
-            provider: "codex",
-            nativeSessionId: "native-agent-0",
-          },
-        ],
-        truncated: true,
-        remainingIds: ["agent-1"],
-      });
+      return {
+        operation: snapshotFor(input, {
+          status: "cancelled",
+          cleanupResults: [deletedResult("agent-0")],
+        }),
+      };
     }
-    return cleanupArchivedSessions.output.parse({
-      results: [
-        {
-          agentId: "agent-1",
-          status: "deleted",
-          providerDeleted: true,
-          paseoDeleted: true,
-          error: null,
-          provider: "codex",
-          nativeSessionId: "native-agent-1",
-        },
-      ],
-      truncated: false,
-      remainingIds: [],
-    });
+    return { operation: snapshotFor(input, { cleanupResults: input.agentIds.map(deletedResult) }) };
   };
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   await act(async () => {
@@ -393,9 +469,9 @@ test("budget truncation: remainder banner and continuation stay structure clean"
   await unmountStructure(renderer);
 });
 
-test("per-session delete confirmation: structure clean while confirming and after a rejected cleanup RPC", async () => {
+test("per-session delete confirmation: structure clean while confirming and after a rejected operation", async () => {
   stubList(2);
-  harness.rpcImpls["archived-cleanup.cleanup"] = async () => {
+  harness.rpcImpls["archived-cleanup.op.start"] = async () => {
     throw new Error("cleanup rpc down");
   };
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
@@ -403,9 +479,7 @@ test("per-session delete confirmation: structure clean while confirming and afte
     renderer.root.findByProps({ accessibilityLabel: "永久删除 Title 0" }).props.onPress();
   });
   assertCleanStructure(renderer.toJSON());
-  expect(
-    hostAll(renderer, (props) => props.label === "确认永久删除"),
-  ).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.label === "确认永久删除")).toHaveLength(1);
   await act(async () => {
     renderer.root.findByProps({ label: "确认永久删除" }).props.onPress();
   });
@@ -416,8 +490,6 @@ test("per-session delete confirmation: structure clean while confirming and afte
 
 test("compact layout: full scenario structure clean on a phone-sized layout", async () => {
   stubList(3);
-  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
-  harness.rpcImpls["archived-cleanup.repair"] = async () => repairPreview;
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps(true)));
   assertCleanStructure(renderer.toJSON());
   await act(async () => {
@@ -442,16 +514,29 @@ test("compact layout: full scenario structure clean on a phone-sized layout", as
  * audit or repair can be triggered mid-cleanup.
  */
 test("busy-disabled: cleanup in flight disables audit dry-run and repair buttons", async () => {
+  vi.useFakeTimers();
   stubList(2);
-  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
-  const gate = deferred<any>();
-  harness.rpcImpls["archived-cleanup.cleanup"] = () => gate.promise;
+  const running = operationSnapshotSchema.parse({
+    id: "op-cleanup-busy",
+    kind: "cleanup",
+    status: "running",
+    startedAt: "2026-12-17T00:00:00.000Z",
+    finishedAt: null,
+    cancelRequested: false,
+    progress: { phase: "running", processed: 0, total: 2, succeeded: 0, skipped: 0, failed: 0, detail: null },
+    error: null,
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+  });
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) =>
+    input.kind === "cleanup" ? { operation: running } : { operation: snapshotFor(input, { auditReport }) };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: running });
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
 
   await act(async () => {
     renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
   });
-  // Before busy: the audit actions are enabled.
   expect(renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.disabled).toBe(false);
   expect(renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.disabled).toBe(false);
 
@@ -471,23 +556,9 @@ test("busy-disabled: cleanup in flight disables audit dry-run and repair buttons
   expect(renderer.root.findByProps({ testID: "audit-dryrun-ephemeralOrphans" }).props.disabled).toBe(true);
   expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(true);
 
-  await act(async () => {
-    gate.resolve(
-      cleanupArchivedSessions.output.parse({
-        results: ["agent-0", "agent-1"].map((agentId) => ({
-          agentId,
-          status: "deleted",
-          providerDeleted: true,
-          paseoDeleted: true,
-          error: null,
-          provider: "codex",
-          nativeSessionId: `native-${agentId}`,
-        })),
-        truncated: false,
-        remainingIds: [],
-      }),
-    );
-  });
+  const completed = { ...running, status: "completed" as const, finishedAt: "2026-12-17T00:01:00.000Z", cleanupResults: ["agent-0", "agent-1"].map(deletedResult) };
+  harness.rpcImpls["archived-cleanup.op.status"] = async () => ({ operation: completed });
+  await advancePoll();
   assertCleanStructure(renderer.toJSON());
   expect(renderer.root.findByProps({ testID: "audit-dryrun-orphanWorkspaceAgents" }).props.disabled).toBe(false);
   expect(renderer.root.findByProps({ testID: "audit-repair-orphanWorkspaceAgents" }).props.disabled).toBe(false);
@@ -501,7 +572,7 @@ test("busy-disabled: cleanup in flight disables audit dry-run and repair buttons
  */
 test("brain-orphan warning: hard confirmation and results carry the user-file warning", async () => {
   stubList(1);
-  const brainAudit = consistencyAuditRpc.output.parse({
+  const brainAudit = {
     ...auditReport,
     counts: { ...auditReport.counts, ephemeralOrphans: 1 },
     ephemeralOrphans: [
@@ -512,27 +583,27 @@ test("brain-orphan warning: hard confirmation and results carry the user-file wa
         detail: "12 files, 4096 bytes, no summary row, stale > 7 days",
       },
     ],
-  });
-  harness.rpcImpls["archived-cleanup.audit"] = async () => brainAudit;
-  const execution = deferred<any>();
-  let repairCalls = 0;
-  harness.rpcImpls["archived-cleanup.repair"] = async () => {
-    repairCalls += 1;
-    if (repairCalls === 1) {
-      return consistencyRepairRpc.output.parse({
-        dryRun: true,
-        results: [
-          {
-            category: "ephemeralOrphans",
-            targetId: "brain-1",
-            action: "删除临时空壳孤儿（brain_orphan）",
-            status: "planned",
-            error: null,
+  };
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind === "audit") return { operation: snapshotFor(input, { auditReport: brainAudit }) };
+    if (input.kind === "repair" && input.dryRun === false) {
+      return {
+        operation: snapshotFor(input, {
+          repairReport: {
+            dryRun: false,
+            results: [{ category: "ephemeralOrphans", targetId: "brain-1", action: "删除临时空壳孤儿（brain_orphan）", status: "repaired", error: null }],
           },
-        ],
-      });
+        }),
+      };
     }
-    return execution.promise;
+    return {
+      operation: snapshotFor(input, {
+        repairReport: {
+          dryRun: true,
+          results: [{ category: "ephemeralOrphans", targetId: "brain-1", action: "删除临时空壳孤儿（brain_orphan）", status: "planned", error: null }],
+        },
+      }),
+    };
   };
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   await act(async () => {
@@ -543,7 +614,6 @@ test("brain-orphan warning: hard confirmation and results carry the user-file wa
   });
   assertCleanStructure(renderer.toJSON());
 
-  // The confirmation card carries the explicit user-file warning.
   const warning = renderer.root.findByProps({ testID: "brain-orphan-warning" });
   expect(warning.props.error).toContain(".user_uploaded/");
   expect(warning.props.error).toContain("scratch/");
@@ -553,23 +623,6 @@ test("brain-orphan warning: hard confirmation and results carry the user-file wa
     renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
   });
   assertCleanStructure(renderer.toJSON());
-  await act(async () => {
-    execution.resolve(
-      consistencyRepairRpc.output.parse({
-        dryRun: false,
-        results: [
-          {
-            category: "ephemeralOrphans",
-            targetId: "brain-1",
-            action: "删除临时空壳孤儿（brain_orphan）",
-            status: "repaired",
-            error: null,
-          },
-        ],
-      }),
-    );
-  });
-  assertCleanStructure(renderer.toJSON());
   // The results card keeps the warning (action text carries the reason).
   expect(hostAll(renderer, (props) => props.testID === "brain-orphan-warning")).toHaveLength(1);
   await unmountStructure(renderer);
@@ -577,20 +630,17 @@ test("brain-orphan warning: hard confirmation and results carry the user-file wa
 
 test("brain-orphan warning: non-brain ephemeral confirmations carry no brain warning", async () => {
   stubList(1);
-  harness.rpcImpls["archived-cleanup.audit"] = async () => auditReport;
-  harness.rpcImpls["archived-cleanup.repair"] = async () =>
-    consistencyRepairRpc.output.parse({
-      dryRun: true,
-      results: [
-        {
-          category: "ephemeralOrphans",
-          targetId: "shell-1",
-          action: "删除临时空壳孤儿（zero_step_conversation）",
-          status: "planned",
-          error: null,
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind === "audit") return { operation: snapshotFor(input, { auditReport }) };
+    return {
+      operation: snapshotFor(input, {
+        repairReport: {
+          dryRun: true,
+          results: [{ category: "ephemeralOrphans", targetId: "shell-1", action: "删除临时空壳孤儿（zero_step_conversation）", status: "planned", error: null }],
         },
-      ],
-    });
+      }),
+    };
+  };
   const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps()));
   await act(async () => {
     renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();

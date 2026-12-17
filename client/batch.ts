@@ -9,6 +9,14 @@
  * construction). A batch failure propagates to the caller's error handling
  * (the daemon already applied earlier batches; the subsequent reload reflects
  * the real state).
+ *
+ * Fix-ASC-Timeout backward-compatibility note: the cleanup screen no longer
+ * uses these helpers — audit/repair/cleanup now go through the server-side
+ * single-flight background operations (op.start/op.status/op.cancel), which
+ * submit the WHOLE selection at once and are not bound by the host's 30s RPC
+ * timeout. The helpers and their unit tests are intentionally kept exported
+ * for any legacy caller of the synchronous cleanup/repair RPCs (whose budgets
+ * converge to 20s); they are not dead code.
  */
 
 import { MAX_BATCH_SIZE } from "../shared/contracts";

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vi
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import { MAX_BATCH_SIZE, type EphemeralOrphanItem } from "../../shared/contracts";
+import { MAX_BATCH_SIZE, type EphemeralOrphanItem, type OperationProgress } from "../../shared/contracts";
 import type { AdapterDependencies, EphemeralScanContext, NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
 import type {
   PaseoAgentRecord,
@@ -19,6 +19,7 @@ import type {
 } from "../state/pending-native-cleanup-store";
 import {
   ARCHIVE_REPAIR_BATCH_LIMIT,
+  DEFAULT_REPAIR_BUDGET_MS,
   isNativeSessionSharedWithLiveAgents,
   REPAIR_BATCH_LIMIT,
   runConsistencyAudit,
@@ -1119,7 +1120,7 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
       ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
     }
     dshDeleteNative.mockImplementationOnce(async () => {
-      clock += 91_000; // the first delete exhausts the 90s budget
+      clock += 91_000; // the first delete exhausts the 20s synchronous budget
       return "deleted" as const;
     });
 
@@ -1334,7 +1335,7 @@ describe("A2-ASC-4: bounded archive repair (batch limit + shared time budget)", 
     let clock = 0;
     pushOrphans(3);
     archiveAgent.mockImplementationOnce(async (agentId: string) => {
-      clock += 91_000; // the first archive exhausts the default 90s budget
+      clock += 91_000; // the first archive exhausts the default 20s budget
       const target = agents.find((agent) => agent.id === agentId);
       if (target) target.archivedAt = "2026-11-07T00:00:00.000Z";
       return { status: "archived" as const };
@@ -1369,7 +1370,7 @@ describe("A2-ASC-4: bounded archive repair (batch limit + shared time budget)", 
     pushOrphans(2);
     ephemeralItems.push({ provider: "dsh", nativeSessionId: "shell-a", reason: "header_only_session", detail: null });
     dshDeleteNative.mockImplementationOnce(async () => {
-      clock += 91_000; // the hard delete exhausts the shared 90s budget
+      clock += 91_000; // the hard delete exhausts the shared 20s budget
       return "deleted" as const;
     });
     const report = await runConsistencyRepair(
@@ -1698,5 +1699,139 @@ describe("CL-F1 unified pre-delete live re-check (hard-delete channels)", () => 
       (call) => (call[0].record.metadata as Record<string, unknown> | null)?.cleanupOrphanReason ?? null,
     );
     expect(markers).toEqual(["brain_orphan", "jetbox_tmp_orphan", null]);
+  });
+});
+
+describe("Fix-ASC-Timeout: 20s synchronous budget + entry timing", () => {
+  test("DEFAULT_REPAIR_BUDGET_MS converges to 20s (the host hard-caps every RPC at 30s)", () => {
+    // Paseo 0.21.5 plugins/runtime.js REQUEST_TIMEOUT_MS = 30_000: the former
+    // 90_000 budget always outlived the host cap; 20s leaves a 10s margin.
+    expect(DEFAULT_REPAIR_BUDGET_MS).toBe(20_000);
+  });
+
+  test("the opening snapshot collection counts against the budget (entry clock)", async () => {
+    let clock = 0;
+    const now = () => new Date(clock);
+    for (const id of ["shell-a", "shell-b", "shell-c"]) {
+      ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
+    }
+    // The entry full-list read ALONE consumes 21s (> the 20s budget). With the
+    // former start-after-snapshot clock this run would have executed all three.
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      clock += 21_000;
+      return agents;
+    });
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b", "shell-c"] },
+      { ...deps, now },
+    );
+
+    // The first target is never starved; the rest stop with the budget hint.
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["shell-a", "repaired"],
+      ["shell-b", "skipped"],
+      ["shell-c", "skipped"],
+    ]);
+    expect(report.results[1]!.error).toMatch(/budget exhausted/);
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Fix-ASC-Timeout: category-scoped snapshot collection", () => {
+  test("repairing ephemeralOrphans skips workspace resolution, cross-host collection and the queue load", async () => {
+    const collectCrossHostChildren = vi.fn(async () => ({ items: [], warnings: [] }));
+    ephemeralItems.push({ provider: "dsh", nativeSessionId: "shell-a", reason: "header_only_session", detail: null });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
+      { ...deps, collectCrossHostChildren },
+    );
+    expect(report.results[0]).toMatchObject({ targetId: "shell-a", status: "repaired" });
+    expect(gateway.resolveWorkspaceStatuses).not.toHaveBeenCalled();
+    expect(collectCrossHostChildren).not.toHaveBeenCalled();
+    expect(pendingStore.load).not.toHaveBeenCalled();
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
+  });
+
+  test("repairing orphanWorkspaceAgents keeps membership resolution but skips the other scans", async () => {
+    agents.push(record("orphan-1", { workspaceId: "ws-archived" }));
+    const collectCrossHostChildren = vi.fn(async () => ({ items: [], warnings: [] }));
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      { ...deps, collectCrossHostChildren },
+    );
+    expect(report.results[0]).toMatchObject({ targetId: "orphan-1", status: "repaired" });
+    expect(gateway.resolveWorkspaceStatuses).toHaveBeenCalledTimes(1);
+    expect(collectCrossHostChildren).not.toHaveBeenCalled();
+    expect(pendingStore.load).not.toHaveBeenCalled();
+  });
+
+  test("the full audit still scans every category (no scoping)", async () => {
+    const collectCrossHostChildren = vi.fn(async () => ({ items: [], warnings: [] }));
+    await runConsistencyAudit({ ...deps, collectCrossHostChildren });
+    expect(gateway.resolveWorkspaceStatuses).toHaveBeenCalledTimes(1);
+    expect(collectCrossHostChildren).toHaveBeenCalledTimes(1);
+    expect(pendingStore.load).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Fix-ASC-Timeout: cooperative cancellation + live progress", () => {
+  test("an aborted signal stops before the next target and keeps the partial results", async () => {
+    const controller = new AbortController();
+    for (const id of ["shell-a", "shell-b", "shell-c"]) {
+      ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
+    }
+    // The first delete finishes cleanly (including its audit write), then the
+    // loop observes the abort before starting the second target.
+    dshDeleteNative.mockImplementation(async () => {
+      controller.abort();
+      return "deleted" as const;
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b", "shell-c"] },
+      { ...deps, signal: controller.signal },
+    );
+    expect(report.results.map((result) => [result.targetId, result.status])).toEqual([
+      ["shell-a", "repaired"],
+    ]);
+    expect(dshDeleteNative).toHaveBeenCalledTimes(1);
+    const entries = await readAuditEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ targetId: "shell-a", status: "deleted" });
+  });
+
+  test("a signal aborted before the run executes nothing against the partial snapshot", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    ephemeralItems.push({ provider: "dsh", nativeSessionId: "shell-a", reason: "header_only_session", detail: null });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a"] },
+      { ...deps, signal: controller.signal },
+    );
+    expect(report.results).toEqual([]);
+    expect(dshDeleteNative).not.toHaveBeenCalled();
+    expect(await readAuditEntries()).toEqual([]);
+  });
+
+  test("onProgress reports scanning → running(total=confirmed) → per-item → finalizing", async () => {
+    const updates: Array<Partial<OperationProgress>> = [];
+    for (const id of ["shell-a", "shell-b", "shell-c"]) {
+      ephemeralItems.push({ provider: "dsh", nativeSessionId: id, reason: "header_only_session", detail: null });
+    }
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b"] },
+      { ...deps, onProgress: (update) => updates.push(update) },
+    );
+    expect(updates[0]).toMatchObject({ phase: "scanning" });
+    expect(updates.find((update) => update.phase === "running")).toMatchObject({
+      total: 2,
+      processed: 0,
+    });
+    expect(updates.some((update) => update.processed === 1)).toBe(true);
+    expect(updates.some((update) => update.processed === 2 && update.succeeded === 2)).toBe(true);
+    expect(updates.at(-1)).toMatchObject({ phase: "finalizing" });
+    // The full-snapshot answer is unchanged: the unconfirmed skip row stays.
+    expect(report.results).toHaveLength(3);
+    expect(report.results[2]).toMatchObject({ targetId: "shell-c", status: "skipped" });
   });
 });

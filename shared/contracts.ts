@@ -221,3 +221,119 @@ export type AuditCounts = z.output<typeof auditCountsSchema>;
 export type ConsistencyAuditReport = z.output<typeof consistencyAuditRpc.output>;
 export type RepairResult = z.output<typeof repairResultSchema>;
 export type ConsistencyRepairReport = z.output<typeof consistencyRepairRpc.output>;
+
+// ---------------------------------------------------------------------------
+// Fix-ASC-Timeout: server-side single-flight background operations.
+//
+// Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS = 30_000) hard-caps
+// every plugin RPC at 30 seconds and never sends a cancellation signal to the
+// plugin, so a long synchronous repair/cleanup call was rejected by the host
+// while the plugin kept deleting in the background. The three RPCs below are
+// all <50ms fast-return: `op.start` validates + registers a background task
+// and returns its snapshot immediately, `op.status` polls progress, and
+// `op.cancel` requests cooperative cancellation. The four legacy RPCs above
+// stay 100% backward compatible (their synchronous budgets converge to 20s).
+// ---------------------------------------------------------------------------
+
+/**
+ * Upper bound of targets submitted to ONE background operation. The client
+ * submits the whole selection at once (no more 25-id client batching); the
+ * server-side task is bounded by this cap plus cooperative cancellation, not
+ * by the host's 30s RPC timeout.
+ */
+export const MAX_OPERATION_TARGETS = 2000;
+
+export const operationKindSchema = z.enum(["audit", "repair", "cleanup"]);
+export const operationStatusSchema = z.enum(["running", "completed", "cancelled", "failed"]);
+export const operationPhaseSchema = z.enum(["scanning", "running", "finalizing"]);
+
+export const operationProgressSchema = z.object({
+  phase: operationPhaseSchema,
+  processed: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative().nullable(),
+  succeeded: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  detail: z.string().nullable(),
+});
+
+export const operationSnapshotSchema = z.object({
+  id: z.string(),
+  kind: operationKindSchema,
+  status: operationStatusSchema,
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  cancelRequested: z.boolean(),
+  progress: operationProgressSchema,
+  error: z.string().nullable(),
+  categories: z.array(auditCategorySchema).optional(),
+  dryRun: z.boolean().optional(),
+  auditReport: consistencyAuditRpc.output.nullable(),
+  repairReport: consistencyRepairRpc.output.nullable(),
+  cleanupResults: z.array(cleanupResultSchema).nullable(),
+});
+
+/**
+ * The repair variant keeps EXACTLY the same irreversible-confirmation gate as
+ * `consistencyRepairRpc.input` (.superRefine): dryRun:false with an
+ * irreversible category requires a non-empty confirmTargetIds list.
+ */
+const operationRepairInputSchema = z
+  .object({
+    kind: z.literal("repair"),
+    categories: z.array(auditCategorySchema).min(1),
+    dryRun: z.boolean().default(true),
+    confirmTargetIds: z.array(z.string()).max(MAX_OPERATION_TARGETS).optional(),
+  })
+  .superRefine((value, ctx) => {
+    const irreversible =
+      value.categories.includes("ephemeralOrphans") ||
+      value.categories.includes("uncleanedNativeResiduals");
+    if (
+      value.dryRun === false &&
+      irreversible &&
+      (!value.confirmTargetIds || value.confirmTargetIds.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation",
+        path: ["confirmTargetIds"],
+      });
+    }
+  });
+
+export const startOperationRpc = defineRpc({
+  name: "archived-cleanup.op.start",
+  input: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("audit") }),
+    operationRepairInputSchema,
+    z.object({
+      kind: z.literal("cleanup"),
+      agentIds: z.array(z.string()).min(1).max(MAX_OPERATION_TARGETS),
+    }),
+  ]),
+  output: z.object({ operation: operationSnapshotSchema }),
+});
+
+export const getOperationStatusRpc = defineRpc({
+  name: "archived-cleanup.op.status",
+  input: z.object({ operationId: z.string().optional() }),
+  output: z.object({ operation: operationSnapshotSchema.nullable() }),
+});
+
+export const cancelOperationRpc = defineRpc({
+  name: "archived-cleanup.op.cancel",
+  input: z.object({ operationId: z.string().min(1) }),
+  output: z.object({ operation: operationSnapshotSchema.nullable() }),
+});
+
+export type OperationKind = z.output<typeof operationKindSchema>;
+export type OperationStatus = z.output<typeof operationStatusSchema>;
+export type OperationPhase = z.output<typeof operationPhaseSchema>;
+export type OperationProgress = z.output<typeof operationProgressSchema>;
+export type OperationSnapshot = z.output<typeof operationSnapshotSchema>;
+/** Client-side start input (dryRun may be omitted; the schema defaults it). */
+export type OperationStartInput = z.input<typeof startOperationRpc.input>;
+/** Parsed start request as the server handler receives it. */
+export type OperationStartRequest = z.output<typeof startOperationRpc.input>;
