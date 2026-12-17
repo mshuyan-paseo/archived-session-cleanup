@@ -9,6 +9,7 @@ import { assertSafeId } from "../safe-id";
 import { extractNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
+  DshSessionsIndex,
   EphemeralScanContext,
   EphemeralScanResult,
   NativeTarget,
@@ -202,13 +203,18 @@ export function assertSafeDshSessionId(id: unknown): string {
 async function removeSessionDirectories(
   sessionsRoot: string,
   candidates: readonly string[],
+  index?: DshSessionsIndex,
 ): Promise<boolean> {
   let slugs: Dirent[];
-  try {
-    slugs = await readdir(sessionsRoot, { withFileTypes: true });
-  } catch (error) {
-    if (isFileMissing(error)) return false;
-    throw error;
+  if (index) {
+    slugs = [...(await index.listSlugs(sessionsRoot))];
+  } else {
+    try {
+      slugs = await readdir(sessionsRoot, { withFileTypes: true });
+    } catch (error) {
+      if (isFileMissing(error)) return false;
+      throw error;
+    }
   }
   const resolvedRoot = path.resolve(sessionsRoot);
   let realRoot: string | null = null;
@@ -245,11 +251,15 @@ async function removeSessionDirectories(
       continue;
     }
     let entries: Dirent[];
-    try {
-      entries = await readdir(slugDir, { withFileTypes: true });
-    } catch (error) {
-      if (isFileMissing(error)) continue;
-      throw error;
+    if (index) {
+      entries = [...(await index.listSessionEntries(slugDir))];
+    } else {
+      try {
+        entries = await readdir(slugDir, { withFileTypes: true });
+      } catch (error) {
+        if (isFileMissing(error)) continue;
+        throw error;
+      }
     }
     for (const entry of entries) {
       if (!candidates.includes(entry.name)) continue;
@@ -257,7 +267,7 @@ async function removeSessionDirectories(
         const victim = path.resolve(slugDir, entry.name);
         // Defense in depth: refuse anything that resolved outside the root.
         if (!victim.startsWith(resolvedRoot + path.sep)) continue;
-        await rm(victim, { recursive: true, force: true });
+        await rm(victim, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
         removed = true;
       } else if (entry.isSymbolicLink()) {
         const link = path.join(slugDir, entry.name);
@@ -283,8 +293,8 @@ async function removeSessionDirectories(
         }
         // Delete the verified in-root real directory, then the link itself;
         // fs.rm never follows symlinks, so both steps are explicit.
-        await rm(real, { recursive: true, force: true });
-        await rm(link, { force: true });
+        await rm(real, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        await rm(link, { force: true, maxRetries: 3, retryDelay: 50 });
         if ((await pathExists(real)) || (await pathExists(link))) {
           throw new Error(`DSH session ${entry.name} deletion did not take effect on disk`);
         }
@@ -299,6 +309,7 @@ async function removeSessionDirectories(
 async function removeProjcacheEntries(
   projcacheDir: string,
   candidates: readonly string[],
+  index?: DshSessionsIndex,
 ): Promise<boolean> {
   const names = new Set<string>();
   for (const candidate of candidates) {
@@ -306,11 +317,15 @@ async function removeProjcacheEntries(
     names.add(`.${candidate}.tmp`);
   }
   let entries: Dirent[];
-  try {
-    entries = await readdir(projcacheDir, { withFileTypes: true });
-  } catch (error) {
-    if (isFileMissing(error)) return false;
-    throw error;
+  if (index) {
+    entries = [...(await index.listProjcache(projcacheDir))];
+  } else {
+    try {
+      entries = await readdir(projcacheDir, { withFileTypes: true });
+    } catch (error) {
+      if (isFileMissing(error)) return false;
+      throw error;
+    }
   }
   let removed = false;
   for (const entry of entries) {
@@ -322,10 +337,47 @@ async function removeProjcacheEntries(
       return entry.name.startsWith(prefix) && entry.name.length > prefix.length;
     });
     if (!names.has(entry.name) && !isBackup) continue;
-    await rm(path.join(projcacheDir, entry.name), { force: true });
+    await rm(path.join(projcacheDir, entry.name), { force: true, maxRetries: 3, retryDelay: 50 });
     removed = true;
   }
   return removed;
+}
+
+/**
+ * Fix-ASC-Speedup §4: per-batch read-only directory listing cache (mirrors
+ * `createClaudeProjectsIndex`). Deleting many DSH sessions formerly re-read the
+ * whole sessions slug level and projcache directory once PER item; the caller
+ * creates ONE index per batch so each directory is listed once. The listings
+ * are a snapshot — every candidate is still re-verified with a real
+ * realpath/stat before deletion, so the CL-F10 symlink/root checks are unchanged.
+ * A failed walk is not cached (the next lookup retries it).
+ */
+export function createDshSessionsIndex(): DshSessionsIndex {
+  const cache = new Map<string, Promise<readonly Dirent[]>>();
+  const cached = (key: string, build: () => Promise<readonly Dirent[]>): Promise<readonly Dirent[]> => {
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = build().catch((error: unknown) => {
+        cache.delete(key);
+        throw error;
+      });
+      cache.set(key, pending);
+    }
+    return pending;
+  };
+  const listDir = async (dir: string): Promise<readonly Dirent[]> => {
+    try {
+      return await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if (isFileMissing(error)) return [];
+      throw error;
+    }
+  };
+  return {
+    listSlugs: (sessionsRoot) => cached(`slugs:${sessionsRoot}`, () => listDir(sessionsRoot)),
+    listSessionEntries: (slugDir) => cached(`entries:${slugDir}`, () => listDir(slugDir)),
+    listProjcache: (projcacheDir) => cached(`projcache:${projcacheDir}`, () => listDir(projcacheDir)),
+  };
 }
 
 /** DSH deletes transcripts and projcache only; workspace.json is never touched. */
@@ -360,11 +412,13 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       }
       // Both on-disk spellings stay in scope (unchanged safe candidate set).
       const candidates = [...new Set([id, normalizeDshSessionId(id)])];
-      let removed = await removeSessionDirectories(sessionsRoot, candidates);
+      const index = dependencies.dshSessions;
+      let removed = await removeSessionDirectories(sessionsRoot, candidates, index);
       removed =
         (await removeProjcacheEntries(
           path.join(root, "storages", "session_projcache", "sessions"),
           candidates,
+          index,
         )) || removed;
       return removed ? "deleted" : "missing";
     } catch (error) {

@@ -10,14 +10,48 @@
  *
  * v0.6.0: the unarchive (restore) flow was removed by decision (批注 5). The
  * plugin only deletes and archives; Paseo core owns unarchiving.
+ *
+ * Fix-ASC-Speedup §5: the serial per-item loop is replaced by a provider-aware
+ * scheduler that keeps the SAME safety contract (per-item read-only
+ * `ref.refresh()` + gated live-list sharing check, immediate per-item audit,
+ * input-order results, synchronous budget/cancellation) while collapsing the
+ * expensive work:
+ *  - Antigravity archived sessions are pre-filtered (refresh + sharing) and
+ *    deleted through ONE batched `agy conversations clean --yes <id...>` per
+ *    <=25 slice (`antigravityAdapter.deleteNativeBatch`, with its internal
+ *    read-only verification + per-item fallback); only native-confirmed records
+ *    then delete their Paseo record with bounded concurrency.
+ *  - File-based providers (dsh with a batch `dshSessions` index, claude with a
+ *    batch `claudeProjects` index) and records without persistence run with
+ *    bounded concurrency `CLEANUP_CONCURRENCY = 4`.
+ *  - External-CLI providers (codex / opencode / unknown) stay single-lane
+ *    serial to avoid provider database write-lock contention.
+ *  - The sharing-check full list is read through ONE observation-sequence-gated
+ *    `createLiveListReader` shared across the task (119 per-item full fetches
+ *    collapse to 1–2 when the observation stream is healthy and unchanged);
+ *    without a `liveListGuard` every read real-fetches (100% backward compatible).
  */
 
 import type { PaseoApi } from "@getpaseo/client";
 
 import type { CleanupResult, OperationProgress } from "../shared/contracts";
+import { antigravityAdapter, ANTIGRAVITY_CLI_BATCH_SIZE } from "./adapters/antigravity";
 import { createClaudeProjectsIndex } from "./adapters/claude";
-import { deleteProviderSession, extractNativeSessionId } from "./adapters/registry";
-import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
+import { createDshSessionsIndex } from "./adapters/dsh";
+import {
+  deleteProviderSession,
+  extractNativeSessionId,
+  resolveProviderFamily,
+} from "./adapters/registry";
+import type { AdapterDependencies, DshSessionsIndex, NativeTarget } from "./adapters/types";
+import { errorMessage } from "./adapters/util";
+import {
+  cleanupArchivedAgent,
+  isSharedNativeSession,
+  recheckLiveBeforeDelete,
+  type ArchivedAgentRecord,
+} from "./cleanup";
+import { createLiveListReader, type LiveListGuard } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
 import type { ProviderLaunchResolver } from "./provider-launch";
 
@@ -36,7 +70,7 @@ export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGatewa
 }
 
 /**
- * A2-4.2: total wall-clock budget of ONE cleanup batch. The serial loop stops
+ * A2-4.2: total wall-clock budget of ONE cleanup batch. The scheduler stops
  * starting new items once the budget is exhausted so a single RPC can never
  * become an unbounded mega-call (200 items x 30s provider CLI worst case).
  *
@@ -49,6 +83,13 @@ export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGatewa
  * pass Number.POSITIVE_INFINITY and rely on cooperative cancellation instead.
  */
 export const DEFAULT_CLEANUP_BUDGET_MS = 20_000;
+
+/**
+ * Fix-ASC-Speedup §5: bounded concurrency for the independent file-based /
+ * no-persistence deletes and for the post-batch Antigravity Paseo deletes.
+ * External-CLI providers (codex/opencode) stay serial regardless.
+ */
+export const CLEANUP_CONCURRENCY = 4;
 
 export interface CleanupBatchOutcome {
   /** Completed part of the batch (including instant not_found/not_archived). */
@@ -99,6 +140,18 @@ export interface CleanupSessionsDependencies {
    * end, so a mid-run cancel/crash keeps every already-executed record.
    */
   onResult?: (result: CleanupResult) => Promise<void> | void;
+  /**
+   * Fix-ASC-Speedup §3: observation-sequence guard enabling the shared gated
+   * live-list reader. Without it (every legacy fixture) the sharing-check full
+   * list is real-fetched per item — 100% backward compatible.
+   */
+  liveListGuard?: LiveListGuard;
+  /**
+   * Fix-ASC-Speedup §4: shared per-batch DSH directory listing cache. Created
+   * once per batch when not injected so deleting many DSH sessions never
+   * re-`readdir`s the whole sessions/projcache tree per item.
+   */
+  dshSessions?: DshSessionsIndex;
 }
 
 export async function cleanupArchivedSessions(
@@ -114,16 +167,21 @@ export async function cleanupArchivedSessions(
   dependencies.onProgress?.({ phase: "scanning", detail: "正在读取会话列表…" });
   // One directory walk per batch for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
+  const dshSessions = dependencies.dshSessions ?? createDshSessionsIndex();
+  const adapterDeps: AdapterDependencies = {
+    env: dependencies.env ?? process.env,
+    launchResolver: dependencies.launchResolver,
+    claudeProjects,
+    dshSessions,
+  };
   const deleteProvider =
     dependencies.deleteProviderSession ??
-    ((record: ArchivedAgentRecord) =>
-      deleteProviderSession(record, {
-        env: dependencies.env ?? process.env,
-        launchResolver: dependencies.launchResolver,
-        claudeProjects,
-      }));
+    ((record: ArchivedAgentRecord) => deleteProviderSession(record, adapterDeps));
+  // Fix-ASC-Speedup §3: ONE gated live-list reader shared across the task. The
+  // batch-head snapshot below stays a DIRECT real fetch (legacy CL-F1 fixtures
+  // count listAgents call order); only the per-item sharing check uses reader.
+  const reader = createLiveListReader(paseo, gateway, dependencies.liveListGuard, now);
   const records = await gateway.listAgents(paseo);
-  const results: CleanupResult[] = [];
   const total = agentIds.length;
   let processed = 0;
   let succeeded = 0;
@@ -139,10 +197,12 @@ export async function cleanupArchivedSessions(
     detail: null,
   });
 
-  // Every settled item is pushed, immediately handed to onResult (audit write)
-  // and counted into the live progress — in that order, per item.
-  const settle = async (result: CleanupResult): Promise<void> => {
-    results.push(result);
+  // Results are placed into input-indexed slots so concurrent settles never
+  // reorder the final answer; `settle` also fires the immediate per-item audit
+  // (onResult) and advances the live progress counters.
+  const slots: Array<CleanupResult | null> = agentIds.map(() => null);
+  const settle = async (index: number, result: CleanupResult): Promise<void> => {
+    slots[index] = result;
     await dependencies.onResult?.(result);
     processed += 1;
     if (result.status === "deleted") succeeded += 1;
@@ -157,33 +217,90 @@ export async function cleanupArchivedSessions(
     });
   };
 
+  // Suppression-aware Paseo delete; on success the shared reader cache drops
+  // the id in place so this plugin's own deletes never invalidate its cache.
+  const deletePaseo = async (id: string): Promise<void> => {
+    dependencies.suppressAgentDeletion?.(id);
+    try {
+      await gateway.deleteAgent(id);
+      reader.forget(id);
+    } catch (error) {
+      dependencies.unsuppressAgentDeletion?.(id);
+      throw error;
+    }
+  };
+  const itemDeps = { deleteProviderSession: deleteProvider, deletePaseoAgent: deletePaseo };
+
+  // Bounded-concurrency pool (CLEANUP_CONCURRENCY) for independent deletes.
+  let active = 0;
+  const waiters: Array<() => void> = [];
+  const acquire = (): Promise<void> => {
+    if (active < CLEANUP_CONCURRENCY) {
+      active += 1;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      waiters.push(() => {
+        active += 1;
+        resolve();
+      });
+    });
+  };
+  const release = (): void => {
+    active -= 1;
+    const next = waiters.shift();
+    if (next) next();
+  };
+  const pending: Array<Promise<void>> = [];
+  const spawn = (task: () => Promise<void>): void => {
+    pending.push(
+      (async () => {
+        await acquire();
+        try {
+          await task();
+        } finally {
+          release();
+        }
+      })(),
+    );
+  };
+
+  const notFound = (agentId: string): CleanupResult => ({
+    agentId,
+    status: "not_found",
+    providerDeleted: false,
+    paseoDeleted: false,
+    error: null,
+    provider: null,
+    nativeSessionId: null,
+  });
+
+  // Antigravity candidates confirmed archived + unshared by the per-item
+  // re-check, collected in input order for the batched CLI delete below.
+  const agCandidates: Array<{ index: number; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] }> = [];
+  let truncatedAt = -1;
+
   for (let index = 0; index < agentIds.length; index += 1) {
     // Fix-ASC-Timeout: cooperative cancellation — stop before the next item;
-    // an already-started item finishes (including its audit write) first.
+    // already-dispatched items finish (including their audit write) first.
     if (dependencies.signal?.aborted) {
-      return { results, truncated: true, remainingIds: agentIds.slice(index) };
+      truncatedAt = index;
+      break;
     }
     // A2-4.2: budget gate BEFORE starting each next item. The first item is
     // always attempted (never swallowed), even with a zero budget.
     if (index > 0 && now() - startedAt >= budgetMs) {
-      return { results, truncated: true, remainingIds: agentIds.slice(index) };
+      truncatedAt = index;
+      break;
     }
     const agentId = agentIds[index]!;
     const record = records.find((candidate) => candidate.id === agentId);
     if (!record) {
-      await settle({
-        agentId,
-        status: "not_found",
-        providerDeleted: false,
-        paseoDeleted: false,
-        error: null,
-        provider: null,
-        nativeSessionId: null,
-      });
+      await settle(index, notFound(agentId));
       continue;
     }
     if (!record.archivedAt) {
-      await settle({
+      await settle(index, {
         agentId,
         status: "not_archived",
         providerDeleted: false,
@@ -197,38 +314,135 @@ export async function cleanupArchivedSessions(
 
     // CL-F1: the batch-head snapshot above only gates cheap early exits. The
     // irreversible delete itself is guarded by a per-item READ-ONLY live
-    // re-check (ref.refresh() + real-time full list), so a mid-batch
+    // re-check (ref.refresh() + gated real-time full list), so a mid-batch
     // unarchive or a newly appeared sharer fails closed instead of deleting
-    // a live session's native data. The extra RPC cost stays bounded by the
-    // same batch time budget.
-    const recheck = await recheckLiveBeforeDelete({ paseo, gateway, record });
+    // a live session's native data.
+    const recheck = await recheckLiveBeforeDelete({ paseo, gateway, record, liveList: reader });
     if (!recheck.ok) {
-      await settle(recheck.result);
+      await settle(index, recheck.result);
+      continue;
+    }
+    const live = recheck.record;
+    const family = resolveProviderFamily(live.provider);
+
+    // No persistence: nothing native to delete; concurrent Paseo-only delete.
+    if (!live.persistence) {
+      spawn(async () => {
+        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+      });
       continue;
     }
 
-    const result = await cleanupArchivedAgent({
-      record: recheck.record,
-      allRecords: recheck.allRecords,
-      dependencies: {
-        deleteProviderSession: deleteProvider,
-        deletePaseoAgent: async (id) => {
-          dependencies.suppressAgentDeletion?.(id);
-          try {
-            // Resolves after the daemon's agent_deleted ack; no disk polling.
-            await gateway.deleteAgent(id);
-          } catch (error) {
-            // The delete failed and the record still exists: roll back the
-            // suppression so a future real external deletion is not swallowed.
-            dependencies.unsuppressAgentDeletion?.(id);
-            throw error;
-          }
-        },
-      },
-    });
-    await settle(result);
+    if (family === "antigravity") {
+      // Pre-filter with the SAME sharing guard before any batch CLI call.
+      if (isSharedNativeSession(live, recheck.allRecords)) {
+        await settle(index, {
+          agentId,
+          status: "provider_shared",
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: "Provider session is shared by another Paseo record",
+          provider: live.provider,
+          nativeSessionId: extractNativeSessionId(live),
+        });
+        continue;
+      }
+      agCandidates.push({ index, record: live, allRecords: recheck.allRecords });
+      continue;
+    }
+
+    if (family === "dsh" || family === "claude") {
+      // File-based providers: bounded-concurrency verify+delete (the re-check
+      // already ran; the heavy native + Paseo delete overlaps across items).
+      spawn(async () => {
+        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+      });
+      continue;
+    }
+
+    // External CLI (codex / opencode / unknown): single-lane serial to avoid
+    // provider database write-lock contention; preserves the legacy order and
+    // budget semantics exactly.
+    await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
   }
 
+  // Antigravity batched CLI delete for the confirmed candidates (already
+  // dispatched within budget/signal). Each <=25 slice issues ONE batch call;
+  // the adapter verifies on disk and auto-falls back per item internally.
+  // Targets the batch cannot settle fall back to the per-item safe path here.
+  for (let start = 0; start < agCandidates.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
+    const slice = agCandidates.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
+    const targets: NativeTarget[] = slice.map((candidate) => ({
+      record: candidate.record,
+      nativeSessionId: extractNativeSessionId(candidate.record),
+    }));
+    let batchMap: Map<string, "deleted" | "missing" | "unsupported">;
+    try {
+      batchMap = antigravityAdapter.deleteNativeBatch
+        ? await antigravityAdapter.deleteNativeBatch(targets, adapterDeps)
+        : new Map();
+    } catch {
+      batchMap = new Map();
+    }
+    for (const candidate of slice) {
+      const nativeId = extractNativeSessionId(candidate.record);
+      const outcome = nativeId !== null ? batchMap.get(nativeId) : undefined;
+      if (outcome === "deleted" || outcome === "missing") {
+        // Native delete confirmed: bounded-concurrency Paseo delete + audit.
+        spawn(async () => {
+          try {
+            await deletePaseo(candidate.record.id);
+            await settle(candidate.index, {
+              agentId: candidate.record.id,
+              status: "deleted",
+              providerDeleted: true,
+              paseoDeleted: true,
+              error: null,
+              provider: candidate.record.provider,
+              nativeSessionId: nativeId,
+            });
+          } catch (error) {
+            await settle(candidate.index, {
+              agentId: candidate.record.id,
+              status: "paseo_failed",
+              providerDeleted: true,
+              paseoDeleted: false,
+              error: errorMessage(error, "Failed to delete Paseo session data"),
+              provider: candidate.record.provider,
+              nativeSessionId: nativeId,
+            });
+          }
+        });
+      } else if (outcome === "unsupported") {
+        await settle(candidate.index, {
+          agentId: candidate.record.id,
+          status: "provider_unsupported",
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: `Provider '${candidate.record.provider}' session deletion is not supported`,
+          provider: candidate.record.provider,
+          nativeSessionId: nativeId,
+        });
+      } else {
+        // Batch could not settle this target: per-item safe fallback.
+        await settle(
+          candidate.index,
+          await cleanupArchivedAgent({ record: candidate.record, allRecords: candidate.allRecords, dependencies: itemDeps }),
+        );
+      }
+    }
+  }
+
+  // Let every dispatched concurrent delete finish (and audit) before answering.
+  await Promise.all(pending);
+
+  const results: CleanupResult[] = [];
+  for (const slot of slots) {
+    if (slot) results.push(slot);
+  }
   dependencies.onProgress?.({ phase: "finalizing" });
+  if (truncatedAt >= 0) {
+    return { results, truncated: true, remainingIds: agentIds.slice(truncatedAt) };
+  }
   return { results, truncated: false, remainingIds: [] };
 }

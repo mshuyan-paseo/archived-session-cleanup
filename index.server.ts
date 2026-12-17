@@ -17,6 +17,7 @@ import {
   type DeletionAuditStatus,
 } from "./server/audit/audit-log";
 import { createOperationManager } from "./server/operation-manager";
+import { DEFAULT_LIVE_LIST_MAX_AGE_MS, type LiveListGuard } from "./server/live-list";
 import { createPaseoGateway } from "./server/paseo/gateway";
 import { createProviderLaunchResolver } from "./server/provider-launch";
 import { createArchiveGuard } from "./server/safety/archive-guard";
@@ -100,6 +101,16 @@ export default function contribute(server: PluginServerContext) {
   });
   const observer = createSessionObserver({ pendingStore });
 
+  // Fix-ASC-Speedup §3: the observation-sequence gate shared by every repair /
+  // cleanup task's live-list reader. Healthy only while the observation stream
+  // is live; the sequence bumps on create/open/update/snapshot (never on this
+  // plugin's own deletes), so a quiescent healthy stream reuses one full list.
+  const liveListGuard: LiveListGuard = {
+    getMutationSeq: () => observer.getMutationSeq(),
+    isHealthy: () => observer.isObservationHealthy(),
+    maxAgeMs: DEFAULT_LIVE_LIST_MAX_AGE_MS,
+  };
+
   // Startup reconciliation: whichever of the queue load and the initial
   // gateway snapshot finishes first, reconcile once BOTH are ready so a
   // session resurrected before the load still gets dequeued. Zero disk I/O
@@ -143,8 +154,11 @@ export default function contribute(server: PluginServerContext) {
         console.warn("[archived-session-cleanup] deletion handling failed", agentId, error),
       );
     },
-    onError: (error) =>
-      console.warn("[archived-session-cleanup] gateway observation error", error),
+    onError: (error) => {
+      // Fix-ASC-Speedup §3: an observation error invalidates live-list reuse.
+      observer.setObservationHealthy(false);
+      console.warn("[archived-session-cleanup] gateway observation error", error);
+    },
   });
 
   // Fix-ASC-Timeout: the single-flight background task manager. The factories
@@ -161,6 +175,7 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
       signal,
       onProgress,
+      liveListGuard,
       archiveAgent: (agentId, prefetchedAgents) =>
         guard.archiveAgentSafely({ paseo, gateway, agentId, prefetchedAgents }),
       launchResolver: createProviderLaunchResolver({ paseo }),
@@ -170,6 +185,7 @@ export default function contribute(server: PluginServerContext) {
       gateway,
       signal,
       onProgress,
+      liveListGuard,
       onResult: appendCleanupResultAudit,
       suppressAgentDeletion: (agentId) => observer.suppressAgentDeletion(agentId),
       unsuppressAgentDeletion: (agentId) => observer.unsuppressAgentDeletion(agentId),
@@ -186,6 +202,7 @@ export default function contribute(server: PluginServerContext) {
     const { results, truncated, remainingIds } = await cleanupArchivedSessionsService(agentIds, {
       paseo: context.paseo,
       gateway,
+      liveListGuard,
       // Fix-ASC-Timeout: per-item immediate audit through the shared helper
       // (the former end-of-RPC loop is gone; a host timeout mid-batch can no
       // longer lose the already-executed records).
@@ -215,6 +232,7 @@ export default function contribute(server: PluginServerContext) {
       paseo: context.paseo,
       gateway,
       pendingStore,
+      liveListGuard,
       // G2-C: DSH_HOME-aware native root resolution for scans and deletes.
       env: process.env,
       // Orphan archiving goes through the manual-repair safety guard
@@ -247,6 +265,8 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     stopObservation();
+    // Fix-ASC-Speedup §3: stop observation invalidates live-list reuse.
+    observer.setObservationHealthy(false);
     for (const remove of hookRemovers) {
       try {
         remove();

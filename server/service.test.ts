@@ -9,9 +9,12 @@ import type { AdapterDependencies } from "./adapters/types";
 import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
 import {
   cleanupArchivedSessions,
+  CLEANUP_CONCURRENCY,
   DEFAULT_CLEANUP_BUDGET_MS,
   listArchivedSessions,
 } from "./service";
+import { antigravityAdapter } from "./adapters/antigravity";
+import type { LiveListGuard } from "./live-list";
 import type {
   PendingNativeCleanupItem,
   PendingNativeCleanupStore,
@@ -818,5 +821,314 @@ describe("CL-F1: per-item pre-delete live re-check", () => {
     expect(results[0]!.status).toBe("not_archived");
     expect(h.refreshAgent).not.toHaveBeenCalled();
     expect(deleteProviderSession).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Fix-ASC-Speedup §5: provider-aware cleanup scheduler — Antigravity batched
+ * CLI (+ per-item fallback), bounded-concurrency file-based deletes with strict
+ * input-order results, batch-level DSH/Claude index hand-off, and the
+ * observation-gated shared live-list reader. Every CL-F1 refresh / sharing
+ * guard and the synchronous budget/cancellation contract stay intact.
+ */
+describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
+  const UUIDS = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+    "44444444-4444-4444-8444-444444444444",
+    "55555555-5555-4555-8555-555555555555",
+    "66666666-6666-4666-8666-666666666666",
+  ];
+
+  function agRecord(id: string, uuid: string, overrides: Partial<PaseoAgentRecord> = {}) {
+    return record(id, {
+      provider: "antigravity",
+      persistence: { provider: "antigravity", sessionId: uuid },
+      ...overrides,
+    });
+  }
+  function fileRecord(id: string, provider: string, uuid: string) {
+    return record(id, { provider, persistence: { provider, sessionId: uuid } });
+  }
+  function liveGateway(refreshed?: PaseoAgentRecord | null) {
+    return {
+      listAgents: vi.fn(async () => records),
+      refreshAgent: vi.fn(async () => (refreshed === undefined ? records[0] ?? null : refreshed)),
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+  }
+  const refPaseo = { agents: { ref: vi.fn(() => ({ reload: vi.fn() })) } } as unknown as PaseoApi;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("Antigravity 多条已归档清理仅调用 1 次批量 CLI，results 严格按输入顺序", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!), agRecord("ag-2", UUIDS[2]!)];
+    const ids = ["ag-0", "ag-1", "ag-2"];
+    const batch = vi
+      .spyOn(antigravityAdapter, "deleteNativeBatch")
+      .mockResolvedValue(new Map(UUIDS.slice(0, 3).map((uuid) => [uuid, "deleted" as const])));
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
+    expect(batch).toHaveBeenCalledTimes(1);
+    // <=25 targets travel in ONE batch call.
+    expect(batch.mock.calls[0]![0]).toHaveLength(3);
+    expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
+    // No per-item fallback was needed.
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(outcome.truncated).toBe(false);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
+    expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
+  });
+
+  test("Antigravity 批量未 settle 的目标自动回退逐条 deleteNative", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!), agRecord("ag-2", UUIDS[2]!)];
+    const ids = ["ag-0", "ag-1", "ag-2"];
+    // Batch confirms only the first; the other two are omitted -> caller fallback.
+    vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockResolvedValue(
+      new Map([[UUIDS[0]!, "deleted" as const]]),
+    );
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
+    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
+    expect(deleteProviderSession.mock.calls.map(([record]) => record.id)).toEqual(["ag-1", "ag-2"]);
+    expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
+    expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
+  });
+
+  test("Antigravity 批量 CLI 抛错时整批回退逐条", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!)];
+    vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockRejectedValue(new Error("batch boom"));
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
+    expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
+  });
+
+  test("Antigravity 逐条 ref.refresh() 解归档拒绝仍生效，且不进入批量 CLI", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!)];
+    const gw = liveGateway(agRecord("ag-0", UUIDS[0]!, { archivedAt: null }));
+    const batch = vi.spyOn(antigravityAdapter, "deleteNativeBatch");
+    const outcome = await cleanupArchivedSessions(["ag-0"], {
+      paseo: refPaseo,
+      gateway: gw,
+      deleteProviderSession,
+    });
+    expect(outcome.results[0]!.status).toBe("not_archived");
+    expect(batch).not.toHaveBeenCalled();
+    expect(gw.deleteAgent).not.toHaveBeenCalled();
+    expect(gw.refreshAgent).toHaveBeenCalledTimes(1);
+  });
+
+  test("Antigravity 共享会话保护仍生效，共享目标不进入批量 CLI", async () => {
+    records = [
+      agRecord("ag-0", UUIDS[0]!),
+      agRecord("ag-live", UUIDS[0]!, { archivedAt: null }),
+    ];
+    const gw = liveGateway(agRecord("ag-0", UUIDS[0]!));
+    const batch = vi.spyOn(antigravityAdapter, "deleteNativeBatch");
+    const outcome = await cleanupArchivedSessions(["ag-0"], {
+      paseo: refPaseo,
+      gateway: gw,
+      deleteProviderSession,
+    });
+    expect(outcome.results[0]!.status).toBe("provider_shared");
+    expect(batch).not.toHaveBeenCalled();
+    expect(gw.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("DSH 文件型清理以 CLEANUP_CONCURRENCY=4 有界并发且 results 严格按输入顺序", async () => {
+    records = UUIDS.map((uuid, index) => fileRecord(`dsh-${index}`, "dsh", uuid));
+    const ids = records.map((record) => record.id);
+    let activeCount = 0;
+    let peak = 0;
+    deleteProviderSession.mockImplementation(async () => {
+      activeCount += 1;
+      peak = Math.max(peak, activeCount);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      activeCount -= 1;
+      return "deleted" as const;
+    });
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
+    expect(peak).toBe(CLEANUP_CONCURRENCY);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
+    expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
+  });
+
+  test("Claude 文件型清理有界并发且 results 严格按输入顺序", async () => {
+    records = UUIDS.slice(0, 5).map((uuid, index) => fileRecord(`cl-${index}`, "claude", uuid));
+    const ids = records.map((record) => record.id);
+    let activeCount = 0;
+    let peak = 0;
+    deleteProviderSession.mockImplementation(async () => {
+      activeCount += 1;
+      peak = Math.max(peak, activeCount);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      activeCount -= 1;
+      return "deleted" as const;
+    });
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(CLEANUP_CONCURRENCY);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
+  });
+
+  test("外部 CLI（codex）保持单路串行，绝不并发", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    let activeCount = 0;
+    let peak = 0;
+    deleteProviderSession.mockImplementation(async () => {
+      activeCount += 1;
+      peak = Math.max(peak, activeCount);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      activeCount -= 1;
+      return "deleted" as const;
+    });
+    await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(peak).toBe(1);
+  });
+
+  test("注入的 dshSessions 索引被原样传入 facade（批级复用）", async () => {
+    records = [fileRecord("dsh-0", "dsh", UUIDS[0]!), fileRecord("dsh-1", "dsh", UUIDS[1]!)];
+    const injected = {
+      listSlugs: vi.fn(async () => []),
+      listSessionEntries: vi.fn(async () => []),
+      listProjcache: vi.fn(async () => []),
+    };
+    const facade = facadeMock as unknown as Mock;
+    facade.mockClear();
+    await cleanupArchivedSessions(["dsh-0", "dsh-1"], { paseo, gateway, dshSessions: injected });
+    expect(facade).toHaveBeenCalledTimes(2);
+    for (const call of facade.mock.calls) {
+      expect((call[1] as AdapterDependencies).dshSessions).toBe(injected);
+    }
+  });
+
+  test("未注入时每批仅构建一次 dshSessions 与 claudeProjects 索引并共享", async () => {
+    records = [fileRecord("dsh-0", "dsh", UUIDS[0]!), fileRecord("dsh-1", "dsh", UUIDS[1]!), fileRecord("dsh-2", "dsh", UUIDS[2]!)];
+    const facade = facadeMock as unknown as Mock;
+    facade.mockClear();
+    await cleanupArchivedSessions(["dsh-0", "dsh-1", "dsh-2"], { paseo, gateway });
+    const dshIndexes = facade.mock.calls.map((call) => (call[1] as AdapterDependencies).dshSessions);
+    const claudeIndexes = facade.mock.calls.map((call) => (call[1] as AdapterDependencies).claudeProjects);
+    expect(dshIndexes[0]).toBeDefined();
+    expect(dshIndexes[1]).toBe(dshIndexes[0]);
+    expect(dshIndexes[2]).toBe(dshIndexes[0]);
+    expect(claudeIndexes[1]).toBe(claudeIndexes[0]);
+    expect(claudeIndexes[2]).toBe(claudeIndexes[0]);
+  });
+
+  test("liveListGuard 健康且无变动时，共享校验把 N 次全量拉取折叠为 1 次", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
+    let listCalls = 0;
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      listCalls += 1;
+      return records;
+    });
+    const guard: LiveListGuard = { getMutationSeq: () => 0, isHealthy: () => true, maxAgeMs: 2000 };
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3", "agent-4"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      liveListGuard: guard,
+    });
+    // 1 batch-head direct fetch + exactly 1 shared reader fetch; the other 3
+    // per-item sharing checks reuse the cache (healthy, seq unchanged, <2s).
+    expect(listCalls).toBe(2);
+    expect(outcome.results.map((result) => result.agentId)).toEqual([
+      "agent-1",
+      "agent-2",
+      "agent-3",
+      "agent-4",
+    ]);
+  });
+
+  test("liveListGuard 观测不健康时每项重新实拉（fail-closed 不复用）", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    let listCalls = 0;
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      listCalls += 1;
+      return records;
+    });
+    const guard: LiveListGuard = { getMutationSeq: () => 0, isHealthy: () => false };
+    await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      liveListGuard: guard,
+    });
+    // batch-head + one real fetch per item (no reuse while unhealthy).
+    expect(listCalls).toBe(4);
+  });
+
+  test("liveListGuard 序列号递增（新建/打开/更新）必触发重拉", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    let listCalls = 0;
+    let seq = 0;
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      listCalls += 1;
+      return records;
+    });
+    deleteProviderSession.mockImplementation(async () => {
+      seq += 1; // a sharing-relevant mutation lands after each delete
+      return "deleted" as const;
+    });
+    const guard: LiveListGuard = { getMutationSeq: () => seq, isHealthy: () => true };
+    await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      liveListGuard: guard,
+    });
+    // Every mutation invalidates the cache: batch-head + 3 real reader fetches.
+    expect(listCalls).toBe(4);
+  });
+
+  test("无 liveListGuard 时每次共享校验都实拉（向后兼容）", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3")];
+    let listCalls = 0;
+    (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+      listCalls += 1;
+      return records;
+    });
+    await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    expect(listCalls).toBe(4);
+  });
+
+  test("同步预算截断仍按输入顺序返回 remainingIds（串行外部 CLI 确定性）", async () => {
+    records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
+    const clock = { current: 0 };
+    deleteProviderSession.mockImplementation(async () => {
+      clock.current += 10_000;
+      return "deleted" as const;
+    });
+    const outcome = await cleanupArchivedSessions(["agent-1", "agent-2", "agent-3", "agent-4"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+      budgetMs: 25_000,
+      now: () => clock.current,
+    });
+    // item1 -> 10k; item2 pre 10k<25k -> 20k; item3 pre 20k<25k -> 30k;
+    // item4 pre 30k>=25k -> stop. remainingIds keep input order.
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["agent-4"]);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(["agent-1", "agent-2", "agent-3"]);
   });
 });

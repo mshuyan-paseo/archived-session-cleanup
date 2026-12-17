@@ -292,7 +292,7 @@ async function removeStorageEntryIfExists(filePath: string, storageRoot: string)
     throw error;
   }
   // fs.rm never follows symlinks: a link entry is unlinked, its target kept.
-  await rm(filePath, { force: true, recursive: info.isDirectory() });
+  await rm(filePath, { force: true, recursive: info.isDirectory(), maxRetries: 3, retryDelay: 50 });
   if (await pathExists(filePath)) {
     throw new Error(`OpenCode storage cleanup of ${filePath} did not take effect on disk`);
   }
@@ -311,7 +311,7 @@ async function removeStorageDirectoryIfExists(dirPath: string, storageRoot: stri
   if (info.isSymbolicLink()) {
     throw new Error(`Refusing OpenCode storage cleanup: ${dirPath} is a symlink`);
   }
-  await rm(dirPath, { force: true, recursive: true });
+  await rm(dirPath, { force: true, recursive: true, maxRetries: 3, retryDelay: 50 });
   if (await pathExists(dirPath)) {
     throw new Error(`OpenCode storage cleanup of ${dirPath} did not take effect on disk`);
   }

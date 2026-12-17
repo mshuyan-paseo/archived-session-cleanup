@@ -50,7 +50,13 @@ const ORPHAN_STALE_MS = 7 * 24 * 60 * 60 * 1000;
  * recent file no longer costs a full recursive lstat of thousands of files.
  * A qualifying (fully stale) directory is still walked completely so `files`,
  * `bytes` and `maxMs` stay exact. Without the cutoff the behavior is unchanged.
+ *
+ * Fix-ASC-Speedup §2: sibling entries are lstat'd in bounded concurrent chunks
+ * (16 per `Promise.all`) instead of one-by-one, so a large stale directory is
+ * scanned quickly while the first recent entry still short-circuits the rest.
  */
+const STALENESS_SCAN_CHUNK = 16;
+
 export async function directoryStaleness(
   dir: string,
   staleCutoffMs?: number,
@@ -63,21 +69,27 @@ export async function directoryStaleness(
   async function walk(current: string): Promise<void> {
     if (disqualified) return;
     const entries = await readdir(current, { withFileTypes: true });
-    for (const entry of entries) {
+    for (let start = 0; start < entries.length; start += STALENESS_SCAN_CHUNK) {
       if (disqualified) return;
-      const childPath = path.join(current, entry.name);
-      const info = await lstat(childPath);
-      if (info.mtimeMs > maxMs) maxMs = info.mtimeMs;
-      if (staleCutoffMs !== undefined && info.mtimeMs > staleCutoffMs) {
-        disqualified = true;
-        return;
-      }
-      if (entry.isDirectory()) {
-        await walk(childPath);
-      } else {
-        files += 1;
-        bytes += info.size;
-      }
+      const chunk = entries.slice(start, start + STALENESS_SCAN_CHUNK);
+      await Promise.all(
+        chunk.map(async (entry) => {
+          if (disqualified) return;
+          const childPath = path.join(current, entry.name);
+          const info = await lstat(childPath);
+          if (info.mtimeMs > maxMs) maxMs = info.mtimeMs;
+          if (staleCutoffMs !== undefined && info.mtimeMs > staleCutoffMs) {
+            disqualified = true;
+            return;
+          }
+          if (entry.isDirectory()) {
+            await walk(childPath);
+          } else {
+            files += 1;
+            bytes += info.size;
+          }
+        }),
+      );
     }
   }
   await walk(dir);
@@ -111,6 +123,12 @@ export const ANTIGRAVITY_PROVIDER_IDS = ["antigravity"] as const;
 // Short backoff while the CLI's database lock is held by another process.
 // Three retries after the initial attempt -> at most four CLI invocations.
 const LOCK_RETRY_DELAYS_MS = [100, 300, 900];
+
+/** Fix-ASC-Speedup §1: max ids per `agy conversations clean --yes <id...>` call. */
+export const ANTIGRAVITY_CLI_BATCH_SIZE = 25;
+
+/** Fix-ASC-Speedup §2: bounded concurrency for independent brain orphan deletes. */
+export const BRAIN_DELETE_CONCURRENCY = 4;
 
 /**
  * Antigravity keeps conversations in a local SQLite store. No native
@@ -174,6 +192,94 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
     }
     // Unreachable: the final attempt always returns or throws above.
     throw new Error("Antigravity deletion retry loop exhausted");
+  },
+  /**
+   * Fix-ASC-Speedup §1: batch CLI deletion for regular / zero-step sessions.
+   * Verified CLI behavior (read-only probe with two absent UUIDs): the command
+   * accepts `[id...]` but FAILS FAST at the first absent id (exit 1, stderr
+   * `Error: conversation "<id>" not found`, empty stdout). Therefore this:
+   *  - isolates manual-only brain/jetbox orphans to the guarded per-item path
+   *    (they NEVER enter the CLI batch);
+   *  - validates every id (assertSafeId + UUID shape) and slices into <=25;
+   *  - pre-checks existence with ONE read-only query (absent ids -> "missing");
+   *  - issues ONE batch CLI call for the existing ids;
+   *  - post-verifies every id with ONE read-only query (store + disk); only
+   *    confirmed-gone ids are "deleted";
+   *  - auto-falls back to per-item deleteNative (with the lock backoff) on any
+   *    batch error, residual, or unverifiable result — never a false "deleted".
+   * Targets the batch cannot settle are omitted so the caller can fall back.
+   */
+  async deleteNativeBatch(
+    targets: NativeTarget[],
+    dependencies: AdapterDependencies = {},
+  ): Promise<Map<string, "deleted" | "missing" | "unsupported">> {
+    const out = new Map<string, "deleted" | "missing" | "unsupported">();
+    const perItem = (target: NativeTarget, deps?: AdapterDependencies) =>
+      this.deleteNative(target, deps);
+    const regular: NativeTarget[] = [];
+    for (const target of targets) {
+      const reason = (target.record.metadata as Record<string, unknown> | null | undefined)
+        ?.cleanupOrphanReason;
+      if (reason === "brain_orphan" || reason === "jetbox_tmp_orphan") {
+        await settleAntigravityBatchItem(out, target, dependencies, perItem);
+        continue;
+      }
+      regular.push(target);
+    }
+    for (let start = 0; start < regular.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
+      const slice = regular.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
+      const valid: Array<{ target: NativeTarget; id: string }> = [];
+      for (const target of slice) {
+        let id: string;
+        try {
+          id = assertSafeId(target.nativeSessionId, "Antigravity conversation");
+          if (!UUID_PATTERN.test(id)) throw new Error("non-UUID Antigravity conversation ID");
+        } catch {
+          await settleAntigravityBatchItem(out, target, dependencies, perItem);
+          continue;
+        }
+        valid.push({ target, id });
+      }
+      if (valid.length === 0) continue;
+      let existing: Set<string> | null = null;
+      try {
+        existing = await probeAntigravityExisting(valid.map((entry) => entry.id), dependencies);
+      } catch {
+        existing = null;
+      }
+      const toClean: Array<{ target: NativeTarget; id: string }> = [];
+      for (const entry of valid) {
+        if (existing && !existing.has(entry.id)) out.set(entry.id, "missing");
+        else toClean.push(entry);
+      }
+      if (toClean.length === 0) continue;
+      let batchOk = true;
+      try {
+        await runProviderCommand(
+          dependencies,
+          ANTIGRAVITY_PROVIDER_IDS,
+          "agy",
+          ["conversations", "clean", "--yes", ...toClean.map((entry) => entry.id)],
+          toClean[0]!.target.record.cwd,
+        );
+      } catch {
+        batchOk = false;
+      }
+      let residual: Set<string> | null = null;
+      try {
+        residual = await probeAntigravityExisting(toClean.map((entry) => entry.id), dependencies);
+      } catch {
+        residual = null;
+      }
+      for (const entry of toClean) {
+        if (batchOk && residual !== null && !residual.has(entry.id)) {
+          out.set(entry.id, "deleted");
+          continue;
+        }
+        await settleAntigravityBatchItem(out, entry.target, dependencies, perItem);
+      }
+    }
+    return out;
   },
   async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const baseDir = path.join(context.home ?? homedir(), ".gemini", "antigravity-cli");
@@ -342,6 +448,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
 async function deleteBrainOrphan(
   id: string,
   dependencies: AdapterDependencies,
+  options: { summaryVerified?: boolean } = {},
 ): Promise<"deleted" | "missing"> {
   const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
   const brainDir = path.join(baseDir, "brain");
@@ -373,39 +480,44 @@ async function deleteBrainOrphan(
       `Refusing Antigravity brain orphan delete: conversation files reappeared for ${id} (fail-closed)`,
     );
   }
-  const dbPath = path.join(baseDir, "conversation_summaries.db");
-  try {
-    await stat(dbPath);
-  } catch (error) {
-    if (isFileMissing(error)) {
-      throw new Error(
-        `Refusing Antigravity brain orphan delete: conversation_summaries.db is unavailable, cannot re-verify the no-summary-row signature for ${id} (fail-closed)`,
-      );
-    }
-    throw error;
-  }
-  let db: DatabaseSync;
-  try {
-    db = await openReadOnlySqlite(dbPath);
-  } catch (error) {
-    throw new Error(
-      `Refusing Antigravity brain orphan delete: cannot open conversation_summaries.db read-only (${errorMessage(error, "unknown error")}); fail-closed`,
-    );
-  }
-  try {
-    const rows = db
-      .prepare("SELECT conversation_id FROM conversation_summaries WHERE conversation_id = ?")
-      .all(id);
-    if (rows.length > 0) {
-      throw new Error(
-        `Refusing Antigravity brain orphan delete: a summary row reappeared for ${id} (fail-closed)`,
-      );
-    }
-  } finally {
+  // Fix-ASC-Speedup §2: a batch may have already verified summary absence with
+  // ONE shared read-only SQLite open; skip only that reopen, never the other
+  // signature checks. Without the shared verification this stays self-contained.
+  if (!options.summaryVerified) {
+    const dbPath = path.join(baseDir, "conversation_summaries.db");
     try {
-      db.close();
-    } catch {
-      // Best-effort close.
+      await stat(dbPath);
+    } catch (error) {
+      if (isFileMissing(error)) {
+        throw new Error(
+          `Refusing Antigravity brain orphan delete: conversation_summaries.db is unavailable, cannot re-verify the no-summary-row signature for ${id} (fail-closed)`,
+        );
+      }
+      throw error;
+    }
+    let db: DatabaseSync;
+    try {
+      db = await openReadOnlySqlite(dbPath);
+    } catch (error) {
+      throw new Error(
+        `Refusing Antigravity brain orphan delete: cannot open conversation_summaries.db read-only (${errorMessage(error, "unknown error")}); fail-closed`,
+      );
+    }
+    try {
+      const rows = db
+        .prepare("SELECT conversation_id FROM conversation_summaries WHERE conversation_id = ?")
+        .all(id);
+      if (rows.length > 0) {
+        throw new Error(
+          `Refusing Antigravity brain orphan delete: a summary row reappeared for ${id} (fail-closed)`,
+        );
+      }
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // Best-effort close.
+      }
     }
   }
   const stale = await directoryStaleness(dirPath, Date.now() - ORPHAN_STALE_MS);
@@ -454,9 +566,151 @@ async function deleteJetboxTmpOrphan(
       `Refusing Antigravity jetbox tmp delete: recent activity detected for ${id} (fail-closed)`,
     );
   }
-  await rm(filePath, { force: true });
+  await rm(filePath, { force: true, maxRetries: 3, retryDelay: 50 });
   if (await pathExists(filePath)) {
     throw new Error(`Antigravity jetbox tmp orphan ${id} deletion did not take effect on disk`);
   }
   return "deleted";
+}
+
+/**
+ * Fix-ASC-Speedup §1: read-only existence probe for a batch of conversation ids.
+ * An id EXISTS when it has a conversation_summaries row OR a conversations/<id>
+ * .db|.pb file. Opens the SQLite store read-only ONCE per call; a missing /
+ * locked / unreadable store throws so the caller falls back instead of guessing.
+ */
+async function probeAntigravityExisting(
+  ids: readonly string[],
+  dependencies: AdapterDependencies,
+): Promise<Set<string>> {
+  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const conversationsDir = path.join(baseDir, "conversations");
+  const existing = new Set<string>();
+  for (const id of ids) {
+    if (
+      existsSync(path.join(conversationsDir, `${id}.db`)) ||
+      existsSync(path.join(conversationsDir, `${id}.pb`))
+    ) {
+      existing.add(id);
+    }
+  }
+  const db = await openReadOnlySqlite(path.join(baseDir, "conversation_summaries.db"));
+  try {
+    const summaryIds = new Set<string>();
+    for (const row of allRows(db.prepare("SELECT conversation_id FROM conversation_summaries"))) {
+      if (typeof row.conversation_id === "string") summaryIds.add(row.conversation_id);
+    }
+    for (const id of ids) if (summaryIds.has(id)) existing.add(id);
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Best-effort close.
+    }
+  }
+  return existing;
+}
+
+/** Settle one batch target through per-item deleteNative; omit on hard error. */
+async function settleAntigravityBatchItem(
+  out: Map<string, "deleted" | "missing" | "unsupported">,
+  target: NativeTarget,
+  dependencies: AdapterDependencies,
+  perItem: (target: NativeTarget, deps?: AdapterDependencies) => Promise<"deleted" | "missing" | "unsupported">,
+): Promise<void> {
+  const id = target.nativeSessionId;
+  if (id == null) return;
+  try {
+    out.set(id, await perItem(target, dependencies));
+  } catch (error) {
+    if (isMissingSessionError(error)) out.set(id, "missing");
+    // Otherwise omit: the caller falls back to per-item deleteNative and
+    // surfaces the real error (never a fabricated outcome).
+  }
+}
+
+/**
+ * Fix-ASC-Speedup §2: ONE shared read-only SQLite verification for a whole
+ * brain_orphan batch. Fail-closed: a missing / locked / unreadable store, or
+ * any id whose summary row reappeared, refuses the ENTIRE batch.
+ */
+export async function verifyBrainOrphanBatchSummary(
+  ids: readonly string[],
+  dependencies: AdapterDependencies,
+): Promise<void> {
+  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  let db: DatabaseSync;
+  try {
+    db = await openReadOnlySqlite(path.join(baseDir, "conversation_summaries.db"));
+  } catch (error) {
+    throw new Error(
+      `Refusing Antigravity brain orphan batch: cannot open conversation_summaries.db read-only (${errorMessage(error, "unknown error")}); fail-closed`,
+    );
+  }
+  try {
+    const summaryIds = new Set<string>();
+    for (const row of allRows(db.prepare("SELECT conversation_id FROM conversation_summaries"))) {
+      if (typeof row.conversation_id === "string") summaryIds.add(row.conversation_id);
+    }
+    for (const id of ids) {
+      if (summaryIds.has(id)) {
+        throw new Error(
+          `Refusing Antigravity brain orphan batch: a summary row reappeared for ${id} (fail-closed)`,
+        );
+      }
+    }
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // Best-effort close.
+    }
+  }
+}
+
+export interface BrainBatchItemResult {
+  id: string;
+  status: "deleted" | "missing" | "failed";
+  error: string | null;
+}
+
+/**
+ * Fix-ASC-Speedup §2: bounded-concurrency brain_orphan batch deletion. Opens
+ * the shared read-only SQLite ONCE (fail-closed), then deletes independent
+ * directories with at most BRAIN_DELETE_CONCURRENCY workers. Each item keeps
+ * the FULL deleteBrainOrphan signature re-verification (realpath root, no
+ * conversation files, staleness, rm retries, post-delete disk check); only the
+ * summary-row reopen is shared. Every settled item is reported immediately via
+ * `onResult` (the caller writes its audit line + progress); the signal is
+ * checked before dispatching each next item, already-dispatched items finish.
+ */
+export async function deleteBrainOrphanBatch(
+  ids: readonly string[],
+  dependencies: AdapterDependencies,
+  hooks: {
+    signal?: AbortSignal;
+    onResult: (result: BrainBatchItemResult) => Promise<void> | void;
+  },
+): Promise<void> {
+  await verifyBrainOrphanBatchSummary(ids, dependencies);
+  let cursor = 0;
+  async function worker(): Promise<void> {
+    for (;;) {
+      if (hooks.signal?.aborted) return;
+      const index = cursor;
+      cursor += 1;
+      if (index >= ids.length) return;
+      const id = ids[index]!;
+      let result: BrainBatchItemResult;
+      try {
+        const outcome = await deleteBrainOrphan(id, dependencies, { summaryVerified: true });
+        result = { id, status: outcome, error: null };
+      } catch (error) {
+        result = { id, status: "failed", error: errorMessage(error, "Deletion failed") };
+      }
+      await hooks.onResult(result);
+    }
+  }
+  const workerCount = Math.min(BRAIN_DELETE_CONCURRENCY, ids.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
 }

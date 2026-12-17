@@ -75,6 +75,17 @@ export interface SessionObserver {
   isNativeSessionShared(provider: string, nativeSessionId: string, excludeAgentId: string): boolean;
   get(agentId: string): ObservedAgentEntry | undefined;
   entries(): readonly ObservedAgentEntry[];
+  /**
+   * Fix-ASC-Speedup §3: monotonic mutation sequence for the live-list reuse
+   * gate. Bumped ONLY by sharing-relevant events (snapshot / update / create /
+   * open) — never by `handleDeletion`, so this plugin's own batch cleanup does
+   * not invalidate its own live-list cache.
+   */
+  getMutationSeq(): number;
+  /** True only while the gateway observation stream is healthy. */
+  isObservationHealthy(): boolean;
+  /** Set by the gateway wiring on observation error / disconnect / stop. */
+  setObservationHealthy(healthy: boolean): void;
 }
 
 export function createSessionObserver(dependencies: SessionObserverDependencies): SessionObserver {
@@ -85,6 +96,9 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
 
   const index = new Map<string, ObservedAgentEntry>();
   const suppressed = new Set<string>();
+  // Fix-ASC-Speedup §3: live-list reuse gate state.
+  let mutationSeq = 0;
+  let observationHealthy = false;
 
   /**
    * Resurrection dequeue: the queue premise is "Paseo record externally
@@ -114,6 +128,8 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   }
 
   function applySnapshot(records: readonly PaseoAgentRecord[]): void {
+    mutationSeq += 1;
+    observationHealthy = true;
     const seenIds = new Set<string>();
     for (const record of records) {
       upsert(record);
@@ -130,10 +146,12 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   }
 
   function applyUpdate(record: PaseoAgentRecord): void {
+    mutationSeq += 1;
     upsert(record);
   }
 
   function noteCreated(agent: PluginHookAgent): void {
+    mutationSeq += 1;
     const existing = index.get(agent.id);
     index.set(agent.id, {
       agentId: agent.id,
@@ -146,6 +164,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   }
 
   function noteOpened(request: PluginSessionOpenRequest): void {
+    mutationSeq += 1;
     const existing = index.get(request.agentId);
     index.set(request.agentId, {
       agentId: request.agentId,
@@ -248,5 +267,10 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       return entry ? { ...entry } : undefined;
     },
     entries: () => [...index.values()].map((entry) => ({ ...entry })),
+    getMutationSeq: () => mutationSeq,
+    isObservationHealthy: () => observationHealthy,
+    setObservationHealthy: (healthy) => {
+      observationHealthy = healthy;
+    },
   };
 }

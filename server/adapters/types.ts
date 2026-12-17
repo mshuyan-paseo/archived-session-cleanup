@@ -1,3 +1,5 @@
+import type { Dirent } from "node:fs";
+
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { ProviderLaunchResolver } from "../provider-launch";
 import type { RunCommand } from "../run-command";
@@ -108,6 +110,24 @@ export interface OpenCodeVersionProbe {
   supportsStandalone(dependencies: AdapterDependencies, cwd: string): Promise<boolean>;
 }
 
+/**
+ * Fix-ASC-Speedup §4: per-batch read-only directory listing cache for DSH.
+ * Deleting many DSH sessions formerly re-`readdir`'d the whole `sessions/`
+ * slug level and `projcache/` directory once PER item. The caller creates ONE
+ * index per batch; the listings are cached while every candidate is still
+ * re-verified with a real realpath/stat before deletion (the index never
+ * weakens the CL-F10 symlink/root checks). Without an injection the adapter
+ * keeps its original dynamic directory walk.
+ */
+export interface DshSessionsIndex {
+  /** Cached slug-level listing of the sessions root (one readdir per root). */
+  listSlugs(sessionsRoot: string): Promise<readonly Dirent[]>;
+  /** Cached session-entry listing of one slug directory. */
+  listSessionEntries(slugDir: string): Promise<readonly Dirent[]>;
+  /** Cached projcache listing (one readdir per directory). */
+  listProjcache(projcacheDir: string): Promise<readonly Dirent[]>;
+}
+
 export interface AdapterDependencies {
   runCommand?: RunCommand;
   env?: NodeJS.ProcessEnv;
@@ -125,6 +145,8 @@ export interface AdapterDependencies {
   claudeProjects?: DirectoryIndex;
   /** Shared `opencode --version` probe (see `OpenCodeVersionProbe`); optional. */
   openCodeVersion?: OpenCodeVersionProbe;
+  /** Shared per-batch DSH directory listing cache (see `DshSessionsIndex`). */
+  dshSessions?: DshSessionsIndex;
 }
 
 export interface ProviderLifecycleAdapter {
@@ -143,6 +165,18 @@ export interface ProviderLifecycleAdapter {
     target: NativeTarget,
     dependencies?: AdapterDependencies,
   ): Promise<"deleted" | "missing" | "unsupported">;
+  /**
+   * Fix-ASC-Speedup §1: optional batch native deletion. Returns a per-target
+   * outcome keyed by the unwrapped native session id. Implementations MUST
+   * keep the same safety guarantees as `deleteNative` (manual-only orphan
+   * routing, signature re-verification, fail-closed on uncertainty) and never
+   * report "deleted" without disk/store verification. Callers fall back to
+   * per-item `deleteNative` for any target the batch could not confirm.
+   */
+  deleteNativeBatch?(
+    targets: NativeTarget[],
+    dependencies?: AdapterDependencies,
+  ): Promise<Map<string, "deleted" | "missing" | "unsupported">>;
   /** Read-only scan for strictly-identified ephemeral orphan shells. */
   scanEphemeralOrphans?(context: EphemeralScanContext): Promise<EphemeralScanResult>;
 }

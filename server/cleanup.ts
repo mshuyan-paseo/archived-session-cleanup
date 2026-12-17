@@ -1,6 +1,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
+import type { LiveListReader } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
 
 export interface ArchivedAgentPersistence {
@@ -92,26 +93,7 @@ export async function cleanupArchivedAgent(
   const persistence = record.persistence ?? null;
 
   if (persistence) {
-    const family = resolveProviderFamily(persistence.provider);
-    const nativeId = extractNativeSessionId(record);
-    const shared = allRecords.some((candidate) => {
-      if (candidate.id === record.id || !candidate.persistence) return false;
-      // Aliases of one provider share the same native session namespace.
-      if (resolveProviderFamily(candidate.persistence.provider) !== family) return false;
-      const candidateNativeId = extractNativeSessionId(candidate);
-      if (nativeId !== null && candidateNativeId !== null) {
-        // Canonical comparison (G2-B): dsh `session-<uuid>` and bare `<uuid>`
-        // spellings are the SAME native session.
-        return sameNativeSessionId(family, nativeId, candidateNativeId);
-      }
-      // Fallback when either side cannot be unwrapped: raw id comparison.
-      return (
-        candidate.persistence.sessionId === persistence.sessionId ||
-        (persistence.nativeHandle !== undefined &&
-          candidate.persistence.nativeHandle === persistence.nativeHandle)
-      );
-    });
-    if (shared) {
+    if (isSharedNativeSession(record, allRecords)) {
       return result(record, "provider_shared", {
         error: "Provider session is shared by another Paseo record",
       });
@@ -143,6 +125,42 @@ export async function cleanupArchivedAgent(
   return result(record, "deleted", {
     providerDeleted: Boolean(persistence),
     paseoDeleted: true,
+  });
+}
+
+/**
+ * THE shared-session protective check (CL-F1): does any OTHER live Paseo
+ * record own the same native session as `record`? Family-scoped and canonical
+ * (dsh `session-<uuid>` == bare `<uuid>`), with a raw-id fallback when an
+ * envelope cannot be unwrapped. Extracted so the cleanup service can apply the
+ * identical guard when pre-filtering Antigravity batch candidates BEFORE the
+ * batch CLI call; `cleanupArchivedAgent` keeps using it for every serial /
+ * concurrent per-item delete. A record without persistence is never shared.
+ */
+export function isSharedNativeSession(
+  record: ArchivedAgentRecord,
+  allRecords: readonly ArchivedAgentRecord[],
+): boolean {
+  const persistence = record.persistence ?? null;
+  if (!persistence) return false;
+  const family = resolveProviderFamily(persistence.provider);
+  const nativeId = extractNativeSessionId(record);
+  return allRecords.some((candidate) => {
+    if (candidate.id === record.id || !candidate.persistence) return false;
+    // Aliases of one provider share the same native session namespace.
+    if (resolveProviderFamily(candidate.persistence.provider) !== family) return false;
+    const candidateNativeId = extractNativeSessionId(candidate);
+    if (nativeId !== null && candidateNativeId !== null) {
+      // Canonical comparison (G2-B): dsh `session-<uuid>` and bare `<uuid>`
+      // spellings are the SAME native session.
+      return sameNativeSessionId(family, nativeId, candidateNativeId);
+    }
+    // Fallback when either side cannot be unwrapped: raw id comparison.
+    return (
+      candidate.persistence.sessionId === persistence.sessionId ||
+      (persistence.nativeHandle !== undefined &&
+        candidate.persistence.nativeHandle === persistence.nativeHandle)
+    );
   });
 }
 
@@ -196,6 +214,13 @@ export async function recheckLiveBeforeDelete(input: {
   paseo: PaseoApi;
   gateway: Pick<PaseoGateway, "listAgents" | "refreshAgent">;
   record: ArchivedAgentRecord;
+  /**
+   * Fix-ASC-Speedup §3: optional gated live-list reader shared across the batch.
+   * The per-target read-only `ref.refresh()` above is ALWAYS executed; only the
+   * full-list sharing check below reuses the cache when safe. Without a reader
+   * (legacy fixtures) the full list is real-fetched every item.
+   */
+  liveList?: LiveListReader;
 }): Promise<LiveDeleteRecheckOutcome> {
   const { paseo, gateway, record } = input;
   const hasRef = typeof paseo.agents?.ref === "function";
@@ -222,7 +247,9 @@ export async function recheckLiveBeforeDelete(input: {
   }
   let liveRecords;
   try {
-    liveRecords = await gateway.listAgents(paseo);
+    liveRecords = input.liveList
+      ? await input.liveList.read()
+      : await gateway.listAgents(paseo);
   } catch (error) {
     return {
       ok: false,

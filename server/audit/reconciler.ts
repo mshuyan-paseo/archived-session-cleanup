@@ -62,8 +62,19 @@ import {
   sameNativeSessionId,
 } from "../adapters/registry";
 import { createClaudeProjectsIndex } from "../adapters/claude";
-import type { ProviderLifecycleAdapter } from "../adapters/types";
+import { createDshSessionsIndex } from "../adapters/dsh";
+import {
+  ANTIGRAVITY_CLI_BATCH_SIZE,
+  deleteBrainOrphanBatch,
+  type BrainBatchItemResult,
+} from "../adapters/antigravity";
+import type { NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
 import { errorMessage } from "../adapters/util";
+import {
+  createLiveListReader,
+  type LiveListGuard,
+  type LiveListReader,
+} from "../live-list";
 import type {
   PaseoAgentRecord,
   PaseoGateway,
@@ -129,6 +140,12 @@ export interface AuditDependencies {
   hardDeleteBatchLimit?: number;
   /** Fix-ASC-Timeout: archive batch cap override; defaults to ARCHIVE_REPAIR_BATCH_LIMIT. */
   archiveBatchLimit?: number;
+  /**
+   * Fix-ASC-Speedup §3: observation-sequence gate for reusing the live full
+   * agent list across a repair task's pre-delete re-checks (119 reads -> 1–2).
+   * Without it (every legacy fixture) each re-check real-fetches, unchanged.
+   */
+  liveListGuard?: LiveListGuard;
 }
 
 export const HARD_DELETE_CONFIRM_ERROR =
@@ -234,10 +251,13 @@ type HardDeleteLiveGuard =
 async function verifyLiveBeforeHardDelete(
   dependencies: AuditDependencies,
   target: { provider: string; nativeSessionId: string; excludeAgentId?: string },
+  liveList?: LiveListReader,
 ): Promise<HardDeleteLiveGuard> {
   let agents: PaseoAgentRecord[];
   try {
-    agents = await dependencies.gateway.listAgents(dependencies.paseo);
+    agents = liveList
+      ? await liveList.read()
+      : await dependencies.gateway.listAgents(dependencies.paseo);
   } catch {
     return { ok: false, status: "failed", error: LIVE_LIST_UNAVAILABLE_ERROR };
   }
@@ -277,7 +297,7 @@ interface ConsistencySnapshot {
  */
 async function collectConsistencySnapshot(
   dependencies: AuditDependencies,
-  options?: { categories?: ReadonlySet<AuditCategory>; signal?: AbortSignal },
+  options?: { categories?: ReadonlySet<AuditCategory>; signal?: AbortSignal; liveList?: LiveListReader },
 ): Promise<ConsistencySnapshot> {
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
   const adapters = dependencies.adapters ?? allAdapters;
@@ -291,7 +311,9 @@ async function collectConsistencySnapshot(
   let agents: PaseoAgentRecord[] = [];
   let agentsAvailable = true;
   try {
-    agents = await dependencies.gateway.listAgents(dependencies.paseo);
+    agents = options?.liveList
+      ? await options.liveList.read()
+      : await dependencies.gateway.listAgents(dependencies.paseo);
   } catch (error) {
     agentsAvailable = false;
     warnings.push(
@@ -485,11 +507,22 @@ export async function runConsistencyRepair(
   const repairStartedAt = now().getTime();
   onProgress?.({ phase: "scanning", detail: "正在收集一致性快照…" });
 
+  // Fix-ASC-Speedup §3: one gated live-list reader shared by the entry snapshot
+  // and every pre-delete re-check (119 full reads -> 1–2 when healthy/quiescent).
+  // Without a guard (legacy fixtures) it real-fetches every call, unchanged.
+  const liveList = createLiveListReader(
+    dependencies.paseo,
+    dependencies.gateway,
+    dependencies.liveListGuard,
+    () => now().getTime(),
+  );
+
   // Same snapshot collection as the audit: no dryRun/execution divergence.
   // Fix-ASC-Timeout: only the selected categories are scanned.
   const snapshot = await collectConsistencySnapshot(dependencies, {
     categories: new Set(input.categories),
     signal,
+    liveList,
   });
   const report = snapshot.report;
   const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
@@ -500,6 +533,8 @@ export async function runConsistencyRepair(
   const results: RepairResult[] = [];
   // One directory walk per repair run for adapters that scan opaque directories.
   const claudeProjects = createClaudeProjectsIndex();
+  // Fix-ASC-Speedup §4: one DSH directory-listing cache per repair run.
+  const dshSessions = createDshSessionsIndex();
 
   const confirmIds = new Set(input.confirmTargetIds ?? []);
 
@@ -779,121 +814,228 @@ export async function runConsistencyRepair(
         }
       }
     } else if (category === "ephemeralOrphans") {
-      for (const item of report.ephemeralOrphans) {
-        if (signal?.aborted) break;
-        const action = `删除临时空壳孤儿（${item.reason}）`;
-        if (input.dryRun) {
-          pushWithProgress(
-            category,
-            item.nativeSessionId,
-            action,
-            snapshot.agentsAvailable ? "planned" : "skipped",
-            snapshot.agentsAvailable ? null : LIVE_LIST_UNAVAILABLE_PREVIEW,
-          );
-          continue;
-        }
-        if (!snapshot.agentsAvailable) {
-          pushWithProgress(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
-          continue;
-        }
-        if (!confirmIds.has(item.nativeSessionId)) {
-          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
-          continue;
-        }
-        const adapter = getAdapter(item.provider);
-        if (!adapter?.capabilities.hardDelete) {
-          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
-          continue;
-        }
-        const gate = hardDeleteGate();
-        if (gate) {
-          pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
-          continue;
-        }
-        // Layer 3: the SAME pre-delete live re-check residuals use (symmetric guard).
-        // The shell is ownerless: omit excludeAgentId so the guard's ownerless
-        // branch treats ANY live holder of this native session as a sharer.
-        const guard = await verifyLiveBeforeHardDelete(dependencies, {
+      const adapterDeps = {
+        env: dependencies.env,
+        home: dependencies.home,
+        launchResolver: dependencies.launchResolver,
+        claudeProjects,
+        dshSessions,
+      };
+      const targetFor = (item: EphemeralOrphanItem): NativeTarget => ({
+        record: {
+          id: ephemeralRecordId(item.nativeSessionId),
+          provider: item.provider,
+          cwd: paseoHome,
+          archivedAt: null,
+          persistence: { provider: item.provider, sessionId: item.nativeSessionId },
+          // CL-F4: manual-only Antigravity orphans (brain/jetbox) are routed to
+          // their guarded root-contained rm path instead of the agy CLI.
+          metadata: isManualOnlyOrphanReason(item.reason)
+            ? { cleanupOrphanReason: item.reason }
+            : null,
+        },
+        nativeSessionId: item.nativeSessionId,
+      });
+      const auditItem = (
+        item: EphemeralOrphanItem,
+        status: "deleted" | "missing" | "skipped" | "failed",
+        error: string | null,
+      ) =>
+        audit({
+          category,
+          targetId: item.nativeSessionId,
           provider: item.provider,
           nativeSessionId: item.nativeSessionId,
+          status,
+          error,
         });
-        if (!guard.ok) {
-          pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
-          await audit({
-            category,
-            targetId: item.nativeSessionId,
-            provider: item.provider,
-            nativeSessionId: item.nativeSessionId,
-            status: guard.status,
-            error: guard.error,
-          });
-          continue;
-        }
-        hardDeletesStarted += 1;
+      // The proven per-item delete + immediate audit + progress, shared by the
+      // legacy loop and every batch fallback (never a fabricated outcome).
+      const deleteAndAudit = async (
+        item: EphemeralOrphanItem,
+        adapter: ProviderLifecycleAdapter,
+      ): Promise<void> => {
+        const action = `删除临时空壳孤儿（${item.reason}）`;
         try {
-          const result = await adapter.deleteNative(
-            {
-              record: {
-                id: ephemeralRecordId(item.nativeSessionId),
-                provider: item.provider,
-                cwd: paseoHome,
-                archivedAt: null,
-                persistence: { provider: item.provider, sessionId: item.nativeSessionId },
-                // CL-F4: manual-only Antigravity orphans (brain/jetbox) are
-                // routed to their guarded root-contained rm path instead of
-                // `agy conversations clean` (which returns "not found" for
-                // ids without a summary row). The adapter re-verifies the
-                // FULL orphan signature before deleting anything.
-                metadata: isManualOnlyOrphanReason(item.reason)
-                  ? { cleanupOrphanReason: item.reason }
-                  : null,
-              },
-              nativeSessionId: item.nativeSessionId,
-            },
-            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects },
-          );
+          const result = await adapter.deleteNative(targetFor(item), adapterDeps);
           if (result === "missing") {
             pushWithProgress(category, item.nativeSessionId, action, "skipped", "Already gone");
-            await audit({
-              category,
-              targetId: item.nativeSessionId,
-              provider: item.provider,
-              nativeSessionId: item.nativeSessionId,
-              status: "missing",
-              error: null,
-            });
+            await auditItem(item, "missing", null);
           } else if (result === "unsupported") {
             pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
-            await audit({
-              category,
-              targetId: item.nativeSessionId,
-              provider: item.provider,
-              nativeSessionId: item.nativeSessionId,
-              status: "skipped",
-              error: "Provider deletion unsupported",
-            });
+            await auditItem(item, "skipped", "Provider deletion unsupported");
           } else {
             pushWithProgress(category, item.nativeSessionId, action, "repaired");
-            await audit({
-              category,
-              targetId: item.nativeSessionId,
-              provider: item.provider,
-              nativeSessionId: item.nativeSessionId,
-              status: "deleted",
-              error: null,
-            });
+            await auditItem(item, "deleted", null);
           }
         } catch (error) {
           const message = errorMessage(error, "Deletion failed");
           pushWithProgress(category, item.nativeSessionId, action, "failed", message);
-          await audit({
-            category,
-            targetId: item.nativeSessionId,
-            provider: item.provider,
-            nativeSessionId: item.nativeSessionId,
-            status: "failed",
-            error: message,
+          await auditItem(item, "failed", message);
+        }
+      };
+      const settleNativeOutcome = async (
+        item: EphemeralOrphanItem,
+        outcome: "deleted" | "missing" | "unsupported",
+      ): Promise<void> => {
+        const action = `删除临时空壳孤儿（${item.reason}）`;
+        if (outcome === "missing") {
+          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Already gone");
+          await auditItem(item, "missing", null);
+        } else if (outcome === "unsupported") {
+          pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+          await auditItem(item, "skipped", "Provider deletion unsupported");
+        } else {
+          pushWithProgress(category, item.nativeSessionId, action, "repaired");
+          await auditItem(item, "deleted", null);
+        }
+      };
+
+      // Fix-ASC-Speedup §1/§2: the real Antigravity adapter exposes a batch
+      // interface — group confirmed zero-step shells into one CLI batch and
+      // brain orphans into one shared-SQLite bounded-concurrency delete. Mock
+      // adapters (no deleteNativeBatch) keep the proven per-item loop below.
+      const batchAdapter = getAdapter("antigravity");
+      const useBatch = !input.dryRun && batchAdapter?.deleteNativeBatch !== undefined;
+      if (useBatch) {
+        const cliTargets: NativeTarget[] = [];
+        const cliItems: EphemeralOrphanItem[] = [];
+        const brainIds: string[] = [];
+        const brainItems: EphemeralOrphanItem[] = [];
+        const perItem: Array<{ item: EphemeralOrphanItem; adapter: ProviderLifecycleAdapter }> = [];
+        for (const item of report.ephemeralOrphans) {
+          if (signal?.aborted) break;
+          const action = `删除临时空壳孤儿（${item.reason}）`;
+          if (!snapshot.agentsAvailable) {
+            pushWithProgress(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+            continue;
+          }
+          if (!confirmIds.has(item.nativeSessionId)) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
+            continue;
+          }
+          const adapter = getAdapter(item.provider);
+          if (!adapter?.capabilities.hardDelete) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+            continue;
+          }
+          const gate = hardDeleteGate();
+          if (gate) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
+            continue;
+          }
+          const guard = await verifyLiveBeforeHardDelete(
+            dependencies,
+            { provider: item.provider, nativeSessionId: item.nativeSessionId },
+            liveList,
+          );
+          if (!guard.ok) {
+            pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
+            await auditItem(item, guard.status, guard.error);
+            continue;
+          }
+          hardDeletesStarted += 1;
+          if (adapter.id === "antigravity" && item.reason === "brain_orphan") {
+            brainIds.push(item.nativeSessionId);
+            brainItems.push(item);
+          } else if (adapter.id === "antigravity" && !isManualOnlyOrphanReason(item.reason)) {
+            cliTargets.push(targetFor(item));
+            cliItems.push(item);
+          } else {
+            perItem.push({ item, adapter });
+          }
+        }
+        // brain_orphan: ONE shared read-only SQLite verification + bounded concurrency.
+        if (brainIds.length > 0 && !signal?.aborted) {
+          const brainById = new Map(brainItems.map((item) => [item.nativeSessionId, item]));
+          await deleteBrainOrphanBatch(brainIds, adapterDeps, {
+            signal,
+            onResult: async (result: BrainBatchItemResult) => {
+              const item = brainById.get(result.id);
+              if (!item) return;
+              if (result.status === "failed") {
+                const action = `删除临时空壳孤儿（${item.reason}）`;
+                pushWithProgress(category, item.nativeSessionId, action, "failed", result.error);
+                await auditItem(item, "failed", result.error);
+              } else {
+                await settleNativeOutcome(item, result.status);
+              }
+            },
           });
+        }
+        // zero-step CLI batch: <=25 ids per call, signal checked between slices.
+        for (let start = 0; start < cliTargets.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
+          if (signal?.aborted) break;
+          const sliceTargets = cliTargets.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
+          const sliceItems = cliItems.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
+          let outcomes = new Map<string, "deleted" | "missing" | "unsupported">();
+          try {
+            outcomes = await batchAdapter!.deleteNativeBatch!(sliceTargets, adapterDeps);
+          } catch {
+            outcomes = new Map();
+          }
+          for (const item of sliceItems) {
+            const outcome = outcomes.get(item.nativeSessionId);
+            if (outcome === undefined) {
+              const adapter = getAdapter(item.provider);
+              if (adapter) await deleteAndAudit(item, adapter);
+            } else {
+              await settleNativeOutcome(item, outcome);
+            }
+          }
+        }
+        // jetbox + non-antigravity confirmed targets: proven per-item path.
+        for (const { item, adapter } of perItem) {
+          if (signal?.aborted) break;
+          await deleteAndAudit(item, adapter);
+        }
+      } else {
+        for (const item of report.ephemeralOrphans) {
+          if (signal?.aborted) break;
+          const action = `删除临时空壳孤儿（${item.reason}）`;
+          if (input.dryRun) {
+            pushWithProgress(
+              category,
+              item.nativeSessionId,
+              action,
+              snapshot.agentsAvailable ? "planned" : "skipped",
+              snapshot.agentsAvailable ? null : LIVE_LIST_UNAVAILABLE_PREVIEW,
+            );
+            continue;
+          }
+          if (!snapshot.agentsAvailable) {
+            pushWithProgress(category, item.nativeSessionId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+            continue;
+          }
+          if (!confirmIds.has(item.nativeSessionId)) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
+            continue;
+          }
+          const adapter = getAdapter(item.provider);
+          if (!adapter?.capabilities.hardDelete) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
+            continue;
+          }
+          const gate = hardDeleteGate();
+          if (gate) {
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
+            continue;
+          }
+          // Layer 3: the SAME pre-delete live re-check residuals use (symmetric
+          // guard). The shell is ownerless: omit excludeAgentId so ANY live
+          // holder of this native session counts as a sharer.
+          const guard = await verifyLiveBeforeHardDelete(
+            dependencies,
+            { provider: item.provider, nativeSessionId: item.nativeSessionId },
+            liveList,
+          );
+          if (!guard.ok) {
+            pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
+            await auditItem(item, guard.status, guard.error);
+            continue;
+          }
+          hardDeletesStarted += 1;
+          await deleteAndAudit(item, adapter);
         }
       }
     } else if (category === "uncleanedNativeResiduals") {
@@ -940,7 +1082,7 @@ export async function runConsistencyRepair(
           provider: entry.provider,
           nativeSessionId: entry.nativeSessionId,
           excludeAgentId: entry.agentId,
-        });
+        }, liveList);
         if (!guard.ok) {
           pushWithProgress(category, item.agentId, action, guard.status, guard.error);
           await audit({
@@ -966,7 +1108,7 @@ export async function runConsistencyRepair(
               },
               nativeSessionId: entry.nativeSessionId,
             },
-            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects },
+            { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects, dshSessions },
           );
           if (result === "unsupported") {
             await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");

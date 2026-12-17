@@ -96,8 +96,8 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
 
     const transcriptPath = matches[0]!;
     const siblingDir = path.join(path.dirname(transcriptPath), sessionId);
-    await rm(transcriptPath, { force: true });
-    await rm(siblingDir, { recursive: true, force: true });
+    await rm(transcriptPath, { force: true, maxRetries: 3, retryDelay: 50 });
+    await rm(siblingDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 
     // A destructive operation must be verified against real on-disk state:
     // only report "deleted" once BOTH the transcript and its sibling directory
@@ -140,7 +140,7 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
           `Refusing to delete Claude ${byproductRootName}/${sessionId}: resolved path escapes its root`,
         );
       }
-      await rm(victim, { recursive: true, force: true });
+      await rm(victim, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       if (await pathExists(victim)) {
         throw new Error(
           `Claude ${byproductRootName}/${sessionId} deletion did not take effect on disk`,
