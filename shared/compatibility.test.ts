@@ -7,7 +7,7 @@ const manifest = JSON.parse(
   readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
 );
 
-test.each(["0.21.4", "0.21.5", "1.0.0"])(
+test.each(["0.21.5", "1.0.0"])(
   "keeps the archive entry available to supported clients on Paseo %s",
   (version) => {
     expect(() =>
@@ -16,8 +16,8 @@ test.each(["0.21.4", "0.21.5", "1.0.0"])(
   },
 );
 
-test.each(["0.21.3", "0.21.2", "0.21.1", "0.20.3", "0.15.0"])(
-  "rejects clients below the >=0.21.4 requirement (Paseo %s)",
+test.each(["0.21.4", "0.21.3", "0.21.2", "0.21.1", "0.20.3", "0.15.0"])(
+  "rejects clients below the >=0.21.5 requirement (Paseo %s)",
   (version) => {
     expect(() =>
       assertPluginCompatibility({ ...manifest, version, runtime: "app" }),

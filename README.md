@@ -473,3 +473,34 @@ FIVE — codex, opencode, claude, dsh/dsh-managed, antigravity.
   narrative was removed. SDK aligned to `@getpaseo/plugin` / `@getpaseo/client`
   / `@getpaseo/protocol` `0.21.5` (package.json and lockfile). Compatibility
   tests now accept 0.21.4/0.21.5/1.0.0 and reject 0.21.3 and older.
+
+2026-12-17 (Impl-3, A-ASC-1 IPC unification + fleet floor): the hand-written
+`DaemonTransport` in `server/paseo/local-transport.ts` (send drain wait, close
+code/reason normalization, binaryType, early-close error suppression — about
+100 lines duplicating the official wrapper) is replaced by the official
+`createWebSocketTransportFactory` from
+`@getpaseo/client/internal/daemon-client-websocket-transport` with only a custom
+`createConnection` dial function, the same shape as antigravity-accounts
+(`server/paseo-client.ts`) and dsh-orchestrator (`server/local-daemon.ts`).
+
+- The upstream 21b2705 dial shape is unchanged: fixed `ws://localhost/ws` URL,
+  `createConnection: () => net.connect(socketPath)`, `maxPayload` 100 MiB
+  (required on Windows named pipes with Node >= 24 autoSelectFamily).
+- `socket.once("close", () => socket.terminate())` (pipe/socket handle release
+  even when the peer never answers the close frame) is kept INSIDE the custom
+  dial function.
+- `withOwnerFallback` is untouched: the one-shot pre-open fallback still decides
+  strictly on `!opened` (never on error codes), stays local-only, and the
+  official wrapper's ErrorEvent-wrapped errors do not affect that decision.
+- `requirements.paseo` raised from `>=0.21.4` to `>=0.21.5` (fleet-unified
+  floor). Compatibility tests now accept 0.21.5/1.0.0 and reject 0.21.4 and
+  older. OVERVIEW/README narrative corrected: verified against 0.21.5, the
+  daemon still writes `local-credential` unconditionally and `paseo.pid` carries
+  no `ownerEndpoint` — the legacy listen track is the effective main path; the
+  owner track is forward-compatible retention.
+- Hard constraints unchanged: Devin stays retired, no single-session unarchive,
+  brain/jetbox orphans stay manual-confirmation-only with the UI risk warning,
+  and the pre-delete `refresh()` fail-closed liveness check plus symlink safety
+  boundaries are untouched. Real OS-level IPC integration tests
+  (`local-ipc-integration.test.ts`) and the gateway suite re-run green against
+  the unified transport.

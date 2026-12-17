@@ -1,5 +1,7 @@
 import { connect as netConnect } from "node:net";
 
+import { createWebSocketTransportFactory } from "@getpaseo/client/internal/daemon-client-websocket-transport";
+import type { WebSocketLike } from "@getpaseo/client/internal/daemon-client-transport-types";
 import { createHostTransportFactory } from "@getpaseo/client/node/lean";
 import { parseHostTarget } from "@getpaseo/protocol/host-target";
 import { WebSocket } from "ws";
@@ -23,6 +25,10 @@ import { resolveLocalDaemonEndpoint } from "./local-daemon";
  * the connect options and Node's autoSelectFamily then dials TCP
  * `localhost:80` instead of the pipe (verified ECONNREFUSED on Node 24.18).
  * TCP endpoints keep the SDK's public `createHostTransportFactory`.
+ * The IPC dial reuses the official `createWebSocketTransportFactory` wrapper
+ * (drain wait, close code/reason normalization, binaryType, early-close error
+ * suppression) with only the dial function custom — the same shape as
+ * antigravity-accounts and dsh-orchestrator (A-ASC-1).
  *
  * When an attempt dials an owner IPC endpoint and a validated local fallback
  * listen exists, a transport-unreachable failure BEFORE the socket opens
@@ -56,109 +62,34 @@ function openTransport(address: string, attemptOptions: TransportAttemptOptions)
     target = null;
   }
   if (target?.kind === "socket" && target.socketPath) {
-    return createIpcTransport(target.socketPath, attemptOptions);
+    return createIpcTransportFactory(target.socketPath)(attemptOptions);
   }
   return createHostTransportFactory(address)(attemptOptions);
 }
 
 /**
- * A DaemonTransport over one `ws` WebSocket dialing a local IPC endpoint.
- * Event semantics mirror the SDK's createWebSocketTransportFactory: open /
- * close({code, reason}) / error(Error) / message(data, isBinary), send gated
- * on readyState with a bounded drain wait, close codes/reasons normalized to
- * what every WebSocket runtime accepts.
+ * IPC dial factory (A-ASC-1): the official `createWebSocketTransportFactory`
+ * owns every transport semantic (send gated on readyState with a bounded drain
+ * wait, close code/reason normalization, binaryType, early-close error
+ * suppression); only the dial function is custom, keeping the upstream 21b2705
+ * `createConnection` shape that Windows named pipes need on Node >= 24.
  */
-function createIpcTransport(socketPath: string, attemptOptions: TransportAttemptOptions): DaemonTransport {
-  const socket = new WebSocket("ws://localhost/ws", attemptOptions.protocols, {
-    headers: attemptOptions.headers,
-    createConnection: () => netConnect(socketPath),
-    maxPayload: 100 * 1024 * 1024,
+function createIpcTransportFactory(socketPath: string) {
+  return createWebSocketTransportFactory((_url, options) => {
+    const socket = new WebSocket("ws://localhost/ws", options?.protocols, {
+      headers: options?.headers,
+      createConnection: () => netConnect(socketPath),
+      maxPayload: 100 * 1024 * 1024,
+    });
+    // Release the pipe/socket handle even if the peer never answers the close
+    // frame. Kept inside the dial function so every official-wrapper transport
+    // over this dial inherits it (A-ASC-1 implementation note).
+    socket.once("close", () => socket.terminate());
+    // @types/ws types addEventListener with a narrow event-name union; the
+    // official wrapper only uses the loose WebSocketLike surface, which ws
+    // satisfies at runtime (same dial shape as antigravity-accounts / dsh).
+    return socket as unknown as WebSocketLike;
   });
-  try {
-    socket.binaryType = "arraybuffer";
-  } catch {
-    // no-op
-  }
-  // Release the pipe/socket handle even if the peer never answers the close frame.
-  socket.once("close", () => socket.terminate());
-
-  return {
-    supportsDrain: true,
-    local: true,
-    send(data) {
-      if (socket.readyState !== 1) {
-        throw new Error(`WebSocket not open (readyState=${socket.readyState})`);
-      }
-      socket.send(data);
-      if (socket.bufferedAmount > 1024 * 1024) {
-        return new Promise<void>((resolve, reject) => {
-          const drain = () => {
-            if (socket.readyState !== 1) {
-              reject(new Error("WebSocket closed while draining"));
-              return;
-            }
-            if (socket.bufferedAmount <= 1024 * 1024) {
-              resolve();
-              return;
-            }
-            setTimeout(drain, 10);
-          };
-          drain();
-        });
-      }
-    },
-    close(code, reason) {
-      // Closing a connecting `ws` socket can emit an error; keep a temporary
-      // no-op handler so teardown never crashes with an unhandled error event.
-      const noop = () => {};
-      socket.on("error", noop);
-      socket.once("close", () => socket.off("error", noop));
-      try {
-        socket.close(sendableCloseCode(code), sendableCloseReason(reason));
-      } catch {
-        socket.terminate();
-      }
-    },
-    onOpen(handler) {
-      socket.on("open", handler);
-      return () => socket.off("open", handler);
-    },
-    onClose(handler) {
-      const listener = (code: number, reason: Buffer) => handler({ code, reason: reason?.toString() ?? "" });
-      socket.on("close", listener);
-      return () => socket.off("close", listener);
-    },
-    onError(handler) {
-      socket.on("error", handler);
-      return () => socket.off("error", handler);
-    },
-    onMessage(handler) {
-      const listener = (data: unknown, isBinary: boolean) => handler(data, isBinary);
-      socket.on("message", listener);
-      return () => socket.off("message", listener);
-    },
-  };
-}
-
-/** WHATWG close codes: 1000 or 3000-4999 only (mirrors the SDK normalization). */
-function sendableCloseCode(code: number | undefined): number {
-  if (code === 1000 || (code !== undefined && code >= 3000 && code <= 4999)) return code;
-  return 1000;
-}
-
-const MAX_CLOSE_REASON_BYTES = 123;
-function sendableCloseReason(reason: string | undefined): string | undefined {
-  if (reason === undefined) return undefined;
-  const encoder = new TextEncoder();
-  if (encoder.encode(reason).byteLength <= MAX_CLOSE_REASON_BYTES) return reason;
-  let truncated = "";
-  let bytes = 0;
-  for (const character of reason) {
-    bytes += encoder.encode(character).byteLength;
-    if (bytes > MAX_CLOSE_REASON_BYTES) break;
-    truncated += character;
-  }
-  return truncated;
 }
 
 /**

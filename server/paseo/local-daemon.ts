@@ -24,7 +24,9 @@ import { isLocalHostTarget, parseHostTarget } from "@getpaseo/protocol/host-targ
  * so no `local-credential` is read and no hello credential is sent. Without it
  * the legacy track resolves `paseo.pid.listen` → `config.json daemon.listen` →
  * `127.0.0.1:6767` exactly as before, and the credential read stays tolerant
- * of a missing file (new daemons no longer write `local-credential`).
+ * of a missing file. Verified against 0.21.5: the daemon still writes
+ * `local-credential` unconditionally, so the legacy listen track is the
+ * effective main path; the owner track is forward-compatible retention.
  */
 
 function unavailable(reason: string): Error {
