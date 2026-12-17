@@ -245,6 +245,10 @@ export function ArchivedCleanupScreen({
           finalizeRef.current(snapshot);
         }
       } catch (error) {
+        // Fix-ASC-Polish §5: a failed start must not leak preview/preserve state
+        // into the next operation (e.g. a later pure dry-run preview).
+        hardConfirmPending.current = null;
+        preserveRepairResults.current = false;
         if (!alive.current) return;
         toast.error(error instanceof Error ? error.message : String(error));
       }
@@ -433,6 +437,9 @@ export function ArchivedCleanupScreen({
 
   const runRepair = useCallback(
     (category: AuditCategory, dryRun: boolean) => {
+      // Fix-ASC-Polish §5: a plain repair/preview never carries a stale wrench
+      // preview category (a prior failed start must not pollute this run).
+      hardConfirmPending.current = null;
       void beginOperation({ kind: "repair", categories: [category], dryRun });
     },
     [beginOperation],
@@ -500,7 +507,12 @@ export function ArchivedCleanupScreen({
           setRepairResultsExpanded(false);
         }
         setHardConfirm(null);
-        toast.show("体检完成", { variant: "success" });
+        // Fix-ASC-Polish §3: the post-repair automatic re-audit (preserve=true)
+        // silently refreshes the audit data; only a user-initiated audit toasts,
+        // so it never overrides the "修复完成 / 部分修复失败 / 修复已取消" toast.
+        if (!preserve) {
+          toast.show("体检完成", { variant: "success" });
+        }
       } else if (snapshot.status === "cancelled") {
         toast.show("体检已取消", { variant: "info" });
       } else if (snapshot.status === "failed") {
@@ -524,12 +536,15 @@ export function ArchivedCleanupScreen({
         toast.show(`修复已取消，已执行 ${executed} 项`, { variant: "info" });
       } else if (failures.length > 0) {
         toast.error(failures[0]?.error ?? "部分修复失败");
-      } else if (snapshot.dryRun) {
+      } else if (snapshot.dryRun && !pendingCategory) {
+        // Fix-ASC-Polish §4: only a pure eye-icon dry-run preview toasts here.
         toast.show(`干跑预览：${rows.length} 项计划动作`, { variant: "success" });
-      } else {
+      } else if (!snapshot.dryRun) {
         toast.show("修复完成", { variant: "success" });
       }
-      // A completed hard-delete preview opens the explicit confirmation card.
+      // Fix-ASC-Polish §4: a wrench-triggered hard-delete preview (pendingCategory)
+      // stays silent on success — 0 targets shows ONE "没有需要清理的项目" toast,
+      // >0 targets silently opens the confirmation card (no extra preview toast).
       if (snapshot.status === "completed" && snapshot.dryRun && pendingCategory) {
         const targets = rows
           .filter((result) => result.status === "planned")

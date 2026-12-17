@@ -177,6 +177,12 @@ export async function cleanupArchivedSessions(
   const deleteProvider =
     dependencies.deleteProviderSession ??
     ((record: ArchivedAgentRecord) => deleteProviderSession(record, adapterDeps));
+  // Fix-ASC-Polish §1: the batched CLI path is ONLY used when the caller did not
+  // inject a custom deleteProviderSession (tests/callers must always win) AND
+  // the real adapter exposes deleteNativeBatch. Otherwise Antigravity flows
+  // through the same per-item cleanupArchivedAgent path as every other provider.
+  const canBatchAntigravity =
+    !dependencies.deleteProviderSession && Boolean(antigravityAdapter.deleteNativeBatch);
   // Fix-ASC-Speedup §3: ONE gated live-list reader shared across the task. The
   // batch-head snapshot below stays a DIRECT real fetch (legacy CL-F1 fixtures
   // count listAgents call order); only the per-item sharing check uses reader.
@@ -347,7 +353,13 @@ export async function cleanupArchivedSessions(
         });
         continue;
       }
-      agCandidates.push({ index, record: live, allRecords: recheck.allRecords });
+      if (canBatchAntigravity) {
+        agCandidates.push({ index, record: live, allRecords: recheck.allRecords });
+      } else {
+        // Injected deleteProviderSession (or no batch interface): the per-item
+        // safe path wins, exactly like the other external-CLI providers.
+        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+      }
       continue;
     }
 
@@ -371,6 +383,11 @@ export async function cleanupArchivedSessions(
   // the adapter verifies on disk and auto-falls back per item internally.
   // Targets the batch cannot settle fall back to the per-item safe path here.
   for (let start = 0; start < agCandidates.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
+    // Fix-ASC-Polish §1: cancellation / synchronous budget also gate the batch
+    // execution phase; skipped candidates keep their null slot and are reported
+    // in remainingIds below (first item never starved).
+    if (dependencies.signal?.aborted) break;
+    if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
     const slice = agCandidates.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
     const targets: NativeTarget[] = slice.map((candidate) => ({
       record: candidate.record,
@@ -385,6 +402,10 @@ export async function cleanupArchivedSessions(
       batchMap = new Map();
     }
     for (const candidate of slice) {
+      // Fix-ASC-Polish §1: the per-candidate settle/fallback loop honors the
+      // same cancellation / budget gate; unprocessed candidates stay null.
+      if (dependencies.signal?.aborted) break;
+      if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
       const nativeId = extractNativeSessionId(candidate.record);
       const outcome = nativeId !== null ? batchMap.get(nativeId) : undefined;
       if (outcome === "deleted" || outcome === "missing") {
@@ -436,13 +457,17 @@ export async function cleanupArchivedSessions(
   // Let every dispatched concurrent delete finish (and audit) before answering.
   await Promise.all(pending);
 
+  // Fix-ASC-Polish §1: results stay in input order; EVERY never-filled slot
+  // (cancelled / over-budget skipped items, including agCandidates the batch
+  // phase never reached) is reported in remainingIds by original input index.
   const results: CleanupResult[] = [];
-  for (const slot of slots) {
+  const remainingIds: string[] = [];
+  for (let index = 0; index < slots.length; index += 1) {
+    const slot = slots[index];
     if (slot) results.push(slot);
+    else remainingIds.push(agentIds[index]!);
   }
   dependencies.onProgress?.({ phase: "finalizing" });
-  if (truncatedAt >= 0) {
-    return { results, truncated: true, remainingIds: agentIds.slice(truncatedAt) };
-  }
-  return { results, truncated: false, remainingIds: [] };
+  const truncated = truncatedAt >= 0 || remainingIds.length > 0;
+  return { results, truncated, remainingIds };
 }

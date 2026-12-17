@@ -65,6 +65,7 @@ import { createClaudeProjectsIndex } from "../adapters/claude";
 import { createDshSessionsIndex } from "../adapters/dsh";
 import {
   ANTIGRAVITY_CLI_BATCH_SIZE,
+  antigravityAdapter,
   deleteBrainOrphanBatch,
   type BrainBatchItemResult,
 } from "../adapters/antigravity";
@@ -898,6 +899,18 @@ export async function runConsistencyRepair(
       const batchAdapter = getAdapter("antigravity");
       const useBatch = !input.dryRun && batchAdapter?.deleteNativeBatch !== undefined;
       if (useBatch) {
+        // Fix-ASC-Polish §2: the synchronous finite budget also gates the batch
+        // EXECUTION phase (background tasks pass Infinity and run to completion).
+        const budgetExhausted = (): boolean =>
+          Number.isFinite(repairBudgetMs) &&
+          hardDeletesStarted > 0 &&
+          now().getTime() - repairStartedAt >= repairBudgetMs;
+        const skipBudget = (items: readonly EphemeralOrphanItem[]): void => {
+          for (const item of items) {
+            const action = `删除临时空壳孤儿（${item.reason}）`;
+            pushWithProgress(category, item.nativeSessionId, action, "skipped", REPAIR_BUDGET_EXHAUSTED);
+          }
+        };
         const cliTargets: NativeTarget[] = [];
         const cliItems: EphemeralOrphanItem[] = [];
         const brainIds: string[] = [];
@@ -935,7 +948,11 @@ export async function runConsistencyRepair(
             continue;
           }
           hardDeletesStarted += 1;
-          if (adapter.id === "antigravity" && item.reason === "brain_orphan") {
+          // Fix-ASC-Polish §2: the directly-imported deleteBrainOrphanBatch hits
+          // the REAL disk, so it is only used when the resolved adapter IS the
+          // real antigravityAdapter. A mock getAdapter routes brain orphans to
+          // the per-item path (mock deleteNative) instead of touching real disk.
+          if (adapter.id === "antigravity" && item.reason === "brain_orphan" && batchAdapter === antigravityAdapter) {
             brainIds.push(item.nativeSessionId);
             brainItems.push(item);
           } else if (adapter.id === "antigravity" && !isManualOnlyOrphanReason(item.reason)) {
@@ -947,25 +964,33 @@ export async function runConsistencyRepair(
         }
         // brain_orphan: ONE shared read-only SQLite verification + bounded concurrency.
         if (brainIds.length > 0 && !signal?.aborted) {
-          const brainById = new Map(brainItems.map((item) => [item.nativeSessionId, item]));
-          await deleteBrainOrphanBatch(brainIds, adapterDeps, {
-            signal,
-            onResult: async (result: BrainBatchItemResult) => {
-              const item = brainById.get(result.id);
-              if (!item) return;
-              if (result.status === "failed") {
-                const action = `删除临时空壳孤儿（${item.reason}）`;
-                pushWithProgress(category, item.nativeSessionId, action, "failed", result.error);
-                await auditItem(item, "failed", result.error);
-              } else {
-                await settleNativeOutcome(item, result.status);
-              }
-            },
-          });
+          if (budgetExhausted()) {
+            skipBudget(brainItems);
+          } else {
+            const brainById = new Map(brainItems.map((item) => [item.nativeSessionId, item]));
+            await deleteBrainOrphanBatch(brainIds, adapterDeps, {
+              signal,
+              onResult: async (result: BrainBatchItemResult) => {
+                const item = brainById.get(result.id);
+                if (!item) return;
+                if (result.status === "failed") {
+                  const action = `删除临时空壳孤儿（${item.reason}）`;
+                  pushWithProgress(category, item.nativeSessionId, action, "failed", result.error);
+                  await auditItem(item, "failed", result.error);
+                } else {
+                  await settleNativeOutcome(item, result.status);
+                }
+              },
+            });
+          }
         }
         // zero-step CLI batch: <=25 ids per call, signal checked between slices.
         for (let start = 0; start < cliTargets.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
           if (signal?.aborted) break;
+          if (budgetExhausted()) {
+            skipBudget(cliItems.slice(start));
+            break;
+          }
           const sliceTargets = cliTargets.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
           const sliceItems = cliItems.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
           let outcomes = new Map<string, "deleted" | "missing" | "unsupported">();
@@ -975,6 +1000,7 @@ export async function runConsistencyRepair(
             outcomes = new Map();
           }
           for (const item of sliceItems) {
+            if (signal?.aborted) break;
             const outcome = outcomes.get(item.nativeSessionId);
             if (outcome === undefined) {
               const adapter = getAdapter(item.provider);
@@ -985,8 +1011,13 @@ export async function runConsistencyRepair(
           }
         }
         // jetbox + non-antigravity confirmed targets: proven per-item path.
-        for (const { item, adapter } of perItem) {
+        for (let index = 0; index < perItem.length; index += 1) {
           if (signal?.aborted) break;
+          if (budgetExhausted()) {
+            skipBudget(perItem.slice(index).map((entry) => entry.item));
+            break;
+          }
+          const { item, adapter } = perItem[index]!;
           await deleteAndAudit(item, adapter);
         }
       } else {

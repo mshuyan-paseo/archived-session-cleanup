@@ -17,7 +17,7 @@ import type { PaseoApi } from "@getpaseo/client";
 
 import type { EphemeralOrphanItem } from "../../shared/contracts";
 import { antigravityAdapter } from "../adapters/antigravity";
-import type { ProviderLifecycleAdapter } from "../adapters/types";
+import type { NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
 import { createSessionObserver } from "../state/session-observer";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
@@ -153,6 +153,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await rm(home, { recursive: true, force: true });
 });
 
@@ -308,5 +309,83 @@ describe("liveListGuard: observation-gated live-list reuse across hard deletes",
     );
     expect(report.results[0]).toMatchObject({ status: "failed", error: expect.stringContaining("fail-closed") });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("Fix-ASC-Polish §2: batch execution budget / cancellation / mock-adapter guard", () => {
+  test("finite sync budget skips remaining batch targets with REPAIR_BUDGET_EXHAUSTED", async () => {
+    const ids = Array.from({ length: 30 }, (_, index) => uuid(index + 1));
+    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
+    for (const id of ids) await makeConversationFile(id);
+    let clock = 0;
+    // The batch CLI call consumes the budget synchronously; the second slice
+    // (5 ids) is over budget and skipped, the first slice (25) never starved.
+    cliMocks.run.mockImplementation(async (_deps: unknown, _ids: unknown, _program: unknown, args: string[]) => {
+      clock += 2000;
+      await deleteFromStore(args.slice(3));
+      return { stdout: "Cleaned", stderr: "" };
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
+      { ...deps, now: () => new Date(clock), repairBudgetMs: 1000 },
+    );
+    expect(report.results.filter((r) => r.status === "repaired")).toHaveLength(25);
+    const budgetSkipped = report.results.filter(
+      (r) => r.status === "skipped" && /budget exhausted/.test(r.error ?? ""),
+    );
+    expect(budgetSkipped).toHaveLength(5);
+    expect(cliMocks.run).toHaveBeenCalledTimes(1);
+  });
+
+  test("the per-item fallback loop honors signal.abort() and keeps partial results", async () => {
+    const ids = [uuid(1), uuid(2), uuid(3)];
+    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
+    for (const id of ids) await makeConversationFile(id);
+    const controller = new AbortController();
+    let calls = 0;
+    cliMocks.run.mockImplementation(async (_deps: unknown, _ids: unknown, _program: unknown, args: string[]) => {
+      calls += 1;
+      await deleteFromStore(args.slice(3));
+      if (calls === 1) controller.abort();
+      return { stdout: "Cleaned", stderr: "" };
+    });
+    // Batch settles nothing -> every target falls back to per-item deleteNative.
+    vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockResolvedValue(new Map());
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
+      { ...deps, signal: controller.signal },
+    );
+    // The first fallback item executed; the loop stopped before the rest.
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: ids[0], status: "repaired" });
+  });
+
+  test("a mock getAdapter never invokes the real deleteBrainOrphanBatch disk path", async () => {
+    const id = uuid(1);
+    await makeSummaryDb([]);
+    const dir = await makeBrainDir(id);
+    const deleteNative = vi.fn(async (_target: NativeTarget) => "deleted" as const);
+    const mockAdapter: ProviderLifecycleAdapter = {
+      id: "antigravity",
+      matches: (provider) => provider === "antigravity",
+      capabilities: { hardDelete: true, detectEphemeral: true },
+      extractNativeSessionId: (record) => record.persistence?.sessionId ?? null,
+      deleteNative,
+      deleteNativeBatch: vi.fn(async () => new Map()),
+      scanEphemeralOrphans: async () => ({
+        items: [{ provider: "antigravity", nativeSessionId: id, reason: "brain_orphan", detail: null }],
+        warnings: [],
+      }),
+    };
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [id] },
+      { ...deps, adapters: [mockAdapter], getAdapter: (provider) => (mockAdapter.matches(provider) ? mockAdapter : null) },
+    );
+    // brain routed to the per-item MOCK deleteNative (marker preserved); the
+    // real shared-SQLite batch disk path was never touched.
+    expect(deleteNative).toHaveBeenCalledTimes(1);
+    expect((deleteNative.mock.calls[0]![0].record.metadata as Record<string, unknown>)?.cleanupOrphanReason).toBe("brain_orphan");
+    await expect(stat(dir)).resolves.toBeDefined();
+    expect(report.results[0]).toMatchObject({ targetId: id, status: "repaired" });
   });
 });

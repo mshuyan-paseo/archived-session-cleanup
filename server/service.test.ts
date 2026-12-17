@@ -30,6 +30,10 @@ vi.mock("./adapters/registry", async (importOriginal) => ({
 }));
 import { deleteProviderSession as facadeMock } from "./adapters/registry";
 
+// The vi.mock factory replaces the registry facade at runtime; cast once so the
+// batch-path tests can assert on its mock calls with full typing.
+const facade = facadeMock as unknown as Mock;
+
 /** Task G module 5: services run exclusively on the gateway + official API. */
 
 function deferred<T>() {
@@ -871,16 +875,18 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
   test("Antigravity 多条已归档清理仅调用 1 次批量 CLI，results 严格按输入顺序", async () => {
     records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!), agRecord("ag-2", UUIDS[2]!)];
     const ids = ["ag-0", "ag-1", "ag-2"];
+    facade.mockClear();
     const batch = vi
       .spyOn(antigravityAdapter, "deleteNativeBatch")
       .mockResolvedValue(new Map(UUIDS.slice(0, 3).map((uuid) => [uuid, "deleted" as const])));
-    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
+    // No injected deleteProviderSession: the real batch CLI path is active.
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway });
     expect(batch).toHaveBeenCalledTimes(1);
     // <=25 targets travel in ONE batch call.
     expect(batch.mock.calls[0]![0]).toHaveLength(3);
     expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
     // No per-item fallback was needed.
-    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(facade).not.toHaveBeenCalled();
     expect(outcome.truncated).toBe(false);
     expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
     expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
@@ -889,13 +895,14 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
   test("Antigravity 批量未 settle 的目标自动回退逐条 deleteNative", async () => {
     records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!), agRecord("ag-2", UUIDS[2]!)];
     const ids = ["ag-0", "ag-1", "ag-2"];
+    facade.mockClear();
     // Batch confirms only the first; the other two are omitted -> caller fallback.
     vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockResolvedValue(
       new Map([[UUIDS[0]!, "deleted" as const]]),
     );
-    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway, deleteProviderSession });
-    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
-    expect(deleteProviderSession.mock.calls.map(([record]) => record.id)).toEqual(["ag-1", "ag-2"]);
+    const outcome = await cleanupArchivedSessions(ids, { paseo, gateway });
+    expect(facade).toHaveBeenCalledTimes(2);
+    expect(facade.mock.calls.map(([record]) => record.id)).toEqual(["ag-1", "ag-2"]);
     expect(gateway.deleteAgent).toHaveBeenCalledTimes(3);
     expect(outcome.results.map((result) => result.agentId)).toEqual(ids);
     expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
@@ -903,13 +910,10 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
 
   test("Antigravity 批量 CLI 抛错时整批回退逐条", async () => {
     records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!)];
+    facade.mockClear();
     vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockRejectedValue(new Error("batch boom"));
-    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
-      paseo,
-      gateway,
-      deleteProviderSession,
-    });
-    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], { paseo, gateway });
+    expect(facade).toHaveBeenCalledTimes(2);
     expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
   });
 
@@ -920,7 +924,6 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     const outcome = await cleanupArchivedSessions(["ag-0"], {
       paseo: refPaseo,
       gateway: gw,
-      deleteProviderSession,
     });
     expect(outcome.results[0]!.status).toBe("not_archived");
     expect(batch).not.toHaveBeenCalled();
@@ -938,11 +941,71 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     const outcome = await cleanupArchivedSessions(["ag-0"], {
       paseo: refPaseo,
       gateway: gw,
-      deleteProviderSession,
     });
     expect(outcome.results[0]!.status).toBe("provider_shared");
     expect(batch).not.toHaveBeenCalled();
     expect(gw.deleteAgent).not.toHaveBeenCalled();
+  });
+
+  test("Fix-ASC-Polish §1: 注入 deleteProviderSession 时 Antigravity 绝不走批量 CLI", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!)];
+    const batch = vi.spyOn(antigravityAdapter, "deleteNativeBatch");
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      deleteProviderSession,
+    });
+    // The injected facade wins: no batch CLI, per-item safe path for both.
+    expect(batch).not.toHaveBeenCalled();
+    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(["ag-0", "ag-1"]);
+    expect(outcome.results.every((result) => result.status === "deleted")).toBe(true);
+  });
+
+  test("Fix-ASC-Polish §1: 批量阶段取消时未执行 agCandidates 不丢 remainingIds", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!), agRecord("ag-1", UUIDS[1]!), agRecord("ag-2", UUIDS[2]!)];
+    const controller = new AbortController();
+    vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockImplementation(async () => {
+      controller.abort();
+      return new Map([[UUIDS[0]!, "deleted" as const]]);
+    });
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1", "ag-2"], {
+      paseo,
+      gateway,
+      signal: controller.signal,
+    });
+    // The abort lands during the batch phase; the inner settle loop stops, so
+    // every never-filled slot is reported in remainingIds (input order).
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.remainingIds).toEqual(["ag-0", "ag-1", "ag-2"]);
+    expect(outcome.results).toEqual([]);
+  });
+
+  test("Fix-ASC-Polish §1: 同步预算截断批量切片时未执行 agCandidates 不丢 remainingIds", async () => {
+    const many = Array.from({ length: 30 }, (_, index) => {
+      const uuid = `aaaaaaaa-aaaa-4aaa-8aaa-${String(index).padStart(12, "0")}`;
+      return agRecord(`ag-${index}`, uuid);
+    });
+    records = many;
+    const ids = many.map((record) => record.id);
+    let clock = 0;
+    // The batch CLI call itself consumes the budget synchronously, so the
+    // second slice's gate sees an exhausted budget (first slice never starved).
+    vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockImplementation(async (targets) => {
+      clock += 30;
+      return new Map(targets.map((target) => [target.nativeSessionId!, "deleted" as const]));
+    });
+    const outcome = await cleanupArchivedSessions(ids, {
+      paseo,
+      gateway,
+      budgetMs: 25,
+      now: () => clock,
+    });
+    // First slice (25) is never starved; the second slice (5) is over budget and
+    // skipped — its ids stay in remainingIds, results keep input order.
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.results.map((result) => result.agentId)).toEqual(ids.slice(0, 25));
+    expect(outcome.remainingIds).toEqual(ids.slice(25));
   });
 
   test("DSH 文件型清理以 CLEANUP_CONCURRENCY=4 有界并发且 results 严格按输入顺序", async () => {

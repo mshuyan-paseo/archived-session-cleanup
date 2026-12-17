@@ -1033,3 +1033,96 @@ test("a failed hard-delete execution keeps partial results visible and re-audits
   expect(startCallsOfKind("audit").length).toBeGreaterThanOrEqual(2);
   await act(async () => renderer.unmount());
 });
+
+// ---------------------------------------------------------------------------
+// Fix-ASC-Polish §3/§4/§5: toast coverage, wrench preview UX, failed-start ref reset
+// ---------------------------------------------------------------------------
+
+test("Fix-ASC-Polish §3: 修复完成后的自动重扫静默，不覆盖修复完成 toast", async () => {
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  harness.toastShow.mockClear();
+  await pressTestID(renderer, "audit-repair-orphanWorkspaceAgents");
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("体检完成", expect.anything());
+  await act(async () => renderer.unmount());
+});
+
+test("Fix-ASC-Polish §3: 修复取消后的自动重扫静默，不覆盖修复已取消 toast", async () => {
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  harness.toastShow.mockClear();
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: false }),
+      status: "cancelled",
+      repairReport: {
+        dryRun: false,
+        results: [{ category: "orphanWorkspaceAgents", targetId: "orphan-1", action: "归档", status: "repaired", error: null }],
+      },
+    },
+  }));
+  await pressTestID(renderer, "audit-repair-orphanWorkspaceAgents");
+  expect(harness.toastShow).toHaveBeenCalledWith("修复已取消，已执行 1 项", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("体检完成", expect.anything());
+  await act(async () => renderer.unmount());
+});
+
+test("Fix-ASC-Polish §3: 修复失败后的自动重扫静默，不覆盖失败 toast", async () => {
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  harness.toastShow.mockClear();
+  harness.toastError.mockClear();
+  harness.opStart.mockImplementationOnce(async () => ({
+    operation: {
+      ...harness.makeSnapshot({ kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: false }),
+      status: "failed",
+      error: "boom",
+    },
+  }));
+  await pressTestID(renderer, "audit-repair-orphanWorkspaceAgents");
+  expect(harness.toastError).toHaveBeenCalledWith("boom");
+  expect(harness.toastShow).not.toHaveBeenCalledWith("体检完成", expect.anything());
+  await act(async () => renderer.unmount());
+});
+
+test("Fix-ASC-Polish §4: 扳手 0 目标只弹一条没有需要清理的项目，不弹干跑预览", async () => {
+  harness.state.hardTargets = [];
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  harness.toastShow.mockClear();
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  expect(harness.toastShow).toHaveBeenCalledWith("没有需要清理的项目", { variant: "success" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith(expect.stringContaining("干跑预览"), expect.anything());
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("Fix-ASC-Polish §4: 扳手 >0 目标直接开确认卡，不弹多余干跑预览 toast", async () => {
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  harness.toastShow.mockClear();
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(1);
+  expect(harness.toastShow).not.toHaveBeenCalledWith(expect.stringContaining("干跑预览"), expect.anything());
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", expect.anything());
+  await act(async () => renderer.unmount());
+});
+
+test("Fix-ASC-Polish §5: startOperation 失败后不污染后续纯干跑预览", async () => {
+  const renderer = await renderScreen();
+  await pressButton(renderer, "运行一致性体检");
+  // The wrench preview start fails: hardConfirmPending must be reset.
+  harness.opStart.mockImplementationOnce(async () => {
+    throw new Error("start boom");
+  });
+  await pressTestID(renderer, "audit-repair-ephemeralOrphans");
+  expect(harness.toastError).toHaveBeenCalledWith("start boom");
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  harness.toastShow.mockClear();
+  // A subsequent pure eye-icon dry-run preview toasts normally (no stale wrench).
+  await pressTestID(renderer, "audit-dryrun-ephemeralOrphans");
+  expect(harness.toastShow).toHaveBeenCalledWith("干跑预览：2 项计划动作", { variant: "success" });
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
