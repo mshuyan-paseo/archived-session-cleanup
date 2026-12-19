@@ -19,7 +19,6 @@
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
   "devDependencies": {
-    "zod-aot": "https://github.com/getpaseo/zod-aot/releases/download/v0.21.9-paseo.1/zod-aot-0.21.9-paseo.1.tgz",
     "@getpaseo/plugin": "0.22.0",
     "@types/node": "^24.19.4",
     "@types/react": "~19.2.0",
@@ -35,6 +34,7 @@
   "dependencies": {
     "@getpaseo/client": "0.22.0",
     "@getpaseo/protocol": "0.22.0",
-    "ws": "8.23.2"
+    "ws": "8.23.2",
+    "zod-aot": "0.21.9"
   }
 }
