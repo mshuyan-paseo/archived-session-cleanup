@@ -1,0 +1,101 @@
+# 归档会话清理 — 原始需求档案
+
+- 插件 ID：`archived-session-cleanup`
+- 最后更新：`2026-12-20`
+- 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
+
+## 需求条目
+
+### REQ-01：已归档会话安全永久清理（provider 先删、三层共享保护、删除前 fail-closed 实时复核）
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md「Cleanup removes the provider's original session data first」、README.md 三层共享保护段，待用户核对）；删除前实时复核窗口根治为用户原始指令（派单 51-A G1-07，artifacts/goal-zero/r1-audit-G1.md）。
+- 原始需求：用户选中已归档会话后应永久删除其底层 provider 原生数据与 Paseo 记录，但绝不能误删仍被其他活跃会话共享的原生会话；删除前必须实时复核目标仍已归档且无活共享者，复核失败一律拒绝删除并保留数据；provider 删除失败时保留 Paseo 记录以便重试。
+- 验收场景与真实宿主契约：
+  1. 先删 provider 原生数据再删 Paseo 记录（daemon `agent_deleted` ack 后才 resolve）；provider/native id 删除前预提取供审计。
+  2. 三层共享保护：layer-1 observer 拒绝 enqueue 共享原生会话；layer-2 审计排除仍共享的残留；layer-3 每次不可逆删除前实时全量复核（family-scoped canonical id 比较）。
+  3. refresh 失败/全量列表失败 → fail-closed 拒绝删除（provider_failed）；目标复活（取消归档）→ not_archived 拒绝。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
+  - `server/cleanup.test.ts` :: `refuses a provider session shared by another Paseo record`
+  - `server/cleanup.test.ts` :: `refresh failure → provider_failed fail-closed`
+  - `server/state/session-observer.test.ts` :: `LAYER 1: a native session shared with another live session never enqueues`
+  - `server/audit/reconciler.test.ts` :: `LAYER 2: residuals shared with a live agent are excluded from the audit`
+
+### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
+- 状态：`active`
+- 来源：用户原始指令（派单 51-A G1-07/G1-13，artifacts/goal-zero/r1-audit-G1.md、report-51a.md）；归档守卫深层保护另见历史提交与文档还原（archive-guard.ts CL-F11，待用户核对）。
+- 原始需求：归档修复与清理批量执行期间，深层后代（含 archived 子代下的活跃孙代）若转为运行中必须阻断祖先归档；并发与批量删除路径在真正删除前（而非分派时）复核目标仍已归档且无活共享者，批中复活或被共享的目标拒绝删除并保留原生数据。
+- 验收场景与真实宿主契约：
+  1. 归档守卫对共享副本中全部未归档后代（BFS，含孙代）增量 refresh；快照 idle 但 live running 的孙代阻断父归档；refresh 失败 fail-closed。
+  2. 并发 dsh/claude/无 persistence 任务与 Antigravity 批量 slice 在删除前经门控 reader.read()+refresh 复核；分派后复活/出现共享者 → 拒绝（not_archived/provider_shared），原生数据保留。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/safety/archive-guard.test.ts` :: `G1-13: a grandchild idle in the snapshot but running live blocks the parent`
+  - `server/safety/archive-guard.test.ts` :: `blocks on a live grandchild under an ARCHIVED child`
+  - `server/service.test.ts` :: `G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete`
+  - `server/service.test.ts` :: `G1-07: an Antigravity batch slice re-verifies candidates before the CLI call`
+
+### REQ-03：启动连接无限退避重试、不重复注册监听、回调异常不断链
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md v0.7.3「removes the 5-attempt permanent give-up cap」、gateway.ts R16 B1-1，待用户核对）；onError 边缘防御为用户原始指令（派单 51-A G1-12）。
+- 原始需求：插件启动时若 daemon 尚未就绪，观察连接应无限退避重试直到成功（不放弃、不静默盲退），重试不重复注册监听；onError 回调抛错或同步停止观察不得中断重试链或产生 unhandledRejection。
+- 验收场景与真实宿主契约：
+  1. init 失败超过旧尝试预算仍持续重试并最终恢复，部分建立的观察在重试前释放，监听绝不重复；恢复打一条恢复日志。
+  2. onError 抛错被包裹、重试链继续；onError 同步 stop 后不再排残留 retryTimer；停止/卸载取消 pending 重试。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/paseo/gateway.test.ts` :: `R16 B1-1: observation init keeps retrying beyond the former attempt budget and recovers without duplicate listeners`
+  - `server/paseo/gateway.test.ts` :: `R16 B1-1: a partially-built observation is released before retry so listeners are never duplicated`
+  - `server/paseo/gateway.test.ts` :: `G1-12: a throwing onError does not break the retry chain`
+  - `server/paseo/gateway.test.ts` :: `G1-12: onError that synchronously stops observation leaves no stray retry timer`
+
+### REQ-04：残留清理队列与审计日志凭据脱敏
+- 状态：`active`
+- 来源：用户原始指令（派单 51-A G1-05/G1-16，artifacts/goal-zero/r1-audit-G1.md）；审计脱敏基线另见历史提交与文档还原（audit-log.ts P2-A，待用户核对）。
+- 原始需求：所有持久化错误文本（残留清理队列 lastError、删除审计日志 error）在落盘前脱敏 Bearer、URL 内嵌凭据、key=value 凭据与长秘密串并限长，原始 CLI stderr 绝不原样进入持久轨迹。
+- 验收场景与真实宿主契约：
+  1. 残留队列 setError 写入前经 sanitizeAuditError 脱敏；审计日志 error 脱敏 email/Bearer/key=value/长串并限长 500。
+  2. URL 内嵌凭据 `scheme://user:pass@host` 脱敏 userinfo 但保留 host；结构化 id 字段不受影响。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
+  - `server/audit/audit-log.test.ts` :: `G1-16: sanitizeAuditError redacts URL-embedded credentials but keeps the host`
+  - `server/audit/audit-log.test.ts` :: `redacts emails, credentials and secret-like text before persisting`
+
+### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md「dispose() aborts any running task and AWAITS settlement」、gateway.ts P2-D，待用户核对）。
+- 原始需求：插件卸载或停止观察时彻底释放订阅、定时器与连接，中止并等待在途后台任务 settles，绝不把执行器留在已死客户端上继续删除，也不留 dangling promise 或 unhandledRejection。
+- 验收场景与真实宿主契约：
+  1. stop 释放订阅；dispose 停观察并关闭连接，关闭一次后再调 fail-closed；in-flight connect 期间 dispose 关闭实例并使 pending 调用 fail-closed。
+  2. operationManager.dispose 中止在途任务并 AWAITS settlement；无任务时立即 resolve；取消保留已产生的部分结果。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/paseo/gateway.test.ts` :: `stop releases subscriptions; dispose also stops observation and closes`
+  - `server/paseo/gateway.test.ts` :: `dispose closes once and later calls fail closed`
+  - `tests/operation-manager.test.ts` :: `dispose aborts the in-flight task and AWAITS its settlement`
+
+### REQ-06：四类一致性体检与预览确认硬删除（dry-run 不改数据）
+- 状态：`active`
+- 来源：历史提交与文档还原（OVERVIEW.md「consistency audit across four classes」、README.md 预览确认段，待用户核对）。
+- 原始需求：用户可只读体检四类一致性问题（孤儿工作区会话、跨主机孤儿子会话、临时空壳孤儿、未清理原生残留），干跑预览不改任何数据；不可逆硬删除必须先预览并显式确认目标，每次删除写入脱敏审计；列表不可用时 fail-closed 拒绝硬删除。
+- 验收场景与真实宿主契约：
+  1. 无 confirmTargetIds 的不可逆修复即使队列为空也拒绝；dry-run 仅报告 planned 不改数据。
+  2. 实时列表不可用 → 硬删除 fail-closed 拒绝；残留删除 deleted/missing 出队并写审计，失败保留队列带 lastError。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
+  - `server/audit/reconciler.test.ts` :: `ephemeral execution refuses when the live agent list is unavailable (fail-closed)`
+  - `server/audit/reconciler.test.ts` :: `residual repair dequeues on deleted/missing and writes the audit`
+
+## 非目标与显式取舍
+
+- 不恢复（unarchive）已归档会话：v0.6.0 起按用户决定移除恢复流程，Paseo 核心负责 unarchiving（OVERVIEW.md 批注 5）。
+- 不删除工作目录：清理只删 provider 原生会话数据与 Paseo 记录，工作目录永不删除（OVERVIEW.md「Working directories are never deleted」）。
+- 退役/未知 provider 报 unsupported 并保留：Devin adapter 已于 2026-12-16 移除；不做无硬删除能力 provider 的原生删除。
+- DSH rc.3 可选 SQLite 会话后端（sessions/.segments/sessions.sqlite）存在时 deleteNative fail-closed 拒绝、扫描暂缓并带 warning，不猜测删除（CL-F5）。
+
+## 需求变更记录
+
+- `2026-12-20`：建档。REQ-01/02 纳入 G1-07（并发/批量删除前复核）与 G1-13（深层孙代刷新）；REQ-03 纳入 G1-12（onError 边缘防御）；REQ-04 纳入 G1-05/G1-16（残留队列与 URL 凭据脱敏）。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md（commit 14c1c4c）。
