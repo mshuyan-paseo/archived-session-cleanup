@@ -46,6 +46,7 @@ import {
   type RepairResult,
 } from "../shared/contracts";
 import { PLUGIN_VERSION } from "../shared/version";
+import { sanitizeErrorForLog } from "../shared/sanitize";
 import { ArchivedList } from "./archived-list";
 import { AuditSection, type AuditSectionStyles, type HardDeleteConfirm } from "./audit-section";
 
@@ -339,7 +340,7 @@ export function ArchivedCleanupScreen({
       })
       .catch((error) => {
         if (!lifetime.signal.aborted) {
-          console.error("Archived session observation failed", error);
+          console.error("Archived session observation failed", sanitizeErrorForLog(error));
         }
       });
 

@@ -37,6 +37,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { sanitizeAuditError } from "../audit/audit-log";
+import { capText, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export interface PendingNativeCleanupItem {
@@ -164,7 +165,7 @@ function buildItemMap(items: unknown[], log: { warn: (...args: unknown[]) => voi
   for (const rawItem of items) {
     const item = coerceItem(rawItem);
     if (item) map.set(item.agentId, item);
-    else log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", rawItem);
+    else log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", capText(redactSecretText(JSON.stringify(rawItem)), 500));
   }
   return map;
 }
@@ -253,7 +254,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       this.lastPersistedSignature = null;
       this.log.warn(
         `[archived-session-cleanup] Could not read pending cleanup queue ${this.filePath}; refusing to overwrite it until it becomes readable`,
-        error,
+        sanitizeErrorForLog(error),
       );
       return;
     }
@@ -308,7 +309,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       this.persistBlocked = "isolation-failed";
       this.log.warn(
         `[archived-session-cleanup] ${reason} ${this.filePath}; could not isolate to ${backupPath}, refusing to overwrite the original`,
-        error,
+        sanitizeErrorForLog(error),
       );
     }
   }
@@ -343,7 +344,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       }
       this.log.warn(
         `[archived-session-cleanup] Pending cleanup queue ${this.filePath} is still unreadable; refusing to overwrite it`,
-        error,
+        sanitizeErrorForLog(error),
       );
       return false;
     }
@@ -390,7 +391,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       } catch (error) {
         this.log.warn(
           `[archived-session-cleanup] Could not parse legacy ledger ${legacyPath}; skipping migration`,
-          error,
+          sanitizeErrorForLog(error),
         );
         continue;
       }

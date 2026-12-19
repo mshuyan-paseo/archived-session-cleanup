@@ -58,6 +58,7 @@ import { appendDeletionAuditEntry, type DeletionAuditEntry } from "../audit/audi
 import { PARENT_AGENT_LABEL, PARENT_SERVER_LABEL } from "../audit/cross-host-children";
 import type { PaseoGateway } from "../paseo/gateway";
 import type { ArchiveGuard, SafeArchiveOutcome } from "../safety/archive-guard";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 import { assertSafeId } from "../safe-id";
 
 /** A2-4.3: default TTL of the hosts.list directory cache. */
@@ -167,7 +168,7 @@ export function createCrossHostReclaimer(
         ...entry,
       });
     } catch (error) {
-      log.warn("[cross-host-reclaim] audit log write failed", error);
+      log.warn("[cross-host-reclaim] audit log write failed", sanitizeErrorForLog(error));
     }
   }
 

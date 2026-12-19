@@ -607,5 +607,53 @@ describe("archiveAgentSafely", () => {
       expect(h.archive).not.toHaveBeenCalled();
       expect(prefetchedAgents[2]!.status).toBe("running");
     });
+
+    // Dispatch 65-A R2-G1-03: a descendant that is ARCHIVED in the batch snapshot but revived
+    // (unarchived) and running mid-batch must be re-verified live AND block the ancestor archive.
+    test("R2-G1-03: an archived descendant revived and running mid-batch blocks the ancestor (refresh + judge)", async () => {
+      const h = makeHarness({
+        liveOverrides: {
+          "revived-child": { status: "running", archivedAt: null },
+        },
+      });
+      const prefetchedAgents = [
+        record("target"),
+        child("revived-child", "target", { archivedAt: "2026-11-01T00:00:00.000Z" }),
+      ];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("revived-child");
+      expect(h.archive).not.toHaveBeenCalled();
+      // The descendant was actually re-verified live (not skipped because the stale copy said archived).
+      expect(h.refresh.mock.calls.map((call) => call[0])).toContain("revived-child");
+      // The shared copy now carries the revived live state for later targets.
+      expect(prefetchedAgents[1]!.archivedAt).toBeNull();
+      expect(prefetchedAgents[1]!.status).toBe("running");
+    });
+
+    test("R2-G1-03: an archived descendant confirmed still archived by refresh does not block", async () => {
+      const h = makeHarness({
+        liveOverrides: {
+          "archived-child": { status: "closed", archivedAt: "2026-11-01T00:00:00.000Z" },
+        },
+      });
+      const prefetchedAgents = [
+        record("target"),
+        child("archived-child", "target", { archivedAt: "2026-11-01T00:00:00.000Z" }),
+      ];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome).toEqual({ status: "archived" });
+      expect(h.refresh.mock.calls.map((call) => call[0])).toContain("archived-child");
+    });
   });
 });

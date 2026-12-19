@@ -31,6 +31,7 @@ import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProvid
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import type { PaseoAgentRecord } from "../paseo/gateway";
 import type { PendingNativeCleanupStore } from "./pending-native-cleanup-store";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 
 export interface ObservedAgentEntry {
   agentId: string;
@@ -109,7 +110,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   function maybeDequeueResurrected(agentId: string): void {
     if (pendingStore.get(agentId)) {
       void pendingStore.remove(agentId).catch((error) =>
-        log.warn("[session-observer] resurrection dequeue failed", agentId, error),
+        log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error)),
       );
     }
   }

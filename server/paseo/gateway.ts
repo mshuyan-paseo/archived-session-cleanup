@@ -68,6 +68,7 @@ import { createLeanHostClient } from "@getpaseo/client/node/lean";
 
 import { errorMessage } from "../adapters/util";
 import { sanitizeAuditError } from "../audit/audit-log";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
@@ -498,7 +499,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           if (!stopped) {
             callbacks.onError?.(error);
             log.warn(
-              `[archived-session-cleanup] gateway observation resync failed: ${error instanceof Error ? error.message : String(error)}`,
+              `[archived-session-cleanup] gateway observation resync failed: ${sanitizeErrorForLog(error)}`,
             );
           }
         } finally {

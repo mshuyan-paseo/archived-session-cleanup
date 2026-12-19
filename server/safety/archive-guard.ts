@@ -40,6 +40,7 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 
 const PARENT_AGENT_LABEL = "paseo.parent-agent-id";
 
@@ -200,7 +201,7 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
         log.warn(
           "[archive-guard] refresh failed; refusing archive (fail-closed)",
           agentId,
-          error,
+          sanitizeErrorForLog(error),
         );
         return { status: "skipped", reason: "refresh failed; current status unverified" };
       }
@@ -217,13 +218,15 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
       if (refreshed?.agent?.archivedAt != null) {
         return { status: "skipped", reason: "already archived" };
       }
-      // CL-F11 / dispatch 51-A G1-13: keep the shared batch copy current for the target itself and
-      // EVERY unarchived descendant (not just direct children) before the safety evaluation. The batch
+      // CL-F11 / dispatch 51-A G1-13 / 65-A R2-G1-03: keep the shared batch copy current for the target
+      // itself and EVERY descendant (BFS, archived included) before the safety evaluation. The batch
       // snapshot can be up to a whole repair batch old; a descendant deep in the tree that started
-      // running mid-batch must block its ancestor's archive, and one that finished must no longer
-      // block it. Read-only refresh only — never reload(). Any refresh failure refuses the archive
-      // (fail-closed). Archived descendants are traversed (a live grandchild may sit under an archived
-      // child) but not themselves refreshed — they cannot block while archived.
+      // running mid-batch must block its ancestor's archive, and one that finished must no longer block
+      // it. An ARCHIVED descendant is refreshed too: it can be revived (unarchived by a prompt) and
+      // start running mid-batch, and must then block — skipping it would let the ancestor archive while
+      // a live child runs (the host cascade would then close that child's runtime). Read-only refresh
+      // only — never reload(). Any refresh failure refuses the archive (fail-closed). The updated copy
+      // is then judged by evaluateArchiveSafety below (refresh alone never decides).
       if (prefetchedAgents) {
         const localTarget = prefetchedAgents.find((agent) => agent.id === agentId);
         if (localTarget && refreshed?.agent) {
@@ -247,7 +250,6 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
             if (visited.has(child.id)) continue;
             visited.add(child.id);
             queue.push(child.id);
-            if (child.archivedAt) continue; // archived: cannot block, but still traverse its subtree
             let childRefresh;
             try {
               childRefresh = await paseo.agents.ref(child.id).refresh();
@@ -255,7 +257,7 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
               log.warn(
                 "[archive-guard] descendant refresh failed; refusing archive (fail-closed)",
                 child.id,
-                error,
+                sanitizeErrorForLog(error),
               );
               return {
                 status: "skipped",

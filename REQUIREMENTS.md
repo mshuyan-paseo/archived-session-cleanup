@@ -27,11 +27,12 @@
 - 来源：用户原始指令（派单 51-A G1-07/G1-13，artifacts/goal-zero/r1-audit-G1.md、report-51a.md）；归档守卫深层保护另见历史提交与文档还原（archive-guard.ts CL-F11，待用户核对）。
 - 原始需求：归档修复与清理批量执行期间，深层后代（含 archived 子代下的活跃孙代）若转为运行中必须阻断祖先归档；并发与批量删除路径在真正删除前（而非分派时）复核目标仍已归档且无活共享者，批中复活或被共享的目标拒绝删除并保留原生数据。
 - 验收场景与真实宿主契约：
-  1. 归档守卫对共享副本中全部未归档后代（BFS，含孙代）增量 refresh；快照 idle 但 live running 的孙代阻断父归档；refresh 失败 fail-closed。
+  1. 归档守卫对共享副本中全部后代（BFS，含孙代与已归档后代）增量 refresh；快照 idle 但 live running 的孙代阻断父归档；批中被复活（取消归档）且运行中的已归档后代同样重新核验并阻断祖先归档；refresh 失败 fail-closed。
   2. 并发 dsh/claude/无 persistence 任务与 Antigravity 批量 slice 在删除前经门控 reader.read()+refresh 复核；分派后复活/出现共享者 → 拒绝（not_archived/provider_shared），原生数据保留。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/safety/archive-guard.test.ts` :: `G1-13: a grandchild idle in the snapshot but running live blocks the parent`
+  - `server/safety/archive-guard.test.ts` :: `R2-G1-03: an archived descendant revived and running mid-batch blocks the ancestor`
   - `server/safety/archive-guard.test.ts` :: `blocks on a live grandchild under an ARCHIVED child`
   - `server/service.test.ts` :: `G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete`
   - `server/service.test.ts` :: `G1-07: an Antigravity batch slice re-verifies candidates before the CLI call`
@@ -57,11 +58,13 @@
 - 验收场景与真实宿主契约：
   1. 残留队列 setError 写入前经 sanitizeAuditError 脱敏；审计日志 error 脱敏 email/Bearer/key=value/长串并限长 500。
   2. URL 内嵌凭据 `scheme://user:pass@host` 脱敏 userinfo 但保留 host；结构化 id 字段不受影响。
+  3. 所有 server/client 错误日志出口经共享脱敏限长核心（shared/sanitize.ts）；原始 Error 对象/未脱敏消息不得进入任何 console/log 调用（审计轨迹契约不变）。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
   - `server/audit/audit-log.test.ts` :: `G1-16: sanitizeAuditError redacts URL-embedded credentials but keeps the host`
   - `server/audit/audit-log.test.ts` :: `redacts emails, credentials and secret-like text before persisting`
+  - `server/error-log-sanitization.test.ts` :: `archive-guard refresh failure logs a sanitized string`
 
 ### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
 - 状态：`active`
@@ -99,3 +102,4 @@
 ## 需求变更记录
 
 - `2026-12-20`：建档。REQ-01/02 纳入 G1-07（并发/批量删除前复核）与 G1-13（深层孙代刷新）；REQ-03 纳入 G1-12（onError 边缘防御）；REQ-04 纳入 G1-05/G1-16（残留队列与 URL 凭据脱敏）。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md（commit 14c1c4c）。
+- `2026-12-20`：派单 65-A 根治 R2-G1-03（守卫刷新全部后代含已归档，批中复活者重新核验并阻断；REQ-02 场景 1 与绑定更新）、R2-G1-04（全部 server/client 错误日志出口收敛 shared/sanitize.ts，sanitizeAuditError 委托同一核心；REQ-04 场景 3 与绑定新增）、R2-G1-05/06（OVERVIEW 现时态守卫范围与 SDK 0.22.0 同步）。新增 archive-guard R2-G1-03 ×2 与 server/error-log-sanitization.test.ts。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。

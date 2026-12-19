@@ -86,6 +86,7 @@ import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
 import { resolvePaseoHome } from "../storage";
 import { appendDeletionAuditEntry, sanitizeAuditError, type DeletionAuditEntry } from "./audit-log";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 import {
   collectCrossHostOrphanChildren,
   type CrossHostChildrenDependencies,
@@ -596,7 +597,7 @@ export async function runConsistencyRepair(
         ...entry,
       });
     } catch (error) {
-      console.warn("[archived-session-cleanup] audit log write failed", error);
+      console.warn("[archived-session-cleanup] audit log write failed", sanitizeErrorForLog(error));
     }
   };
 

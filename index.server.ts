@@ -24,6 +24,7 @@ import { createArchiveGuard } from "./server/safety/archive-guard";
 import { createCrossHostReclaimer } from "./server/state/cross-host-reclaim";
 import { createPendingNativeCleanupStore } from "./server/state/pending-native-cleanup-store";
 import { createSessionObserver } from "./server/state/session-observer";
+import { sanitizeErrorForLog } from "./shared/sanitize";
 import {
   cleanupArchivedSessions as cleanupArchivedSessionsService,
   listArchivedSessions as listArchivedSessionsService,
@@ -69,7 +70,7 @@ async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
       {},
     );
   } catch (error) {
-    console.warn("[archived-session-cleanup] audit log write failed", error);
+    console.warn("[archived-session-cleanup] audit log write failed", sanitizeErrorForLog(error));
   }
 }
 
@@ -119,7 +120,7 @@ export default function contribute(server: PluginServerContext) {
     .load()
     .then(() => observer.reconcileResurrected())
     .catch((error) => {
-      console.warn("[archived-session-cleanup] pending cleanup queue load failed", error);
+      console.warn("[archived-session-cleanup] pending cleanup queue load failed", sanitizeErrorForLog(error));
     });
 
   // Read-only hooks: they ONLY update the in-memory session index so a
@@ -141,7 +142,7 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.archive.after", async ({ agent }, context) => {
       hookApi = context.paseo;
       void reclaimer.reclaimChildrenOfArchivedParent(agent.id).catch((error) =>
-        console.warn("[archived-session-cleanup] cross-host reclaim failed", agent.id, error),
+        console.warn("[archived-session-cleanup] cross-host reclaim failed", agent.id, sanitizeErrorForLog(error)),
       );
     }),
   ];
@@ -151,7 +152,7 @@ export default function contribute(server: PluginServerContext) {
     onUpdate: (record) => observer.applyUpdate(record),
     onDeleted: (agentId) => {
       void observer.handleDeletion(agentId).catch((error) =>
-        console.warn("[archived-session-cleanup] deletion handling failed", agentId, error),
+        console.warn("[archived-session-cleanup] deletion handling failed", agentId, sanitizeErrorForLog(error)),
       );
     },
     onError: (_error) => {

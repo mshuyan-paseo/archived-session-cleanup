@@ -18,6 +18,7 @@
 import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
+import { capText, redactSecretText } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export type DeletionAuditSource =
@@ -78,30 +79,14 @@ export function defaultAuditLogPath(paseoHome?: string): string {
  * error category/code readable while stripping credentials, PII and arbitrary
  * secret-like subprocess text, and caps the length so a huge stderr dump cannot
  * bloat the trail. The structured id fields are NOT passed through here.
+ *
+ * Dispatch 65-A R2-G1-04: delegates to the single shared redaction core (shared/sanitize.ts),
+ * which every error-log exit and the client also use, so the durable trail and logs share one
+ * authoritative contract. Behavior is unchanged (same rule set, same 500-char cap).
  */
 export function sanitizeAuditError(error: string | null): string | null {
   if (error == null) return null;
-  let text = String(error);
-  // ANSI escape sequences and non-printable control characters.
-  text = text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
-  text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
-  // URL-embedded credentials `scheme://user:pass@host` (dispatch 51-A G1-16): redact the userinfo,
-  // keep the host. Runs BEFORE the email rule, which would otherwise eat `pass@host` and hide the host.
-  text = text.replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, "://<REDACTED>@");
-  // Email addresses.
-  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<EMAIL>");
-  // Bearer tokens and explicit credential key=value / key: value pairs.
-  text = text.replace(/\bbearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer <REDACTED>");
-  text = text.replace(
-    /\b(token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|password|passwd|secret|authorization)\s*[=:]\s*\S+/gi,
-    "$1=<REDACTED>",
-  );
-  // Long secret-like runs (hex/base64 tokens, hashes) — never human diagnostics.
-  text = text.replace(/\b[A-Za-z0-9+/_-]{32,}={0,2}\b/g, "<REDACTED>");
-  if (text.length > AUDIT_ERROR_MAX_LENGTH) {
-    text = `${text.slice(0, AUDIT_ERROR_MAX_LENGTH)}…[truncated]`;
-  }
-  return text;
+  return capText(redactSecretText(String(error)), AUDIT_ERROR_MAX_LENGTH);
 }
 
 /** Per-path serial queues so concurrent appends never interleave or race. */
