@@ -154,10 +154,13 @@ export default function contribute(server: PluginServerContext) {
         console.warn("[archived-session-cleanup] deletion handling failed", agentId, error),
       );
     },
-    onError: (error) => {
+    onError: (_error) => {
       // Fix-ASC-Speedup §3: an observation error invalidates live-list reuse.
       observer.setObservationHealthy(false);
-      console.warn("[archived-session-cleanup] gateway observation error", error);
+      // Dispatch 27: the gateway owns startup logging (one short line per retry,
+      // a single full stack only at final failure, one line on success). This
+      // callback no longer prints a duplicate stack on every retry; runtime
+      // resync failures are surfaced by the gateway's own concise resync log.
     },
   });
 

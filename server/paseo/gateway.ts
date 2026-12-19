@@ -16,7 +16,8 @@
  *    "archived-session-cleanup-gateway"), released by `dispose()`. The lean
  *    client parses protocol envelopes instead of loading the full AOT/Zod
  *    validator up front: lower cold-start memory, and responses that carry
- *    `projectId: null` (Paseo 0.21.4 projectless workspaces, e.g.
+ *    `projectId: null` (projectless workspaces, introduced in versions after
+ *    0.21.6 and not yet included as of 0.21.6, e.g.
  *    `workspace.archive.list.response`) are not rejected by strict schema
  *    validation. Since v0.6.3 (#13415) the managed connection prefers the
  *    daemon's private `ownerEndpoint` IPC (owner pre-admission: no
@@ -208,7 +209,7 @@ export interface PaseoGatewayOptions {
   createDaemonClient?: GatewayClientFactory;
   /** Injectable for unit tests; defaults to createPaseoApi on the same client. */
   createApi?: GatewayApiFactory;
-  logger?: { warn: (...args: unknown[]) => void };
+  logger?: { warn: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   /** P2-D: override the observation init retry bounds (tests use tiny delays). */
   observationRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number };
 }
@@ -479,7 +480,12 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           const first = await api.agents.list({ filter: { ...FULL_AGENT_FILTER } });
           await emitSnapshot(api, first);
         } catch (error) {
-          if (!stopped) callbacks.onError?.(error);
+          if (!stopped) {
+            callbacks.onError?.(error);
+            log.warn(
+              `[archived-session-cleanup] gateway observation resync failed: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
         } finally {
           resyncInFlight = false;
         }
@@ -572,11 +578,16 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       initAttempt += 1;
       try {
         await setup();
+        // Success: one short line (stdout via info when the logger provides it).
+        (log.info ?? log.warn)(
+          `[archived-session-cleanup] gateway observation connected (attempt ${initAttempt})`,
+        );
       } catch (error) {
         if (stopped) return;
         cleanupPartial();
         callbacks.onError?.(error);
         if (initAttempt >= retryMaxAttempts) {
+          // Final failure: the ONLY full error/stack logged during startup.
           log.warn(
             `[archived-session-cleanup] gateway observation init failed after ${initAttempt} attempts; giving up until reload`,
             error,
@@ -584,9 +595,11 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           return;
         }
         const delay = Math.min(retryBaseDelayMs * 2 ** (initAttempt - 1), retryMaxDelayMs);
+        // Retry: ONE short line, no stack. The index.server onError callback only
+        // flips observation health now, so this is the single per-retry log line.
+        const reason = error instanceof Error ? error.message : String(error);
         log.warn(
-          `[archived-session-cleanup] gateway observation unavailable (attempt ${initAttempt}/${retryMaxAttempts}); retrying in ${delay}ms`,
-          error,
+          `[archived-session-cleanup] gateway observation unavailable (attempt ${initAttempt}/${retryMaxAttempts}); retrying in ${delay}ms: ${reason}`,
         );
         retryTimer = setTimeout(() => {
           retryTimer = null;
