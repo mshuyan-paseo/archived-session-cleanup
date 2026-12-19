@@ -76,8 +76,9 @@ describe("default lean client wiring", () => {
       reconnect: { enabled: true },
       suppressSendErrors: true,
     });
-    expect(typeof config.localCredential).toBe("function");
-    expect((config.localCredential as () => string | undefined)()).toBe("x".repeat(43));
+    // 0.22.0 static contract: the TCP track reads the credential file ONCE at
+    // client creation and passes it as the static legacyLocalCredential string.
+    expect(config.legacyLocalCredential).toBe("x".repeat(43));
     expect(daemon.connect).toHaveBeenCalledTimes(1);
     expect(daemon.deleteAgent).toHaveBeenCalledWith(SAFE_ID);
 
@@ -96,20 +97,50 @@ describe("default lean client wiring", () => {
 
     const [address, config] = lean.createLeanHostClient.mock.calls[0] as [string, Record<string, unknown>];
     expect(address).toBe(pipe);
-    // The credential callback is per-attempt: while the resolution is owner IPC
-    // it returns undefined WITHOUT reading the credential file (which exists here).
-    expect(typeof config.localCredential).toBe("function");
-    expect((config.localCredential as () => string | undefined)()).toBeUndefined();
+    // 0.22.0 static contract: owner IPC is pre-admitted — the credential file
+    // (which exists here) is never read and no legacyLocalCredential is attached.
+    expect(config.legacyLocalCredential).toBeUndefined();
     // A public transportFactory re-resolves paseo.pid on every attempt.
     expect(typeof config.transportFactory).toBe("function");
 
-    // Forward contract: once the pid loses ownerEndpoint, the SAME callback
-    // switches to the tolerant legacy credential read.
+    await gateway.dispose();
+  });
+
+  test("0.22.0 static credential: failed-connect recreation re-reads the track and the token", async () => {
+    // Phase 1 starts on owner IPC; the daemon then restarts into a TCP-only pid.
+    const pipe = "\\\\.\\pipe\\paseo-owner-test-stale";
+    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ ownerEndpoint: pipe, listen: "127.0.0.1:7777" }), "utf8");
+    const first = makeFakeDaemon();
+    first.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const second = makeFakeDaemon();
+    second.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const third = makeFakeDaemon();
+    lean.createLeanHostClient
+      .mockReturnValueOnce(first)
+      .mockReturnValueOnce(second)
+      .mockReturnValueOnce(third);
+    const gateway = createPaseoGateway({ paseoHome: home });
+
+    // Owner IPC client: no credential attached even though the file exists.
+    await expect(gateway.deleteAgent(SAFE_ID)).rejects.toThrow("daemon offline");
+    const config1 = (lean.createLeanHostClient.mock.calls[0] as [string, Record<string, unknown>])[1];
+    expect(config1.legacyLocalCredential).toBeUndefined();
+
+    // Daemon restart: pid loses ownerEndpoint. The recreated TCP client reads
+    // the still-present credential file ONCE and attaches the static string.
     await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
-    expect((config.localCredential as () => string | undefined)()).toBe("x".repeat(43));
-    // And with the credential file gone (new daemon), it stays undefined — no ENOENT.
+    await expect(gateway.deleteAgent(SAFE_ID)).rejects.toThrow("daemon offline");
+    const [address2, config2] = lean.createLeanHostClient.mock.calls[1] as [string, Record<string, unknown>];
+    expect(address2).toBe("127.0.0.1:7777");
+    expect(config2.legacyLocalCredential).toBe("x".repeat(43));
+
+    // Credential file gone (0.22.0 daemons never write it): the next recreation
+    // omits the field entirely — tolerant read, no ENOENT, auth-free hello.
     await rm(path.join(home, "local-credential"), { force: true });
-    expect((config.localCredential as () => string | undefined)()).toBeUndefined();
+    await gateway.deleteAgent(SAFE_ID);
+    const config3 = (lean.createLeanHostClient.mock.calls[2] as [string, Record<string, unknown>])[1];
+    expect(config3.legacyLocalCredential).toBeUndefined();
+    expect(third.deleteAgent).toHaveBeenCalledWith(SAFE_ID);
 
     await gateway.dispose();
   });

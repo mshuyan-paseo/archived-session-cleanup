@@ -288,7 +288,7 @@ describe("managed local connection", () => {
       reconnect: { enabled: true },
       suppressSendErrors: true,
     });
-    expect(config.localCredential()).toBe("x".repeat(43));
+    expect(config.legacyLocalCredential).toBe("x".repeat(43));
     expect(daemon.connect).toHaveBeenCalledTimes(1);
     expect(daemon.deleteAgent).toHaveBeenCalledWith("agent-1");
     await gateway.dispose();

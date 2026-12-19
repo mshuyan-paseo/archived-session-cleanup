@@ -25,6 +25,10 @@
  *    on every connect/reconnect attempt via a custom public transportFactory,
  *    so a Windows daemon restart's new random pipe name is always picked up;
  *    a stale ownerEndpoint falls back once to the validated local listen.
+ *    Since the 0.22.0 pin migration (dispatch 34-S5) the legacy-track
+ *    credential is the SDK's STATIC `legacyLocalCredential` string, read once
+ *    per client creation; a failed connect releases the client so the next
+ *    attempt re-reads paseo.pid and the credential file.
  *    `DaemonClientCore` exposes the same public surface as
  *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
  *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
@@ -177,13 +181,16 @@ export interface GatewayClientConfig {
   clientId: string;
   clientType: "cli";
   /**
-   * Legacy-track credential callback (#13415): re-resolves the endpoint on
-   * every call and returns `undefined` while the current resolution is owner
-   * IPC — the credential file is then never read and the hello carries no
-   * `localCredential`. On the legacy track a missing/invalid file yields
-   * `undefined` (tolerant read), never an exception.
+   * Legacy-track STATIC credential (#13415, 0.22.0 SDK contract): read ONCE at
+   * client creation and only while the resolution is the loopback TCP track —
+   * owner IPC is pre-admitted, so the credential file is never read and the
+   * hello carries no auth on that track. A missing/invalid file yields no field
+   * (tolerant read), never an exception. 0.22.0 daemons no longer write the
+   * file, so the passwordless TCP hello simply omits auth (`unprotected`
+   * admission). A rotated credential is picked up by client recreation after a
+   * failed connect, not per retry (static-string limitation).
    */
-  localCredential: () => string | undefined;
+  legacyLocalCredential?: string;
   connectTimeoutMs: number;
   reconnect: { enabled: boolean };
   suppressSendErrors: boolean;
@@ -270,20 +277,18 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     if (!connectPromise) {
       if (!client) {
         const endpoint = resolveLocalDaemonEndpoint(paseoHome);
+        // 0.22.0 SDK contract: the legacy credential is a STATIC string read
+        // once per client creation. Owner IPC is pre-admitted — never read or
+        // attach a credential on that track. On the TCP track a missing/invalid
+        // file (0.22.0 daemons no longer write it) simply omits the field and
+        // the passwordless hello is admitted as `unprotected`.
+        const legacyLocalCredential = endpoint.isOwnerIpc
+          ? undefined
+          : readLocalCredentialToken(paseoHome) ?? undefined;
         client = clientFactory(endpoint.address, {
           clientId: "archived-session-cleanup-gateway",
           clientType: "cli",
-          localCredential: () => {
-            // Per-attempt decision: owner IPC is pre-admitted (no credential
-            // read, no hello auth); only the legacy track reads the file, and
-            // tolerantly. Verified against 0.21.5 (local-daemon.ts): the daemon
-            // still writes local-credential unconditionally, so the legacy
-            // listen track is the effective main path; the tolerant read only
-            // covers a missing/invalid file, never a remote target.
-            const current = resolveLocalDaemonEndpoint(paseoHome);
-            if (current.isOwnerIpc) return undefined;
-            return readLocalCredentialToken(paseoHome) ?? undefined;
-          },
+          ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
           connectTimeoutMs: 5_000,
           reconnect: { enabled: true },
           suppressSendErrors: true,
