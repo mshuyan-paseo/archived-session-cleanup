@@ -463,6 +463,11 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       }
       pageInfo = next.pageInfo;
     }
+    // Dispatch 51-A G1-12: exhausting the page cap with more pages remaining truncates the snapshot —
+    // surface it (aligned with the stalled-cursor warning) instead of silently dropping the tail.
+    log.warn(
+      `[archived-session-cleanup] observation pagination reached the ${MAX_PAGES}-page cap; snapshot may be incomplete`,
+    );
   }
 
   function startObservation(callbacks: GatewayObservationCallbacks): () => void {
@@ -615,7 +620,15 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       } catch (error) {
         if (stopped) return;
         cleanupPartial();
-        callbacks.onError?.(error);
+        // Dispatch 51-A G1-12: a throwing onError must not break the retry chain or escape as an
+        // unhandledRejection from `void runAttempt()`. Contain it, then re-check stopped (onError may
+        // have synchronously stopped observation) before arming the next retry.
+        try {
+          callbacks.onError?.(error);
+        } catch {
+          // best-effort callback; never let it abort the bounded retry loop
+        }
+        if (stopped) return;
         const delay = retryDelayMs;
         retryDelayMs = Math.min(retryDelayMs * 2, retryMaxDelayMs);
         // Throttled by failure count: log the first failure, then every 10th, so a

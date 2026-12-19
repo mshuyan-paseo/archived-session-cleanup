@@ -12,8 +12,10 @@
  *   client/list query failed                -> unverified (NOT repairable).
  *
  * Parent verification uses the FULL read-only agent list (includeArchived),
- * never `ref.refresh()`/`ref.reload()` on the parent: the daemon's refresh
- * path can unarchive state, and an audit must have zero side effects.
+ * not a per-parent `ref.refresh()`/`ref.reload()`: one paginated list per parent
+ * host classifies every child at once and keeps the audit zero-side-effect.
+ * (`ref.refresh()` is itself read-only on 0.22.0 — it never unarchives;
+ * `ref.reload()` is the call that can reopen a session and is never used here.)
  *
  * One hosts.client connection per parent host per run (cached), disposed after
  * use. Unreachable hosts are recorded once and skipped — no retry storms.

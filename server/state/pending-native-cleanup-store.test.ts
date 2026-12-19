@@ -153,6 +153,21 @@ describe("add / remove / setError with dirty check", () => {
     expect(JSON.parse(await readFile(store.filePath, "utf8")).items[0].lastError).toBe("locked");
   });
 
+  test("G1-05: setError redacts credential material before persisting lastError", async () => {
+    const store = createPendingNativeCleanupStore({ paseoHome: home });
+    await store.load();
+    await store.add(item("a1"));
+    const sensitive = "upstream failed: Bearer sk-live-SECRET1234567890abcdef api_key=TOPSECRETVALUE123456789";
+    await store.setError("a1", sensitive);
+    const stored = store.get("a1")!.lastError!;
+    expect(stored).not.toContain("sk-live-SECRET1234567890abcdef");
+    expect(stored).not.toContain("TOPSECRETVALUE123456789");
+    expect(stored).toContain("<REDACTED>");
+    const persisted = JSON.parse(await readFile(store.filePath, "utf8")).items[0].lastError;
+    expect(persisted).not.toContain("sk-live-SECRET1234567890abcdef");
+    expect(persisted).not.toContain("TOPSECRETVALUE123456789");
+  });
+
   test("concurrent adds are serialized without lost updates", async () => {
     const store = createPendingNativeCleanupStore({ paseoHome: home });
     await store.load();

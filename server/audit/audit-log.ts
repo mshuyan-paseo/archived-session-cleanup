@@ -85,6 +85,9 @@ export function sanitizeAuditError(error: string | null): string | null {
   // ANSI escape sequences and non-printable control characters.
   text = text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
   text = text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
+  // URL-embedded credentials `scheme://user:pass@host` (dispatch 51-A G1-16): redact the userinfo,
+  // keep the host. Runs BEFORE the email rule, which would otherwise eat `pass@host` and hide the host.
+  text = text.replace(/:\/\/[^/\s:@]+:[^/\s@]+@/g, "://<REDACTED>@");
   // Email addresses.
   text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "<EMAIL>");
   // Bearer tokens and explicit credential key=value / key: value pairs.

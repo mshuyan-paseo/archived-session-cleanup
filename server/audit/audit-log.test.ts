@@ -193,6 +193,14 @@ describe("audit error sanitization (P2-A)", () => {
     }
   });
 
+  test("G1-16: sanitizeAuditError redacts URL-embedded credentials but keeps the host", () => {
+    const out = sanitizeAuditError("dial https://user:pass123@host.example:6767/ws failed")!;
+    expect(out).not.toContain("pass123");
+    expect(out).not.toContain("user:pass123");
+    expect(out).toContain("host.example");
+    expect(out).toContain("<REDACTED>");
+  });
+
   test("sanitizeAuditError preserves null and short clean messages", () => {
     expect(sanitizeAuditError(null)).toBeNull();
     expect(sanitizeAuditError("locked")).toBe("locked");

@@ -334,7 +334,14 @@ export async function cleanupArchivedSessions(
     // No persistence: nothing native to delete; concurrent Paseo-only delete.
     if (!live.persistence) {
       spawn(async () => {
-        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+        // Dispatch 51-A G1-07: re-verify archived state + sharing IMMEDIATELY before the delete
+        // (the dispatch-time recheck above can be stale by the time this queued task runs).
+        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: live, liveList: reader });
+        if (!fresh.ok) {
+          await settle(index, fresh.result);
+          return;
+        }
+        await settle(index, await cleanupArchivedAgent({ record: fresh.record, allRecords: fresh.allRecords, dependencies: itemDeps }));
       });
       continue;
     }
@@ -364,10 +371,16 @@ export async function cleanupArchivedSessions(
     }
 
     if (family === "dsh" || family === "claude") {
-      // File-based providers: bounded-concurrency verify+delete (the re-check
-      // already ran; the heavy native + Paseo delete overlaps across items).
+      // File-based providers: bounded-concurrency verify+delete. Dispatch 51-A G1-07: the live
+      // re-check is repeated INSIDE the task immediately before the irreversible delete, so a
+      // mid-batch unarchive or a newly appeared sharer fails closed even while the task queued.
       spawn(async () => {
-        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: live, liveList: reader });
+        if (!fresh.ok) {
+          await settle(index, fresh.result);
+          return;
+        }
+        await settle(index, await cleanupArchivedAgent({ record: fresh.record, allRecords: fresh.allRecords, dependencies: itemDeps }));
       });
       continue;
     }
@@ -389,7 +402,34 @@ export async function cleanupArchivedSessions(
     if (dependencies.signal?.aborted) break;
     if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
     const slice = agCandidates.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
-    const targets: NativeTarget[] = slice.map((candidate) => ({
+    // Dispatch 51-A G1-07: re-verify every candidate IMMEDIATELY before the batch CLI call. A
+    // candidate that was unarchived or became shared since dispatch is refused and excluded, so the
+    // batch never deletes a live session's native data. The gated reader keeps this cheap.
+    const verified: Array<{ index: number; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] }> = [];
+    for (const candidate of slice) {
+      if (dependencies.signal?.aborted) break;
+      if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
+      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
+      if (!fresh.ok) {
+        await settle(candidate.index, fresh.result);
+        continue;
+      }
+      if (isSharedNativeSession(fresh.record, fresh.allRecords)) {
+        await settle(candidate.index, {
+          agentId: candidate.record.id,
+          status: "provider_shared",
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: "Provider session is shared by another Paseo record",
+          provider: fresh.record.provider,
+          nativeSessionId: extractNativeSessionId(fresh.record),
+        });
+        continue;
+      }
+      verified.push({ index: candidate.index, record: fresh.record, allRecords: fresh.allRecords });
+    }
+    if (verified.length === 0) continue;
+    const targets: NativeTarget[] = verified.map((candidate) => ({
       record: candidate.record,
       nativeSessionId: extractNativeSessionId(candidate.record),
     }));
@@ -401,7 +441,7 @@ export async function cleanupArchivedSessions(
     } catch {
       batchMap = new Map();
     }
-    for (const candidate of slice) {
+    for (const candidate of verified) {
       // Fix-ASC-Polish §1: the per-candidate settle/fallback loop honors the
       // same cancellation / budget gate; unprocessed candidates stay null.
       if (dependencies.signal?.aborted) break;

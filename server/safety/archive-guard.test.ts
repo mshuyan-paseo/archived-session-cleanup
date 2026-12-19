@@ -465,6 +465,9 @@ describe("archiveAgentSafely", () => {
       const h = makeHarness({
         liveOverrides: {
           "archived-child": { status: "idle", archivedAt: "2026-11-01T00:00:00.000Z" },
+          // G1-13: the grandchild is now refreshed live too; make its LIVE state protected so the
+          // test exercises a genuinely live grandchild (not a stale snapshot value).
+          "live-grandchild": { status: "initializing" },
         },
       });
       const prefetchedAgents = [
@@ -579,6 +582,30 @@ describe("archiveAgentSafely", () => {
       });
       expect(outcome).toEqual({ status: "archived" });
       expect(prefetchedAgents[0]!.status).toBe("idle");
+    });
+
+    test("G1-13: a grandchild idle in the snapshot but running live blocks the parent (deep descendant refresh)", async () => {
+      const h = makeHarness({
+        liveOverrides: {
+          "archived-child": { archivedAt: "2026-11-01T00:00:00.000Z" },
+          "live-grandchild": { status: "running" },
+        },
+      });
+      const prefetchedAgents = [
+        record("target"),
+        child("archived-child", "target", { archivedAt: "2026-11-01T00:00:00.000Z" }),
+        child("live-grandchild", "archived-child", { status: "idle" }),
+      ];
+      const outcome = await h.guard.archiveAgentSafely({
+        paseo: h.paseo,
+        gateway: h.gateway,
+        agentId: "target",
+        prefetchedAgents,
+      });
+      expect(outcome.status).toBe("skipped");
+      expect(outcome.status === "skipped" && outcome.reason).toContain("live-grandchild");
+      expect(h.archive).not.toHaveBeenCalled();
+      expect(prefetchedAgents[2]!.status).toBe("running");
     });
   });
 });

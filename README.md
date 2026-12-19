@@ -354,11 +354,13 @@ hard-delete adapters are unchanged in behaviour.
   `context.paseo`; `SessionObserver` lost its `onArchived` callback and the
   gateway lost `getBackgroundApi()` (one less `PaseoApi` instance).
 - Consistency repair is bounded like a cleanup batch: at most
-  `MAX_BATCH_SIZE` (200) confirmed hard deletes and a 90s budget per RPC
-  (`confirmTargetIds` is capped by the schema). The layer-3 shared-session
-  guard reads the request's entry snapshot of the live list once instead of
-  re-paginating before every item; the `uncleanedNativeResiduals` branch
-  short-circuits when that list is unavailable.
+  `MAX_BATCH_SIZE` (200) confirmed hard deletes and a 20s budget per synchronous RPC
+  (`confirmTargetIds` is capped by the schema); the settings screen submits the whole
+  selection as one server-side background operation with an infinite budget instead.
+  The layer-3 shared-session guard re-reads the live list through one observation-gated
+  reader (`createLiveListReader`) reused across items while healthy/quiescent (TTL 2s),
+  and re-verifies each concurrent/batch target immediately before its irreversible delete;
+  the `uncleanedNativeResiduals` branch short-circuits when that list is unavailable.
 - Ephemeral ownership is scoped per provider family
   (`NativeSessionOwnership`, built by `createNativeSessionOwnership`): a raw
   session id reused by an unrelated provider no longer hides a real orphan.
@@ -457,7 +459,7 @@ FIVE — codex, opencode, claude, dsh/dsh-managed, antigravity.
   and surfaces the launch error).
 - A2-ASC-4: archiving repairs (`orphanWorkspaceAgents`,
   `crossHostOrphanChildren`) are bounded: `ARCHIVE_REPAIR_BATCH_LIMIT` (50)
-  attempted archives per repair RPC, sharing the same `repairBudgetMs` (90s)
+  attempted archives per repair RPC, sharing the same `repairBudgetMs` (20s)
   budget as the hard-delete gate; the first attempt is never starved and the
   remaining targets are skipped with a clear rerun hint. `archiveAgentSafely`
   accepts an optional batch-prefetched real-time full agent list (ONE

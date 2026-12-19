@@ -1194,4 +1194,85 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     expect(outcome.remainingIds).toEqual(["agent-4"]);
     expect(outcome.results.map((result) => result.agentId)).toEqual(["agent-1", "agent-2", "agent-3"]);
   });
+
+  // ---- Dispatch 51-A G1-07: concurrent / batch deletes re-verify immediately before deleting ----
+
+  test("G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete", async () => {
+    records = [fileRecord("agent-1", "dsh", UUIDS[0]!)];
+    let refreshCalls = 0;
+    const gw = {
+      listAgents: vi.fn(async () => records),
+      refreshAgent: vi.fn(async () => {
+        refreshCalls += 1;
+        // Main-loop recheck (call 1) sees archived; the spawn-task recheck (call 2) sees unarchived.
+        return refreshCalls >= 2 ? { ...records[0]!, archivedAt: null } : records[0]!;
+      }),
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const outcome = await cleanupArchivedSessions(["agent-1"], {
+      paseo: refPaseo,
+      gateway: gw,
+      deleteProviderSession,
+    });
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(gw.deleteAgent).not.toHaveBeenCalled();
+    expect(outcome.results[0]!.status).toBe("not_archived");
+  });
+
+  test("G1-07: a concurrent dsh delete refuses when a live sharer appears between dispatch and delete", async () => {
+    records = [fileRecord("agent-1", "dsh", UUIDS[0]!)];
+    let listCalls = 0;
+    const gw = {
+      listAgents: vi.fn(async () => {
+        listCalls += 1;
+        // batch-head=call1, main-loop recheck=call2 (no sharer); the spawn-task recheck=call3 sees
+        // a new live record sharing the native session.
+        if (listCalls >= 3) {
+          return [...records, record("sharer", { provider: "dsh", persistence: { provider: "dsh", sessionId: UUIDS[0]! }, archivedAt: null })];
+        }
+        return records;
+      }),
+      refreshAgent: vi.fn(async () => records[0]!),
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const outcome = await cleanupArchivedSessions(["agent-1"], {
+      paseo: refPaseo,
+      gateway: gw,
+      deleteProviderSession,
+    });
+    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(outcome.results[0]!.status).toBe("provider_shared");
+  });
+
+  test("G1-07: an Antigravity batch slice re-verifies candidates before the CLI call (unarchived candidate excluded)", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!)];
+    let refreshCalls = 0;
+    const gw = {
+      listAgents: vi.fn(async () => records),
+      refreshAgent: vi.fn(async () => {
+        refreshCalls += 1;
+        return refreshCalls >= 2 ? { ...records[0]!, archivedAt: null } : records[0]!;
+      }),
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const batch = vi
+      .spyOn(antigravityAdapter, "deleteNativeBatch")
+      .mockResolvedValue(new Map([[UUIDS[0]!, "deleted" as const]]));
+    const outcome = await cleanupArchivedSessions(["ag-0"], { paseo: refPaseo, gateway: gw });
+    expect(batch).not.toHaveBeenCalled();
+    expect(gw.deleteAgent).not.toHaveBeenCalled();
+    expect(outcome.results[0]!.status).toBe("not_archived");
+  });
 });

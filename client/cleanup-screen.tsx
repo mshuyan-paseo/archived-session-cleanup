@@ -306,7 +306,16 @@ export function ArchivedCleanupScreen({
         signal: lifetime.signal,
       })
       .then(({ subscription }) => {
-        releaseSubscription = () => void subscription.release();
+        // Dispatch 51-A G1-14: if the screen unmounted (or host switched) while the list RPC was in
+        // flight, release the freshly-created subscription immediately instead of leaking it; and
+        // swallow release rejection so it never becomes an unhandledRejection in the client.
+        if (lifetime.signal.aborted) {
+          void subscription.release().catch(() => {});
+          return;
+        }
+        releaseSubscription = () => {
+          void subscription.release().catch(() => {});
+        };
         subscription.subscribe({
           snapshot: (snapshot) => {
             const next = archivedStateFromEntries(snapshot.entries ?? []);

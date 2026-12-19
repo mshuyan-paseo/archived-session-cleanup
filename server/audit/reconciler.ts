@@ -85,7 +85,7 @@ import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
 import { resolvePaseoHome } from "../storage";
-import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
+import { appendDeletionAuditEntry, sanitizeAuditError, type DeletionAuditEntry } from "./audit-log";
 import {
   collectCrossHostOrphanChildren,
   type CrossHostChildrenDependencies,
@@ -1166,7 +1166,9 @@ export async function runConsistencyRepair(
             });
           }
         } catch (error) {
-          const message = errorMessage(error, "Deletion failed");
+          // Dispatch 51-A G1-05: redact before the error reaches the durable queue, the UI row and
+          // the audit log (the queue/store and audit also redact defensively; this keeps them consistent).
+          const message = sanitizeAuditError(errorMessage(error, "Deletion failed"));
           // Failure keeps the item queued with the real error for the next pass.
           await dependencies.pendingStore.setError(item.agentId, message);
           pushWithProgress(category, item.agentId, action, "failed", message);

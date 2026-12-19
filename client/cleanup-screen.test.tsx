@@ -226,6 +226,7 @@ const harness = vi.hoisted(() => {
     toastShow,
     toastError,
     paseo,
+    subscription,
     makeSnapshot,
     repairReportFor,
   };
@@ -1125,4 +1126,27 @@ test("Fix-ASC-Polish §5: startOperation 失败后不污染后续纯干跑预览
   expect(harness.toastShow).toHaveBeenCalledWith("干跑预览：2 项计划动作", { variant: "success" });
   expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
   await act(async () => renderer.unmount());
+});
+
+test("G1-14: unmount before the agent-list RPC resolves releases the late subscription (no leak)", async () => {
+  let resolveList!: (value: { entries: unknown[]; subscription: typeof harness.subscription }) => void;
+  const listPromise = new Promise<{ entries: unknown[]; subscription: typeof harness.subscription }>((resolve) => {
+    resolveList = resolve;
+  });
+  const originalList = harness.paseo.agents.list;
+  harness.paseo.agents.list = (() => listPromise) as typeof originalList;
+  const releaseSpy = vi.spyOn(harness.subscription, "release");
+  try {
+    const renderer = await renderScreen();
+    expect(releaseSpy).not.toHaveBeenCalled();
+    // Unmount while the list RPC is still in flight, then let it resolve with a subscription.
+    await act(async () => renderer.unmount());
+    await act(async () => {
+      resolveList({ entries: [], subscription: harness.subscription });
+    });
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    harness.paseo.agents.list = originalList;
+    releaseSpy.mockRestore();
+  }
 });

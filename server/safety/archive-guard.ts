@@ -217,12 +217,13 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
       if (refreshed?.agent?.archivedAt != null) {
         return { status: "skipped", reason: "already archived" };
       }
-      // CL-F11: keep the shared batch copy current for the target itself and
-      // every DIRECT descendant before the safety evaluation. The batch
-      // snapshot can be up to a whole repair batch old; a descendant that
-      // started running mid-batch must block its parent's archive, and one
-      // that finished must no longer block it. Read-only refresh only — never
-      // reload(). Any refresh failure refuses the archive (fail-closed).
+      // CL-F11 / dispatch 51-A G1-13: keep the shared batch copy current for the target itself and
+      // EVERY unarchived descendant (not just direct children) before the safety evaluation. The batch
+      // snapshot can be up to a whole repair batch old; a descendant deep in the tree that started
+      // running mid-batch must block its ancestor's archive, and one that finished must no longer
+      // block it. Read-only refresh only — never reload(). Any refresh failure refuses the archive
+      // (fail-closed). Archived descendants are traversed (a live grandchild may sit under an archived
+      // child) but not themselves refreshed — they cannot block while archived.
       if (prefetchedAgents) {
         const localTarget = prefetchedAgents.find((agent) => agent.id === agentId);
         if (localTarget && refreshed?.agent) {
@@ -230,36 +231,50 @@ export function createArchiveGuard(dependencies: ArchiveGuardDependencies = {}):
           localTarget.waitingOn = refreshed.agent.waitingOn ?? null;
           localTarget.backgroundWork = refreshed.agent.backgroundWork ?? null;
         }
-        const children = prefetchedAgents.filter(
-          (agent) => agent.labels?.[PARENT_AGENT_LABEL] === agentId,
-        );
-        for (const child of children) {
-          let childRefresh;
-          try {
-            childRefresh = await paseo.agents.ref(child.id).refresh();
-          } catch (error) {
-            log.warn(
-              "[archive-guard] descendant refresh failed; refusing archive (fail-closed)",
-              child.id,
-              error,
-            );
-            return {
-              status: "skipped",
-              reason: `descendant ${child.id} refresh failed; live state unverified`,
-            };
+        const childrenByParent = new Map<string, PaseoAgentRecord[]>();
+        for (const agent of prefetchedAgents) {
+          const parent = agent.labels?.[PARENT_AGENT_LABEL];
+          if (!parent) continue;
+          const siblings = childrenByParent.get(parent);
+          if (siblings) siblings.push(agent);
+          else childrenByParent.set(parent, [agent]);
+        }
+        const visited = new Set<string>([agentId]);
+        const queue: string[] = [agentId];
+        while (queue.length > 0) {
+          const current = queue.shift()!;
+          for (const child of childrenByParent.get(current) ?? []) {
+            if (visited.has(child.id)) continue;
+            visited.add(child.id);
+            queue.push(child.id);
+            if (child.archivedAt) continue; // archived: cannot block, but still traverse its subtree
+            let childRefresh;
+            try {
+              childRefresh = await paseo.agents.ref(child.id).refresh();
+            } catch (error) {
+              log.warn(
+                "[archive-guard] descendant refresh failed; refusing archive (fail-closed)",
+                child.id,
+                error,
+              );
+              return {
+                status: "skipped",
+                reason: `descendant ${child.id} refresh failed; live state unverified`,
+              };
+            }
+            const freshChild = childRefresh?.agent;
+            if (!freshChild) {
+              // The descendant vanished (deleted externally): it can no longer block. Drop it from
+              // the shared copy instead of keeping a ghost.
+              const index = prefetchedAgents.indexOf(child);
+              if (index >= 0) prefetchedAgents.splice(index, 1);
+              continue;
+            }
+            child.status = freshChild.status;
+            child.archivedAt = freshChild.archivedAt ?? null;
+            child.waitingOn = freshChild.waitingOn ?? null;
+            child.backgroundWork = freshChild.backgroundWork ?? null;
           }
-          const freshChild = childRefresh?.agent;
-          if (!freshChild) {
-            // The descendant vanished (deleted externally): it can no longer
-            // block. Drop it from the shared copy instead of keeping a ghost.
-            const index = prefetchedAgents.indexOf(child);
-            if (index >= 0) prefetchedAgents.splice(index, 1);
-            continue;
-          }
-          child.status = freshChild.status;
-          child.archivedAt = freshChild.archivedAt ?? null;
-          child.waitingOn = freshChild.waitingOn ?? null;
-          child.backgroundWork = freshChild.backgroundWork ?? null;
         }
       }
       // Real-time full list: every same-host descendant is checked against its

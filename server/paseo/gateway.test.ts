@@ -660,6 +660,97 @@ describe("startObservation", () => {
     await gateway.dispose();
   });
 
+  test("G1-12: a throwing onError does not break the retry chain or escape as unhandledRejection", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {} },
+      observationRetry: { baseDelayMs: 50, maxDelayMs: 100 },
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const callbacks = {
+        onSnapshot: vi.fn(),
+        onUpdate: vi.fn(),
+        onDeleted: vi.fn(),
+        onError: vi.fn(() => { throw new Error("onError boom"); }),
+      };
+      gateway.startObservation(callbacks);
+      await flush(2);
+      expect(callbacks.onError).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await flush(2);
+      expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+      expect(daemon.connect).toHaveBeenCalledTimes(2);
+      await gateway.dispose();
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+    await flush(2);
+    expect(unhandled).toHaveLength(0);
+  });
+
+  test("G1-12: onError that synchronously stops observation leaves no stray retry timer", async () => {
+    const daemon = makeFakeDaemon();
+    daemon.connect.mockRejectedValue(new Error("daemon offline"));
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      logger: { warn: () => {} },
+      observationRetry: { baseDelayMs: 50, maxDelayMs: 50 },
+    });
+    let stop: () => void = () => {};
+    const callbacks = {
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(() => { stop(); }),
+    };
+    stop = gateway.startObservation(callbacks);
+    await flush(2);
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    const connectCalls = (daemon.connect as ReturnType<typeof vi.fn>).mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await flush(2);
+    expect((daemon.connect as ReturnType<typeof vi.fn>).mock.calls.length).toBe(connectCalls);
+    await gateway.dispose();
+  });
+
+  test("G1-12: collectRemainingPages reaching the page cap logs an incomplete-snapshot warning", async () => {
+    const daemon = makeFakeDaemon();
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    let pageCalls = 0;
+    obs.list.mockImplementation(async (options?: { subscribe?: object }) => {
+      if (options?.subscribe) {
+        return {
+          ...listResult([agentSnapshot("a1")], { hasMore: true, nextCursor: "c0" }),
+          subscription: obs.subscription,
+          subscriptionId: "sub-1",
+        };
+      }
+      pageCalls += 1;
+      return listResult([agentSnapshot(`a${pageCalls}`)], { hasMore: true, nextCursor: `c${pageCalls}` });
+    });
+    const warnLines: string[] = [];
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: (...args: unknown[]) => { warnLines.push(args.map((a) => String(a)).join(" ")); } },
+    });
+    const callbacks = { onSnapshot: vi.fn(), onUpdate: vi.fn(), onDeleted: vi.fn(), onError: vi.fn() };
+    gateway.startObservation(callbacks);
+    await flush(3);
+    expect(warnLines.some((line) => line.includes("page cap"))).toBe(true);
+    await gateway.dispose();
+  });
+
   test("P2-D: observation init failure retries with bounded backoff and recovers", async () => {
     const daemon = makeFakeDaemon();
     daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));

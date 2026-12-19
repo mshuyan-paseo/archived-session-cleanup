@@ -78,9 +78,11 @@ export interface CleanupArchivedAgentDependencies {
 export interface CleanupArchivedAgentInput {
   record: ArchivedAgentRecord;
   /**
-   * CL-F1: the REAL-TIME full agent list re-read immediately before this
-   * item's irreversible delete (never a stale batch snapshot), so a sharer
-   * that appeared mid-batch is still seen by the shared-session check.
+   * CL-F1 / dispatch 51-A G1-07: the REAL-TIME full agent list the CALLER re-read immediately before
+   * invoking this delete (never a stale batch snapshot). For concurrent dsh/claude/no-persistence
+   * tasks and Antigravity batch slices the caller repeats the live re-check inside the task / right
+   * before the slice, so a sharer or unarchive that appeared while the item queued is still seen by
+   * the shared-session check here.
    */
   allRecords: ArchivedAgentRecord[];
   dependencies: CleanupArchivedAgentDependencies;

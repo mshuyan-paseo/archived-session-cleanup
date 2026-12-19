@@ -36,6 +36,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { sanitizeAuditError } from "../audit/audit-log";
 import { resolvePaseoHome } from "../storage";
 
 export interface PendingNativeCleanupItem {
@@ -478,8 +479,11 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     return this.enqueue(async () => {
       await this.ensureLoadedLocked();
       const existing = this.itemsMap.get(agentId);
-      if (!existing || existing.lastError === lastError) return;
-      this.itemsMap.set(agentId, { ...existing, lastError });
+      // Dispatch 51-A G1-05: the queue is a durable trail — redact credential material before
+      // persisting (same contract as the audit log), so raw CLI stderr never lands verbatim on disk.
+      const sanitized = sanitizeAuditError(lastError);
+      if (!existing || existing.lastError === sanitized) return;
+      this.itemsMap.set(agentId, { ...existing, lastError: sanitized });
       await this.persistIfDirty();
     });
   }
