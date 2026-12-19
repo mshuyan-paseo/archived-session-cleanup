@@ -650,7 +650,7 @@ describe("startObservation", () => {
       createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
       createApi: () => obs.api as unknown as PaseoApi,
       logger: { warn: () => {} },
-      observationRetry: { baseDelayMs: 100, maxDelayMs: 200, maxAttempts: 4 },
+      observationRetry: { baseDelayMs: 100, maxDelayMs: 200 },
     });
     const callbacks = {
       onSnapshot: vi.fn((_records: PaseoAgentRecord[]) => {}),
@@ -673,14 +673,79 @@ describe("startObservation", () => {
     await gateway.dispose();
   });
 
-  test("P2-D: observation init gives up after the bounded attempt count", async () => {
+  test("R16 B1-1: observation init keeps retrying beyond the former attempt budget and recovers without duplicate listeners", async () => {
     const daemon = makeFakeDaemon();
-    daemon.connect.mockRejectedValue(new Error("daemon offline"));
+    // Fail the first 8 connects — more than the former 5-attempt / ~15s budget —
+    // then succeed. The old give-up branch left observation dead until reload.
+    for (let i = 0; i < 8; i += 1) daemon.connect.mockRejectedValueOnce(new Error("daemon offline"));
+    let daemonEventHandler: ((event: unknown) => void) | null = null;
+    daemon.subscribe.mockImplementation((handler: (event: unknown) => void) => {
+      daemonEventHandler = handler;
+      return () => {};
+    });
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    const createApi = vi.fn((_client: GatewayDaemonClient, _signal: AbortSignal) => obs.api as unknown as PaseoApi);
     const gateway = createPaseoGateway({
       paseoHome: home,
       createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
-      logger: { warn: () => {} },
-      observationRetry: { baseDelayMs: 1, maxDelayMs: 2, maxAttempts: 3 },
+      createApi,
+      logger: { warn: () => {}, info: () => {} },
+      observationRetry: { baseDelayMs: 1, maxDelayMs: 2 },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn((_records: PaseoAgentRecord[]) => {}),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    gateway.startObservation(callbacks);
+    // Let all 8 failures plus the 9th (successful) attempt elapse (tiny delays).
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    await flush();
+
+    // Observation recovered: one snapshot, exactly one successful setup.
+    expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+    expect(callbacks.onSnapshot.mock.calls[0]![0].map((r) => r.id)).toEqual(["a1"]);
+    expect(daemon.connect).toHaveBeenCalledTimes(9);
+    expect(callbacks.onError).toHaveBeenCalledTimes(8);
+    expect(createApi).toHaveBeenCalledTimes(1);
+    // Each listener registered exactly once — no duplication across the retries.
+    expect(obs.subscription.subscribe).toHaveBeenCalledTimes(1);
+    expect(obs.eventsSubscription.subscribe).toHaveBeenCalledTimes(1);
+    expect(daemon.subscribe).toHaveBeenCalledTimes(1);
+
+    // Post-recovery dispatch fires once per event, proving no duplicate handlers.
+    daemonEventHandler!({ type: "agent_deleted", agentId: "a1" });
+    expect(callbacks.onDeleted).toHaveBeenCalledTimes(1);
+    expect(callbacks.onDeleted).toHaveBeenCalledWith("a1");
+    obs.handlers.eventsUpdate!({ type: "status", payload: { status: "server_info" } });
+    await flush();
+    expect(callbacks.onSnapshot).toHaveBeenCalledTimes(2); // initial + one resync
+    await gateway.dispose();
+  });
+
+  test("R16 B1-1: a partially-built observation is released before retry so listeners are never duplicated", async () => {
+    const daemon = makeFakeDaemon();
+    const releases: Array<ReturnType<typeof vi.fn>> = [];
+    let daemonEventHandler: ((event: unknown) => void) | null = null;
+    daemon.subscribe.mockImplementation((handler: (event: unknown) => void) => {
+      daemonEventHandler = handler;
+      const rel = vi.fn();
+      releases.push(rel);
+      return rel;
+    });
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    // First setup registers the list subscription + agent_deleted, then fails at
+    // observeEvents; the retry must release those partial registrations first.
+    obs.api.observeEvents.mockImplementationOnce(() => {
+      throw new Error("events unavailable");
+    });
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {}, info: () => {} },
+      observationRetry: { baseDelayMs: 1, maxDelayMs: 2 },
     });
     const callbacks = {
       onSnapshot: vi.fn(),
@@ -691,9 +756,18 @@ describe("startObservation", () => {
     gateway.startObservation(callbacks);
     await new Promise((resolve) => setTimeout(resolve, 60));
     await flush();
-    expect(daemon.connect).toHaveBeenCalledTimes(3);
-    expect(callbacks.onError).toHaveBeenCalledTimes(3);
-    expect(callbacks.onSnapshot).not.toHaveBeenCalled();
+
+    // Two setup attempts ran; the first one's partial registrations were released.
+    expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    expect(daemon.subscribe).toHaveBeenCalledTimes(2);
+    expect(releases[0]).toHaveBeenCalledTimes(1); // first agent_deleted handler released
+    expect(obs.subscription.release).toHaveBeenCalledTimes(1); // first list subscription released
+    expect(obs.eventsSubscription.subscribe).toHaveBeenCalledTimes(1); // only the successful attempt
+    expect(callbacks.onSnapshot).toHaveBeenCalled();
+    // The SECOND handler is the only live one: one dispatch, not two.
+    daemonEventHandler!({ type: "agent_deleted", agentId: "a9" });
+    expect(callbacks.onDeleted).toHaveBeenCalledTimes(1);
+    expect(callbacks.onDeleted).toHaveBeenCalledWith("a9");
     await gateway.dispose();
   });
 
@@ -704,7 +778,7 @@ describe("startObservation", () => {
       paseoHome: home,
       createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
       logger: { warn: () => {} },
-      observationRetry: { baseDelayMs: 150, maxDelayMs: 150, maxAttempts: 5 },
+      observationRetry: { baseDelayMs: 150, maxDelayMs: 150 },
     });
     const callbacks = {
       onSnapshot: vi.fn(),

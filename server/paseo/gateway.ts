@@ -67,6 +67,7 @@ import {
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
 
 import { errorMessage } from "../adapters/util";
+import { sanitizeAuditError } from "../audit/audit-log";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
@@ -158,13 +159,16 @@ const PAGE_LIMIT = 200;
 const MAX_PAGES = 1000;
 
 /**
- * P2-D: observation init failures (daemon temporarily unreachable at startup,
- * credential not yet written) retry with bounded exponential backoff instead of
- * dying permanently until the next plugin reload. Attempts and delay are capped.
+ * P2-D / R16 B1-1: observation init failures (daemon temporarily unreachable at
+ * startup, credential not yet written) retry with bounded exponential backoff
+ * FOREVER instead of dying permanently until the next plugin reload. Only the
+ * delay is capped (60s); the attempt count is unlimited, mirroring
+ * paseo-island-reporter's capped-backoff reconnect precedent. A successful setup
+ * re-registers every listener from scratch (cleanupPartial releases any partial
+ * attempt first), so recovery never duplicates subscriptions.
  */
-const OBSERVATION_MAX_INIT_ATTEMPTS = 5;
 const OBSERVATION_INIT_BASE_DELAY_MS = 1_000;
-const OBSERVATION_INIT_MAX_DELAY_MS = 30_000;
+const OBSERVATION_INIT_MAX_DELAY_MS = 60_000;
 
 export interface GatewayObservationCallbacks {
   /** Full snapshot: initial connect, reconnect restore, or server_info resync. */
@@ -217,8 +221,8 @@ export interface PaseoGatewayOptions {
   /** Injectable for unit tests; defaults to createPaseoApi on the same client. */
   createApi?: GatewayApiFactory;
   logger?: { warn: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
-  /** P2-D: override the observation init retry bounds (tests use tiny delays). */
-  observationRetry?: { maxAttempts?: number; baseDelayMs?: number; maxDelayMs?: number };
+  /** P2-D: override the observation init retry backoff (tests use tiny delays). */
+  observationRetry?: { baseDelayMs?: number; maxDelayMs?: number };
 }
 
 export interface PaseoGateway {
@@ -261,7 +265,6 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     options.createDaemonClient ?? ((address, config) => createLeanHostClient(address, config));
   const apiFactory: GatewayApiFactory =
     options.createApi ?? ((client, signal) => createPaseoApi(client, { signal }));
-  const retryMaxAttempts = options.observationRetry?.maxAttempts ?? OBSERVATION_MAX_INIT_ATTEMPTS;
   const retryBaseDelayMs = options.observationRetry?.baseDelayMs ?? OBSERVATION_INIT_BASE_DELAY_MS;
   const retryMaxDelayMs = options.observationRetry?.maxDelayMs ?? OBSERVATION_INIT_MAX_DELAY_MS;
 
@@ -470,6 +473,8 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     let resyncInFlight = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let initAttempt = 0;
+    // R16 B1-1: bounded backoff state, reset on success; retries are unlimited.
+    let retryDelayMs = retryBaseDelayMs;
 
     const emitSnapshot = async (api: PaseoApi, first: PaseoAgentListResult): Promise<void> => {
       const records = first.entries.map((entry) => agentRecordFromSnapshot(entry.agent));
@@ -576,36 +581,44 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       });
     };
 
-    // P2-D: bounded exponential backoff. A transient startup failure (daemon
-    // not yet listening, credential not yet written) recovers automatically
-    // instead of leaving observation dead until the next plugin reload.
+    // R16 B1-1: bounded exponential backoff with UNLIMITED retries. A transient
+    // startup failure (daemon not yet listening, credential not yet written)
+    // recovers automatically instead of leaving observation dead until the next
+    // plugin reload. Mirrors paseo-island-reporter's capped-backoff reconnect.
     const runAttempt = async (): Promise<void> => {
       initAttempt += 1;
       try {
         await setup();
-        // Success: one short line (stdout via info when the logger provides it).
-        (log.info ?? log.warn)(
-          `[archived-session-cleanup] gateway observation connected (attempt ${initAttempt})`,
-        );
+        if (stopped) return;
+        const attempts = initAttempt;
+        initAttempt = 0;
+        retryDelayMs = retryBaseDelayMs;
+        // Success: one short line. After a failure streak, log the recovery so the
+        // restored observation is observable (dispatch 44 B1-1).
+        if (attempts > 1) {
+          (log.info ?? log.warn)(
+            `[archived-session-cleanup] gateway observation recovered after ${attempts - 1} failed attempt(s); connected`,
+          );
+        } else {
+          (log.info ?? log.warn)(
+            `[archived-session-cleanup] gateway observation connected`,
+          );
+        }
       } catch (error) {
         if (stopped) return;
         cleanupPartial();
         callbacks.onError?.(error);
-        if (initAttempt >= retryMaxAttempts) {
-          // Final failure: the ONLY full error/stack logged during startup.
+        const delay = retryDelayMs;
+        retryDelayMs = Math.min(retryDelayMs * 2, retryMaxDelayMs);
+        // Throttled by failure count: log the first failure, then every 10th, so a
+        // long outage never emits one line per retry (dispatch 44 log rule). The
+        // reason is redacted and length-capped; no stack is dumped.
+        if (initAttempt === 1 || initAttempt % 10 === 0) {
+          const reason = sanitizeAuditError(error instanceof Error ? error.message : String(error));
           log.warn(
-            `[archived-session-cleanup] gateway observation init failed after ${initAttempt} attempts; giving up until reload`,
-            error,
+            `[archived-session-cleanup] gateway observation unavailable (attempt ${initAttempt}); still retrying in ${delay}ms: ${reason}`,
           );
-          return;
         }
-        const delay = Math.min(retryBaseDelayMs * 2 ** (initAttempt - 1), retryMaxDelayMs);
-        // Retry: ONE short line, no stack. The index.server onError callback only
-        // flips observation health now, so this is the single per-retry log line.
-        const reason = error instanceof Error ? error.message : String(error);
-        log.warn(
-          `[archived-session-cleanup] gateway observation unavailable (attempt ${initAttempt}/${retryMaxAttempts}); retrying in ${delay}ms: ${reason}`,
-        );
         retryTimer = setTimeout(() => {
           retryTimer = null;
           void runAttempt();
