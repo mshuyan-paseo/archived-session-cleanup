@@ -474,16 +474,28 @@ describe("startObservation", () => {
       snapshot: ((snapshot: unknown) => void) | null;
       eventsUpdate: ((message: unknown) => void) | null;
     } = { update: null, snapshot: null, eventsUpdate: null };
-    const subscription = {
-      subscriptionId: "sub-1",
-      ready: Promise.resolve(listResult(initialAgents, { hasMore: false, nextCursor: null })),
-      subscribe: vi.fn((observer: { update: (m: unknown) => void; snapshot: (s: unknown) => void }) => {
+    // R17 R2-1: align the double with the real 0.22.0 SDK contract
+    // (@getpaseo/client connection/owned.js): subscribing a RELEASED handle throws
+    // synchronously, and every subscribed list creates a FRESH handle.
+    const makeSubscription = () => {
+      let released = false;
+      return {
+        subscriptionId: "sub-1",
+        ready: Promise.resolve(listResult(initialAgents, { hasMore: false, nextCursor: null })),
+        subscribe: vi.fn((observer: { update: (m: unknown) => void; snapshot: (s: unknown) => void }) => {
+          if (released) throw new Error("Subscription released");
           handlers.update = observer.update;
           handlers.snapshot = observer.snapshot;
           return () => {};
         }),
-      release: vi.fn(async () => {}),
+        release: vi.fn(async () => {
+          released = true;
+        }),
+      };
     };
+    const subscription = makeSubscription();
+    const subscriptions = [subscription];
+    let subscribedListCalls = 0;
     const eventsSubscription = {
       subscriptionId: "ev-1",
       ready: Promise.resolve({}),
@@ -495,7 +507,14 @@ describe("startObservation", () => {
     };
     const list = vi.fn(async (options?: { subscribe?: object }) => {
       const base = listResult(initialAgents, { hasMore: false, nextCursor: null });
-      if (options?.subscribe) return { ...base, subscription, subscriptionId: "sub-1" };
+      if (options?.subscribe) {
+        subscribedListCalls += 1;
+        // The first handle stays exposed as `subscription` for existing assertions;
+        // later subscribed lists return fresh handles like the real SDK.
+        const sub = subscribedListCalls === 1 ? subscription : makeSubscription();
+        if (subscribedListCalls > 1) subscriptions.push(sub);
+        return { ...base, subscription: sub, subscriptionId: "sub-1" };
+      }
       return base;
     });
     const api = {
@@ -503,7 +522,7 @@ describe("startObservation", () => {
       observeEvents: vi.fn(() => eventsSubscription),
       dispose: vi.fn(async () => {}),
     };
-    return { api, handlers, subscription, eventsSubscription, list };
+    return { api, handlers, subscription, subscriptions, eventsSubscription, list };
   }
 
   function makeGatewayWithObservation(initialAgents: PaseoAgent[]) {
@@ -795,6 +814,121 @@ describe("startObservation", () => {
     // The scheduled retry was cancelled: no further connect attempts.
     expect(daemon.connect).toHaveBeenCalledTimes(1);
     expect(callbacks.onError).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+  });
+
+  test("R17 R2-1: stop during snapshot pagination releases the subscription and registers no listeners", async () => {
+    const daemon = makeFakeDaemon();
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    // Gate the SECOND page so setup is provably inside emitSnapshot's pagination await
+    // when stop() runs. The explicit stopped recheck (not the SDK throw-on-released
+    // fallback) must prevent every post-snapshot registration.
+    let openPage2!: () => void;
+    const page2Gate = new Promise<void>((resolve) => {
+      openPage2 = resolve;
+    });
+    let signalPage2Entered!: () => void;
+    const page2Entered = new Promise<void>((resolve) => {
+      signalPage2Entered = resolve;
+    });
+    obs.list.mockImplementation(
+      async (options?: { subscribe?: object; page?: { cursor?: string } }) => {
+        if (options?.subscribe) {
+          const base = listResult([agentSnapshot("a1")], { hasMore: true, nextCursor: "c1" });
+          return { ...base, subscription: obs.subscription, subscriptionId: "sub-1" };
+        }
+        if (options?.page?.cursor === "c1") {
+          signalPage2Entered();
+          await page2Gate;
+          return listResult([agentSnapshot("a2")], { hasMore: false, nextCursor: null });
+        }
+        return listResult([agentSnapshot("a1")], { hasMore: true, nextCursor: "c1" });
+      },
+    );
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {}, info: () => {} },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    const stop = gateway.startObservation(callbacks);
+    await page2Entered;
+    stop();
+    openPage2();
+    await flush();
+
+    // No listener registration may happen after stop — the explicit recheck returns first.
+    expect(obs.subscription.subscribe).not.toHaveBeenCalled();
+    expect(daemon.subscribe).not.toHaveBeenCalled();
+    expect(obs.api.observeEvents).not.toHaveBeenCalled();
+    // The subscription is released (stop releases it; the stopped branch is idempotent).
+    expect(obs.subscription.release).toHaveBeenCalled();
+    expect(callbacks.onSnapshot).not.toHaveBeenCalled();
+    expect(callbacks.onError).not.toHaveBeenCalled();
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
+    await gateway.dispose();
+  });
+
+  test("R17 R2-5: init failure logs throttle at first + every 10th, redact secrets, and log one recovery", async () => {
+    const daemon = makeFakeDaemon();
+    // 11 consecutive connect failures (> the throttle window), then success.
+    for (let i = 0; i < 11; i += 1) {
+      daemon.connect.mockRejectedValueOnce(new Error("daemon offline api_key=SUPERSECRETVALUE123"));
+    }
+    const warnLines: string[] = [];
+    const infoLines: string[] = [];
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: {
+        warn: (...args: unknown[]) => {
+          warnLines.push(args.map((a) => String(a)).join(" "));
+        },
+        info: (...args: unknown[]) => {
+          infoLines.push(args.map((a) => String(a)).join(" "));
+        },
+      },
+      observationRetry: { baseDelayMs: 1, maxDelayMs: 2 },
+    });
+    const callbacks = {
+      onSnapshot: vi.fn(),
+      onUpdate: vi.fn(),
+      onDeleted: vi.fn(),
+      onError: vi.fn(),
+    };
+    gateway.startObservation(callbacks);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    await flush();
+
+    expect(daemon.connect).toHaveBeenCalledTimes(12);
+    expect(callbacks.onError).toHaveBeenCalledTimes(11);
+    expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+
+    // Throttle: exactly the 1st and the 10th failure log; #2..#9 and #11 stay silent.
+    const unavailable = warnLines.filter((line) => line.includes("observation unavailable"));
+    expect(unavailable).toHaveLength(2);
+    expect(unavailable[0]).toContain("attempt 1)");
+    expect(unavailable[1]).toContain("attempt 10)");
+
+    // Redaction: the credential material never reaches any log line.
+    for (const line of [...warnLines, ...infoLines]) {
+      expect(line).not.toContain("SUPERSECRETVALUE123");
+    }
+    expect(unavailable[0]).toContain("api_key=<REDACTED>");
+
+    // Recovery: exactly one recovery line naming the failed-attempt streak
+    // (11 failed attempts, then the 12th attempt succeeds).
+    const recovered = infoLines.filter((line) => line.includes("recovered"));
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toContain("11 failed attempt(s)");
     await gateway.dispose();
   });
 });

@@ -539,6 +539,14 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       }
       releasers.push(() => void listed.subscription.release().catch(() => {}));
       await emitSnapshot(api, listed);
+      // R17 R2-1: stop() may have run during the pagination await above. Recheck
+      // BEFORE registering any listener so recovery never depends on the SDK's
+      // throw-on-released-subscribe fallback; release is idempotent (stop already
+      // released this handle via releasers).
+      if (stopped) {
+        await listed.subscription.release().catch(() => {});
+        return;
+      }
 
       listed.subscription.subscribe({
         snapshot: (snapshot) => {
