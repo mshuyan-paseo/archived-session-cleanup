@@ -39,6 +39,14 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 - Dispatch 65-A R2-G1-05 / R2-G1-06 (C1): corrected present-tense OVERVIEW drift — the guard refresh scope (every descendant, archived included) and the SDK pin narrative (0.22.0, was stale 0.21.5).
 - Tests: archive-guard R2-G1-03 ×2 (revived archived descendant blocks; confirmed-archived descendant refreshed and does not block); new `server/error-log-sanitization.test.ts` (secret-bearing failures into real modules assert redacted, string-only, capped log output). Full suite 839 pass + 1 platform skip; typecheck 0.
 
+- Dispatch 65-E (C1/C2/C6): synced check-docs / check-log-sanitize gates and the precise check-requirements skip-detection; configured paseoGates.sanitizers; added the missing v0.7.4 version note below (C1 drift fix).
+
+### v0.7.4 (2026-12-20) — dispatch 51-A G1 root-cause fixes + R20 requirements archive + gates
+
+- Dispatch 51-A G1: residual-queue/audit redaction (G1-05/16), pre-delete re-verify for concurrent/batch paths (G1-07), gateway onError edges + page-cap warning (G1-12), deep-descendant refresh (G1-13), late-subscription release (G1-14), manifest/README/OVERVIEW doc sync (G1-06/15).
+- R20: REQUIREMENTS.md original-needs archive (6 active REQs).
+- Dispatch 53 gates: check-requirements, exact ASAR pickle reader, redacted local-daemon-connection.
+
 ### v0.7.3 (2026-12-19) — observation init never permanently gives up (R16, dispatch 44-Z / B1-1)
 
 - The gateway observation init retry no longer dies after a bounded attempt count. Formerly five attempts (1s→2s→4s→8s backoff, ~15s window) exhausted into a permanent "giving up until reload" state: if the daemon stayed unreachable through that window at plugin startup, the session index, resurrection dequeue and deletion suppression stayed dead until the next plugin reload even after the daemon recovered, because the transport-level auto-reconnect never re-ran setup. Now the init retries forever with bounded exponential backoff capped at 60s (1s→2s→…→60s), mirroring paseo-island-reporter's capped-backoff reconnect precedent. A successful setup re-registers the agent-list subscription, the `agent_deleted` handler and the `status.server_info` resync listener from scratch; `cleanupPartial()` releases any partially-built attempt first, so recovery never duplicates listeners.

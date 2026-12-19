@@ -36,5 +36,14 @@
     "@getpaseo/protocol": "0.22.0",
     "ws": "8.23.2",
     "zod-aot": "0.21.9"
+  },
+  "paseoGates": {
+    "sanitizers": [
+      "sanitizeErrorForLog",
+      "sanitizeAuditError",
+      "redactSecretText",
+      "capText",
+      "redactAndCapLog"
+    ]
   }
 }
