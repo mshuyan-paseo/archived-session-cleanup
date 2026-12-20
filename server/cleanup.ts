@@ -83,7 +83,9 @@ export interface CleanupArchivedAgentInput {
    * invoking this delete (never a stale batch snapshot). For concurrent dsh/claude/no-persistence
    * tasks and Antigravity batch slices the caller repeats the live re-check inside the task / right
    * before the slice, so a sharer or unarchive that appeared while the item queued is still seen by
-   * the shared-session check here.
+   * the shared-session check here. The Antigravity batch-CLI failure fallback likewise re-runs the
+   * live re-check immediately before its per-item delete (dispatch 102-A F1-01), so a sharer appearing
+   * DURING the batch execution window is still seen.
    */
   allRecords: ArchivedAgentRecord[];
   dependencies: CleanupArchivedAgentDependencies;

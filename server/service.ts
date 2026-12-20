@@ -295,7 +295,11 @@ export async function cleanupArchivedSessions(
 
   // Antigravity candidates confirmed archived + unshared by the per-item
   // re-check, collected in input order for the batched CLI delete below.
-  const agCandidates: Array<{ index: number; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] }> = [];
+  // Dispatch 102-A F1-01: NO full-list snapshot is carried here — the batch
+  // execution window can last seconds, and the per-item fallback below must
+  // re-read the live list immediately before its delete, never trust a
+  // shard-time capture.
+  const agCandidates: Array<{ index: number; record: ArchivedAgentRecord }> = [];
   let truncatedAt = -1;
 
   for (let index = 0; index < agentIds.length; index += 1) {
@@ -373,7 +377,7 @@ export async function cleanupArchivedSessions(
         continue;
       }
       if (canBatchAntigravity) {
-        agCandidates.push({ index, record: live, allRecords: recheck.allRecords });
+        agCandidates.push({ index, record: live });
       } else {
         // Injected deleteProviderSession (or no batch interface): the per-item
         // safe path wins, exactly like the other external-CLI providers.
@@ -406,7 +410,9 @@ export async function cleanupArchivedSessions(
   // Antigravity batched CLI delete for the confirmed candidates (already
   // dispatched within budget/signal). Each <=25 slice issues ONE batch call;
   // the adapter verifies on disk and auto-falls back per item internally.
-  // Targets the batch cannot settle fall back to the per-item safe path here.
+  // Targets the batch cannot settle fall back to the per-item safe path here,
+  // with a FRESH live re-check immediately before the fallback delete
+  // (dispatch 102-A F1-01, symmetric with the reconciler's deleteAndAudit).
   for (let start = 0; start < agCandidates.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
     // Fix-ASC-Polish §1: cancellation / synchronous budget also gate the batch
     // execution phase; skipped candidates keep their null slot and are reported
@@ -417,7 +423,7 @@ export async function cleanupArchivedSessions(
     // Dispatch 51-A G1-07: re-verify every candidate IMMEDIATELY before the batch CLI call. A
     // candidate that was unarchived or became shared since dispatch is refused and excluded, so the
     // batch never deletes a live session's native data. The gated reader keeps this cheap.
-    const verified: Array<{ index: number; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] }> = [];
+    const verified: Array<{ index: number; record: ArchivedAgentRecord }> = [];
     for (const candidate of slice) {
       if (dependencies.signal?.aborted) break;
       if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
@@ -438,7 +444,7 @@ export async function cleanupArchivedSessions(
         });
         continue;
       }
-      verified.push({ index: candidate.index, record: fresh.record, allRecords: fresh.allRecords });
+      verified.push({ index: candidate.index, record: fresh.record });
     }
     if (verified.length === 0) continue;
     const targets: NativeTarget[] = verified.map((candidate) => ({
@@ -500,9 +506,21 @@ export async function cleanupArchivedSessions(
         });
       } else {
         // Batch could not settle this target: per-item safe fallback.
+        // Dispatch 102-A F1-01: the shard-time re-check above is stale by now —
+        // the batch CLI (plus the adapter's internal per-item fallback) ran for
+        // seconds, and a sharer claiming this native session or an unarchive
+        // landing in that window must still fail closed. Re-run the SAME live
+        // re-check (per-target refresh + gated reader) immediately before the
+        // fallback delete, symmetric with the reconciler's deleteAndAudit
+        // (G1-01 ③); a failed re-read refuses and keeps the native data.
+        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
+        if (!fresh.ok) {
+          await settle(candidate.index, fresh.result);
+          continue;
+        }
         await settle(
           candidate.index,
-          await cleanupArchivedAgent({ record: candidate.record, allRecords: candidate.allRecords, dependencies: itemDeps }),
+          await cleanupArchivedAgent({ record: fresh.record, allRecords: fresh.allRecords, dependencies: itemDeps }),
         );
       }
     }
