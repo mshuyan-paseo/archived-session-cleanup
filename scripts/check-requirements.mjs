@@ -32,6 +32,13 @@
  *       with 状态=active and 验证级别=auto on a uiPlugin MUST bind >= 1 `real` test file. File nature
  *       is classified on comment-stripped content: REAL browser/layout markers → real; only STATIC
  *       snapshot markers → static; neither → logic. Pure-static UI acceptance FAILs (FAIL, not WARN).
+ *       host-native escape (spec §三.7, dispatch 82-C closure): a pure server-side protocol REQ whose
+ *       display is rendered by the Paseo host native UI (plugin client draws zero UI) may declare
+ *       `- 渲染面：`host-native`（理由：…）` to skip U1. UI_REQ_RE is unchanged. Three mechanical
+ *       anti-abuse guardrails: ① a non-empty 理由： is mandatory (same-line parenthetical or next-line
+ *       `- 理由：`, both match /理由：\S/); ② NO bound file may be `static` (any static binding proves
+ *       a plugin frontend component exists → FAIL); ③ a loud REMINDER is always emitted (never silent).
+ *       Any other 渲染面 value FAILs. Only validated host-native entries skip U1.
  *   U2  hybrid: a non-empty `- 手动/真机验证范围与最近实测：` line carrying a literal YYYY-MM-DD date
  *       is mandatory (FAIL). manual-only/device-only: non-empty reason (existing criterion) AND a
  *       literal YYYY-MM-DD date inside the entry (FAIL). Loud REMINDERs are kept.
@@ -553,6 +560,11 @@ function validate(pluginDir) {
     const acceptItems = acceptSection ? [...acceptSection.split(/\n(?=- )/)[0].matchAll(/^\s*\d+\.\s+\S/gm)] : [];
     if (!acceptSection || acceptItems.length === 0) errors.push(`${head} active 缺少验收场景与真实宿主契约（至少 1 项）`);
     const level = (body.match(/^- 验证级别：`([^`]+)`/m) || [])[1] || 'auto';
+    // host-native render-surface declaration (spec §三.7): only `host-native` is a legal value.
+    const renderSurface = (body.match(/^- 渲染面：`([^`]+)`/m) || [])[1];
+    if (renderSurface !== undefined && renderSurface !== 'host-native') {
+      errors.push(`${head} 渲染面声明非法值 \`${renderSurface}\`（仅允许 host-native）`);
+    }
     // U2: literal-date hard checks (entry body excludes the tail sections).
     const entryBody = body.split(/\n## /)[0];
     if (level === 'hybrid') {
@@ -582,6 +594,7 @@ function validate(pluginDir) {
     const rows = [...bindingSection.matchAll(/^\s*- `([^`]+)` :: `([^`]+)`/gm)];
     if (rows.length === 0) errors.push(`${head} 无有效绑定行`);
     const kinds = [];
+    const staticBoundFiles = [];
     for (const [, file, needle] of rows) {
       bindings++;
       const abs = resolve(pluginDir, file);
@@ -594,6 +607,8 @@ function validate(pluginDir) {
         errors.push(`${head} 测试文件不存在: ${file}`);
         continue;
       }
+      // host-native anti-abuse ②: track STATIC bound files even if the needle later fails.
+      if (classify(abs) === 'static') staticBoundFiles.push(file);
       const src = readFileSync(abs, 'utf8');
       if (!src.includes(needle)) {
         errors.push(`${head} 标题关键字未字面命中: ${file} :: ${needle}`);
@@ -626,8 +641,22 @@ function validate(pluginDir) {
         }
       }
     }
-    // U1: UI REQ (auto) on a UI plugin must bind >= 1 real test file.
-    if (uiPlugin && level === 'auto' && rows.length > 0) {
+    // host-native anti-abuse guardrails (spec §三.7): ① non-empty reason; ② no STATIC binding;
+    // ③ loud REMINDER. U1 is skipped ONLY when both ① and ② pass — never silent.
+    let hostNativeSkipU1 = false;
+    if (renderSurface === 'host-native') {
+      const hasReason = /理由：\S/.test(body);
+      if (!hasReason) errors.push(`${head} 渲染面=host-native 缺少非空理由 (防滥用①)`);
+      if (staticBoundFiles.length > 0) {
+        errors.push(`${head} 渲染面=host-native 绑定含 STATIC 文件（证明存在插件前端组件，防滥用②）: ${staticBoundFiles.join(', ')}`);
+      }
+      if (hasReason && staticBoundFiles.length === 0) {
+        hostNativeSkipU1 = true;
+        reminders.push(`${head} 渲染面=host-native（纯服务端协议、由宿主原生渲染，已跳过 U1；须核实客户端零自绘 UI）`);
+      }
+    }
+    // U1: UI REQ (auto) on a UI plugin must bind >= 1 real test file (host-native validated entries exempt).
+    if (uiPlugin && level === 'auto' && rows.length > 0 && !hostNativeSkipU1) {
       const uiText = `${head}\n${fieldText(body, '- 原始需求：')}\n${fieldText(body, '- 验收场景与真实宿主契约：')}`;
       if (UI_REQ_RE.test(uiText) && !kinds.includes('real')) {
         errors.push(`${head} UI 需求(auto)绑定缺少真实浏览器/真实布局测试文件 (U1: 需至少 1 个 real 绑定，当前仅 static/logic)`);
