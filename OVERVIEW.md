@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.9（2026-12-20）
 
 - 派单 93（R4-A-01 根治，仅推 dev 不发版）：`CleanupResult.error` 出口边界结构封堵——`server/service.ts:471` Antigravity 批量 `paseo_failed` 改经 `sanitizeDisplayError`（移除对 raw `adapters/util.errorMessage` 的依赖）；`settle()` 与 `server/cleanup.ts` `result()` 出口对任何非空 error 统一 `sanitizeDisplayText`，覆盖直接路径、前缀拼接拒绝路径与批量路径，杜绝同类漏口再发生；`shared/sanitize.ts` `capText` 截断标记计入上限（契约收紧：日志/审计/展示所有漏斗输出严格 ≤maxLen，旧 slice-then-append 形态为 maxLen+12）。先红后绿：旧代码 3 条回归红（批量出口明文邮箱/Bearer、前缀路径 575>500、cap 512≠500），修复后全绿；REQUIREMENTS REQ-04 新增验收场景 5 与 4 条绑定。依据 artifacts/goal-zero/r4-audit-A.md 与 dispatch-93-asc-r4-a-01.md。
 
