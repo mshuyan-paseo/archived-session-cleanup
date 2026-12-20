@@ -1,6 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 
-import { sanitizeDisplayError } from "../shared/sanitize";
+import { sanitizeDisplayError, sanitizeDisplayText } from "../shared/sanitize";
 import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
 import type { LiveListReader } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
@@ -172,7 +172,7 @@ function result(
   status: CleanupStatus,
   overrides: Partial<Omit<CleanupResult, "agentId" | "status" | "provider" | "nativeSessionId">> = {},
 ): CleanupResult {
-  return {
+  const merged: CleanupResult = {
     agentId: record.id,
     status,
     providerDeleted: false,
@@ -182,6 +182,10 @@ function result(
     nativeSessionId: extractNativeSessionId(record),
     ...overrides,
   };
+  // Dispatch 93 (R4-A-01): exit-boundary structural guard — covers the direct paths AND the
+  // prefix-concatenation refusal paths (recheckLiveBeforeDelete), whose prefix formerly rode
+  // on top of an inner cap. Any non-null error leaving result() is redacted + strictly <=500.
+  return merged.error == null ? merged : { ...merged, error: sanitizeDisplayText(merged.error) };
 }
 
 // 89-A R3-G1-03: result.error / recheck refusal text is user-visible (rendered verbatim by the

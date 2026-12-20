@@ -44,7 +44,7 @@ import {
   resolveProviderFamily,
 } from "./adapters/registry";
 import type { AdapterDependencies, DshSessionsIndex, NativeTarget } from "./adapters/types";
-import { errorMessage } from "./adapters/util";
+import { sanitizeDisplayError, sanitizeDisplayText } from "../shared/sanitize";
 import {
   cleanupArchivedAgent,
   isSharedNativeSession,
@@ -208,11 +208,16 @@ export async function cleanupArchivedSessions(
   // (onResult) and advances the live progress counters.
   const slots: Array<CleanupResult | null> = agentIds.map(() => null);
   const settle = async (index: number, result: CleanupResult): Promise<void> => {
-    slots[index] = result;
-    await dependencies.onResult?.(result);
+    // Dispatch 93 (R4-A-01): exit-boundary structural guard — ANY non-null error leaving the
+    // cleanup service is redacted + strictly capped here, regardless of which construction
+    // site produced it, so a future raw-error site can never leak into results/audit again.
+    const safe: CleanupResult =
+      result.error == null ? result : { ...result, error: sanitizeDisplayText(result.error) };
+    slots[index] = safe;
+    await dependencies.onResult?.(safe);
     processed += 1;
-    if (result.status === "deleted") succeeded += 1;
-    else if (result.status === "not_found") skipped += 1;
+    if (safe.status === "deleted") succeeded += 1;
+    else if (safe.status === "not_found") skipped += 1;
     else failed += 1;
     dependencies.onProgress?.({
       processed,
@@ -468,7 +473,9 @@ export async function cleanupArchivedSessions(
               status: "paseo_failed",
               providerDeleted: true,
               paseoDeleted: false,
-              error: errorMessage(error, "Failed to delete Paseo session data"),
+              // Dispatch 93 (R4-A-01): the batch paseo_failed exit converges on the shared
+              // display funnel (same contract as the per-item path in cleanup.ts).
+              error: sanitizeDisplayError(error, "Failed to delete Paseo session data"),
               provider: candidate.record.provider,
               nativeSessionId: nativeId,
             });

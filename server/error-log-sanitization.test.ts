@@ -2,7 +2,10 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
+import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
+import { cleanupArchivedSessions } from "./service";
+import { antigravityAdapter } from "./adapters/antigravity";
+import { capText, sanitizeDisplayText } from "../shared/sanitize";
 import { createOperationManager } from "./operation-manager";
 import { runConsistencyAudit, runConsistencyRepair } from "./audit/reconciler";
 import { createArchiveGuard } from "./safety/archive-guard";
@@ -218,5 +221,123 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
     expect(res.warnings.length).toBeGreaterThan(0);
     expectSanitizedText(res.warnings.join(" "));
     await gw.dispose();
+  });
+});
+
+/**
+ * Dispatch 93 (R4-A-01): EVERY CleanupResult.error leaving service.ts settle() or cleanup.ts
+ * result() must be redacted AND strictly <=500 chars (marker counted within the cap), no matter
+ * which construction site produced it. The Antigravity batch paseo_failed site (service.ts:471)
+ * formerly used the raw adapters/util errorMessage; the prefix-concatenation refusal paths
+ * (cleanup.ts:239/261) could exceed the cap because the prefix rode ON TOP of an inner cap.
+ * These inject a secret-bearing >600-char failure into the REAL modules and assert the display
+ * contract at the exit boundary, plus guard idempotence (double funnel application is stable).
+ */
+const SECRET_LONG =
+  "agy conversations clean failed: " +
+  "account user@example.com Bearer eyJhbGciOiJIUzI1NiJ9.supersecrettoken api_key=sk-live-abcdef123456 https://user:pass123@host.example:6767/ws ".repeat(6);
+
+function expectDisplaySafe(text: string | null | undefined) {
+  expect(typeof text).toBe("string");
+  const s = String(text);
+  expect(s).not.toContain("user@example.com");
+  expect(s).not.toContain("supersecrettoken");
+  expect(s).not.toContain("sk-live-abcdef123456");
+  expect(s).not.toContain("pass123");
+  expect(s).toContain("<REDACTED>");
+  // Dispatch 93: STRICT total-length bound, truncation marker included.
+  expect(s.length).toBeLessThanOrEqual(500);
+}
+
+describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + strict cap)", () => {
+  test("batch paseo_failed after confirmed native delete is redacted and strictly capped at the settle exit", async () => {
+    const rec = {
+      id: "a1",
+      provider: "antigravity",
+      cwd: "x",
+      archivedAt: "2026-12-20T00:00:00.000Z",
+      persistence: { provider: "antigravity", sessionId: "11111111-2222-3333-4444-555555555555" },
+    } as ArchivedAgentRecord;
+    const batch = vi
+      .spyOn(antigravityAdapter, "deleteNativeBatch")
+      .mockResolvedValue(new Map([["11111111-2222-3333-4444-555555555555", "deleted"]]));
+    const audited: unknown[] = [];
+    const outcome = await cleanupArchivedSessions(["a1"], {
+      paseo: {} as never,
+      gateway: {
+        listAgents: async () => [rec],
+        deleteAgent: async () => {
+          throw new Error(SECRET_LONG);
+        },
+      } as never,
+      onResult: (r) => {
+        audited.push(r);
+      },
+    });
+    batch.mockRestore();
+    const failed = outcome.results.find((r) => r.agentId === "a1");
+    expect(failed?.status).toBe("paseo_failed");
+    expect(failed?.providerDeleted).toBe(true);
+    expect(failed?.paseoDeleted).toBe(false);
+    expectDisplaySafe(failed?.error);
+    expect(String(failed?.error)).toContain("agy conversations clean failed");
+    // The same sanitized text travels to the per-item audit sink (onResult), never the raw one.
+    expect(audited.length).toBe(1);
+    expectDisplaySafe((audited[0] as { error: string | null }).error);
+  });
+
+  test("pre-delete refresh refusal prefix path is redacted and strictly capped at the result exit", async () => {
+    const rec = {
+      id: "a2",
+      provider: "antigravity",
+      cwd: "x",
+      archivedAt: "2026-12-20T00:00:00.000Z",
+      persistence: { provider: "antigravity", sessionId: "22222222-3333-4444-5555-666666666666" },
+    } as ArchivedAgentRecord;
+    const outcome = await recheckLiveBeforeDelete({
+      paseo: { agents: { ref: () => ({ refresh: async () => null }) } } as never,
+      gateway: {
+        refreshAgent: async () => {
+          throw new Error(SECRET_LONG);
+        },
+        listAgents: async () => [rec],
+      } as never,
+      record: rec,
+    });
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.result.status).toBe("provider_failed");
+    expectDisplaySafe(outcome.result.error);
+    expect(String(outcome.result.error)).toContain("Pre-delete live refresh failed");
+  });
+
+  test("static refusal strings pass the exit guards unchanged", async () => {
+    const rec = {
+      id: "a3",
+      provider: "antigravity",
+      cwd: "x",
+      archivedAt: "2026-12-20T00:00:00.000Z",
+      persistence: { provider: "antigravity", sessionId: "shared-native" },
+    } as ArchivedAgentRecord;
+    const sharer = { ...rec, id: "a4" } as ArchivedAgentRecord;
+    const result = await cleanupArchivedAgent({
+      record: rec,
+      allRecords: [rec, sharer],
+      dependencies: {
+        deleteProviderSession: async () => "deleted",
+        deletePaseoAgent: async () => {},
+      },
+    });
+    expect(result.status).toBe("provider_shared");
+    expect(result.error).toBe("Provider session is shared by another Paseo record");
+  });
+
+  test("display funnel is idempotent and capText counts the marker within the cap", () => {
+    const once = sanitizeDisplayText(SECRET_LONG);
+    expect(sanitizeDisplayText(once)).toBe(once);
+    const capped = capText("x".repeat(900), 500);
+    expect(capped.length).toBe(500);
+    expect(capped.endsWith("…[truncated]")).toBe(true);
+    expect(capText("short", 500)).toBe("short");
   });
 });

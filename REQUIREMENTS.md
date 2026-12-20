@@ -67,6 +67,7 @@
   2. URL 内嵌凭据 `scheme://user:pass@host` 脱敏 userinfo 但保留 host；结构化 id 字段不受影响。
   3. 所有 server/client 错误日志出口经共享脱敏限长核心（shared/sanitize.ts）；原始 Error 对象/未脱敏消息不得进入任何 console/log 调用（审计轨迹契约不变）。
   4. 所有用户可见的错误文本出口（清理/修复结果行错误、操作快照错误、提示条、体检/网关警告）经同一共享脱敏限长核心（sanitizeDisplayError/sanitizeDisplayText）；含邮箱/Bearer/api_key/URL 内嵌凭据的 provider CLI stderr 绝不原样呈现给用户，保留可读诊断摘要（与 residuals 结果行 G1-05 口径一致；错误文本的实际渲染由 REQ-01/REQ-06 的真实浏览器用例覆盖）。
+  5. 出口边界结构守卫（派单 93 / R4-A-01）：任何离开 `server/service.ts` `settle()` 或 `server/cleanup.ts` `result()` 的 `CleanupResult.error` 非空即经 `sanitizeDisplayText` 脱敏且**严格 ≤500 字（截断标记计入上限）**，与构造点无关（覆盖 Antigravity 批量 `paseo_failed`、前缀拼接拒绝路径与未来新增构造点）；静态拒绝文案不被误伤；漏斗双重应用幂等。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
@@ -76,6 +77,10 @@
   - `server/error-log-sanitization.test.ts` :: `cleanup provider_failed result.error is redacted, never the raw CLI stderr`
   - `server/error-log-sanitization.test.ts` :: `operation-manager failed snapshot.error is redacted, never the raw engine error`
   - `server/error-log-sanitization.test.ts` :: `audit report.warnings embed a redacted agent-list failure, never the raw error`
+  - `server/error-log-sanitization.test.ts` :: `batch paseo_failed after confirmed native delete is redacted and strictly capped at the settle exit`
+  - `server/error-log-sanitization.test.ts` :: `pre-delete refresh refusal prefix path is redacted and strictly capped at the result exit`
+  - `server/error-log-sanitization.test.ts` :: `static refusal strings pass the exit guards unchanged`
+  - `server/error-log-sanitization.test.ts` :: `display funnel is idempotent and capText counts the marker within the cap`
 
 ### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
 - 状态：`active`
@@ -120,3 +125,4 @@
 - `2026-12-20`：派单 65-A 根治 R2-G1-03（守卫刷新全部后代含已归档，批中复活者重新核验并阻断；REQ-02 场景 1 与绑定更新）、R2-G1-04（全部 server/client 错误日志出口收敛 shared/sanitize.ts，sanitizeAuditError 委托同一核心；REQ-04 场景 3 与绑定新增）、R2-G1-05/06（OVERVIEW 现时态守卫范围与 SDK 0.22.0 同步）。新增 archive-guard R2-G1-03 ×2 与 server/error-log-sanitization.test.ts。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-01/REQ-06 新增 verify:ui 绑定与验收场景）；根治接管后取消丢失剩余项提示（OperationSnapshot.agentIds 契约扩展 + 客户端采纳，先红后绿：新 vitest 回归在旧客户端上红「清理已取消，已处理 1 项」缺剩余提示，修复后全绿；浏览器用例同覆盖）。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G2 与 dispatch-82b1-r26-ui-e2e-batch1.md。
 - `2026-12-20`：派单 89-A 根治 R3-G1-03/04（R3 复查）。R3-G1-03：shared/sanitize.ts 新增 sanitizeDisplayError/sanitizeDisplayText，cleanup.ts/reconciler.ts/operation-manager.ts/gateway.ts 的结果错误与警告及客户端 RPC catch toast 统一经共享脱敏漏斗（REQ-04 新增验收场景 4 与 3 条绑定），含凭据 CLI stderr 不再原样进 UI。R3-G1-04：归档修复批改为逐目标经 liveList.read() 序列门控读取（REQ-02 新增验收场景 3 与 1 条绑定），根治批中新建运行中孙代漏看窄窗口。先红后绿：旧代码 5 条展示脱敏 + 1 条孙代阻断红，修复后全绿，孙代回归 20 连跑 0 失败；既有 prefetch 调用计数断言按新门控契约同步。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
+- `2026-12-20`：派单 93 根治 R4-A-01（R4 复查 A 路立项）。Antigravity 批量 `paseo_failed` 出口（service.ts:471）改经 sanitizeDisplayError；settle()/result() 出口边界结构守卫统一脱敏任何非空 CleanupResult.error；capText 截断标记计入上限使所有漏斗输出严格 ≤maxLen（契约收紧，含审计/日志/展示三面）。REQ-04 新增验收场景 5 与 4 条绑定。先红后绿：旧代码 3 条红（批量出口明文凭据、前缀路径 575>500、cap 512≠500），修复后全绿。依据 artifacts/goal-zero/r4-audit-A.md 与 dispatch-93-asc-r4-a-01.md。

@@ -32,9 +32,19 @@ export function redactSecretText(text: string): string {
   return clean;
 }
 
-/** Cap text to maxLen with the audit-trail truncation marker. */
+/**
+ * Truncation marker appended when capping. Dispatch 93 (R4-A-01): the marker is counted
+ * WITHIN maxLen so every funnel output (log / audit trail / display) is STRICTLY <= maxLen
+ * chars — the former slice-then-append form produced maxLen+12 and let prefix-concatenated
+ * display strings ride above the cap.
+ */
+const TRUNCATION_MARKER = "…[truncated]";
+
+/** Cap text to strictly <= maxLen chars, marker included; short text passes unchanged. */
 export function capText(text: string, maxLen: number): string {
-  return text.length > maxLen ? `${text.slice(0, maxLen)}…[truncated]` : text;
+  if (text.length <= maxLen) return text;
+  const keep = Math.max(0, maxLen - TRUNCATION_MARKER.length);
+  return `${text.slice(0, keep)}${TRUNCATION_MARKER}`;
 }
 
 /** Message-only extraction (no stack/objects), mirroring the fleet describeError convention. */
