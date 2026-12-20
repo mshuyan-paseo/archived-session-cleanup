@@ -215,6 +215,10 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       auditReport: null,
       repairReport: null,
       cleanupResults: null,
+      // Adoption contract: a re-entering screen must learn the submitted ids
+      // from the snapshot alone, so a cancelled adopted cleanup keeps its
+      // remainder continuable (client cleanupIds adoption).
+      agentIds: input.kind === "cleanup" ? [...input.agentIds] : null,
     };
     const entry: OperationEntry = { snapshot, controller, settled: Promise.resolve() };
     // execute() never rejects; the settled promise is awaited by dispose().

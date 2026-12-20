@@ -271,6 +271,14 @@ export const operationSnapshotSchema = z.object({
   auditReport: consistencyAuditRpc.output.nullable(),
   repairReport: consistencyRepairRpc.output.nullable(),
   cleanupResults: z.array(cleanupResultSchema).nullable(),
+  /**
+   * Submitted cleanup target ids (cleanup kind only; null for audit/repair).
+   * A screen re-entering mid-task adopts the running operation through
+   * op.status; carrying the submitted ids lets a later cancel/failure keep the
+   * unprocessed remainder continuable. Defaults to null so snapshots produced
+   * by older servers (without the field) stay valid.
+   */
+  agentIds: z.array(z.string()).nullable().default(null),
 });
 
 /**

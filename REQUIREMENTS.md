@@ -14,6 +14,7 @@
   1. 先删 provider 原生数据再删 Paseo 记录（daemon `agent_deleted` ack 后才 resolve）；provider/native id 删除前预提取供审计。
   2. 三层共享保护：layer-1 observer 拒绝 enqueue 共享原生会话；layer-2 审计排除仍共享的残留；layer-3 每次不可逆删除前实时全量复核（family-scoped canonical id 比较）。
   3. refresh 失败/全量列表失败 → fail-closed 拒绝删除（provider_failed）；目标复活（取消归档）→ not_archived 拒绝。
+  4. 真实浏览器设置页内勾选→批量删除确认框「取消」保留数据→「确认」删除并写审计、列表刷新；重进页面接管的运行中清理任务被取消后，剩余未处理项保持选中并给出「继续清理剩余 N 项」横幅，继续仅重提剩余项（R26 82-B1 根治：OperationSnapshot.agentIds 采纳）。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
@@ -21,6 +22,10 @@
   - `server/cleanup.test.ts` :: `refresh failure → provider_failed fail-closed`
   - `server/state/session-observer.test.ts` :: `LAYER 1: a native session shared with another live session never enqueues`
   - `server/audit/reconciler.test.ts` :: `LAYER 2: residuals shared with a live agent are excluded from the audit`
+  - `tests/ui-browser/verify-ui.mjs` :: `archived selection batch delete: cancel keeps data, confirm deletes with audit and refresh`
+  - `tests/ui-browser/verify-ui.mjs` :: `running cleanup task: remount adoption, progress, cooperative cancel and continue`
+  - `client/cleanup-screen.test.tsx` :: `adopted running cleanup cancel keeps the remainder continuable`
+  - `tests/operation-manager.test.ts` :: `cleanup snapshots carry the submitted agentIds for adoption`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -86,11 +91,15 @@
 - 验收场景与真实宿主契约：
   1. 无 confirmTargetIds 的不可逆修复即使队列为空也拒绝；dry-run 仅报告 planned 不改数据。
   2. 实时列表不可用 → 硬删除 fail-closed 拒绝；残留删除 deleted/missing 出队并写审计，失败保留队列带 lastError。
+  3. 真实浏览器忠实 PageLayout 壳体内：体检→干跑预览断言数据零变更→硬删除确认框真实点击「取消」保留目标→「确认删除」执行并写审计、自动复检计数归零；205 条长列表在宿主滚动容器内可滚动触底、确认按钮像素可见（getBoundingClientRect）；设置屏内部 0 嵌套 ScrollView（宿主负责滚动）。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
   - `server/audit/reconciler.test.ts` :: `ephemeral execution refuses when the live agent list is unavailable (fail-closed)`
   - `server/audit/reconciler.test.ts` :: `residual repair dequeues on deleted/missing and writes the audit`
+  - `tests/ui-browser/verify-ui.mjs` :: `hard delete: dry-run preview changes nothing, cancel keeps targets, confirm deletes with audit`
+  - `tests/ui-browser/verify-ui.mjs` :: `205-item long list scrolls in the host container and confirm buttons stay pixel-visible`
+  - `tests/ui-browser/verify-ui.mjs` :: `settings screen renders in the host PageLayout with zero nested ScrollView`
 
 ## 非目标与显式取舍
 
@@ -103,3 +112,4 @@
 
 - `2026-12-20`：建档。REQ-01/02 纳入 G1-07（并发/批量删除前复核）与 G1-13（深层孙代刷新）；REQ-03 纳入 G1-12（onError 边缘防御）；REQ-04 纳入 G1-05/G1-16（残留队列与 URL 凭据脱敏）。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md（commit 14c1c4c）。
 - `2026-12-20`：派单 65-A 根治 R2-G1-03（守卫刷新全部后代含已归档，批中复活者重新核验并阻断；REQ-02 场景 1 与绑定更新）、R2-G1-04（全部 server/client 错误日志出口收敛 shared/sanitize.ts，sanitizeAuditError 委托同一核心；REQ-04 场景 3 与绑定新增）、R2-G1-05/06（OVERVIEW 现时态守卫范围与 SDK 0.22.0 同步）。新增 archive-guard R2-G1-03 ×2 与 server/error-log-sanitization.test.ts。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
+- `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-01/REQ-06 新增 verify:ui 绑定与验收场景）；根治接管后取消丢失剩余项提示（OperationSnapshot.agentIds 契约扩展 + 客户端采纳，先红后绿：新 vitest 回归在旧客户端上红「清理已取消，已处理 1 项」缺剩余提示，修复后全绿；浏览器用例同覆盖）。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G2 与 dispatch-82b1-r26-ui-e2e-batch1.md。

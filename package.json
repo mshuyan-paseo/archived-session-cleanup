@@ -13,8 +13,9 @@
     "shared/"
   ],
   "scripts": {
-    "test": "vitest run && npm run test:ui-structure",
+    "test": "vitest run && npm run test:ui-structure && npm run verify:ui",
     "test:ui-structure": "vitest run --config vitest.ui-structure.config.ts",
+    "verify:ui": "node --test tests/ui-browser/verify-ui.mjs",
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
   },
@@ -24,7 +25,10 @@
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "19.3.1",
     "@types/ws": "^8.18.1",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.58.2",
     "react": "19.1.0",
+    "react-dom": "19.1.0",
     "react-native": "0.81.5",
     "react-test-renderer": "19.1.0",
     "typescript": "^5.9.3",

@@ -347,6 +347,7 @@ describe("Fix-ASC-Timeout: background operation contracts", () => {
       auditReport: null,
       repairReport: null,
       cleanupResults: null,
+      agentIds: null,
     };
     expect(operationSnapshotSchema.parse(running)).toEqual(running);
     const terminal = {
@@ -359,5 +360,28 @@ describe("Fix-ASC-Timeout: background operation contracts", () => {
     expect(operationSnapshotSchema.parse(terminal).status).toBe("completed");
     expect(operationSnapshotSchema.safeParse({ ...running, status: "paused" }).success).toBe(false);
     expect(operationSnapshotSchema.safeParse({ ...running, progress: { ...running.progress, processed: -1 } }).success).toBe(false);
+  });
+
+  test("operationSnapshotSchema carries cleanup agentIds for adoption and defaults legacy snapshots to null", () => {
+    const base = {
+      id: "op-cleanup",
+      kind: "cleanup",
+      status: "running",
+      startedAt: "2026-12-20T00:00:00.000Z",
+      finishedAt: null,
+      cancelRequested: false,
+      progress: { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null },
+      error: null,
+      auditReport: null,
+      repairReport: null,
+      cleanupResults: null,
+    };
+    // R26 82-B1 adoption contract: the submitted ids ride on the snapshot so a
+    // re-entering screen keeps a cancelled cleanup's remainder continuable.
+    const withIds = { ...base, agentIds: ["a1", "a2", "a3"] };
+    expect(operationSnapshotSchema.parse(withIds)).toEqual(withIds);
+    // Older servers omit the field: it defaults to null instead of rejecting.
+    expect(operationSnapshotSchema.parse(base).agentIds).toBeNull();
+    expect(operationSnapshotSchema.safeParse({ ...base, agentIds: [1] }).success).toBe(false);
   });
 });

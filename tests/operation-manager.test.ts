@@ -261,6 +261,24 @@ describe("fast start (<50ms) and single-flight", () => {
     expect(live.progress.processed).not.toBe(999);
     expect(live.status).toBe("running");
   });
+
+  test("cleanup snapshots carry the submitted agentIds for adoption; audit/repair carry null", async () => {
+    records = [record("agent-1"), record("agent-2")];
+    const cleanup = manager.start({ kind: "cleanup", agentIds: ["agent-1", "agent-2"] }, paseo);
+    expect(cleanup.agentIds).toEqual(["agent-1", "agent-2"]);
+    // A re-entering screen adopts through status(): the same ids must come back.
+    expect(manager.status(cleanup.id)?.agentIds).toEqual(["agent-1", "agent-2"]);
+    await waitTerminal(manager, cleanup.id);
+    const audit = manager.start({ kind: "audit" }, paseo);
+    expect(audit.agentIds).toBeNull();
+    await waitTerminal(manager, audit.id);
+    const repair = manager.start(
+      { kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: true },
+      paseo,
+    );
+    expect(repair.agentIds).toBeNull();
+    await waitTerminal(manager, repair.id);
+  });
 });
 
 describe("irreversible confirmation gate (parity with consistencyRepairRpc)", () => {

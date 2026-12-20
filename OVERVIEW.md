@@ -32,6 +32,11 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
+### Unreleased
+
+- R26 派单 82-B1：新增 `verify:ui` 真实浏览器 E2E 门禁（`tests/ui-browser/`，playwright-core + react-dom + esbuild 仅 devDependencies，`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`，回退系统 Edge 无头，`CA_BROWSER_CHANNEL` 可覆盖），串入 `npm test`。在忠实 Paseo 0.22.1 `PageLayout` 壳体（ScrollView flex:1 + contentContainer 无 flexGrow + 自动高度内容 View）中真实渲染 `CleanupScreen`：勾选→批量删除取消/确认→审计与列表刷新、四类体检干跑零变更→硬删除预览取消/确认→审计提示→自动复检、205 条长列表宿主滚动容器触底与确认按钮像素可见、运行中任务重挂载接管轮询/协作取消/继续清理、设置屏 0 嵌套 ScrollView 契约、卸载后无迟到 setState。
+- 根治（先红后绿）：重进页面接管的运行中清理任务被取消后，客户端丢失「继续清理剩余 N 项」横幅与剩余项提示。`OperationSnapshot` 新增 `agentIds`（cleanup 任务携带提交目标，audit/repair 为 null，旧服务端缺省 null 向后兼容），服务端 `operation-manager` 填充、客户端 `applyOperation` 采纳运行中快照的提交 ids；新增 vitest 回归（adopted-cancel 剩余项可继续）与服务端契约测试，真实浏览器用例同覆盖。
+
 ### v0.7.6（2026-12-20）
 
 - Aligned the Paseo SDK pins to `0.22.1` (`@getpaseo/plugin` devDep; runtime `@getpaseo/client` + `@getpaseo/protocol`) and removed the temporary `0.22.0`-era compatibility dependency `zod-aot`: upstream `0.22.1` (#14061) inlines the `CompiledSchema` local interface in `ws-outbound.aot.d.ts`, so the host compiler's type scan no longer needs it (dispatch 76-B).

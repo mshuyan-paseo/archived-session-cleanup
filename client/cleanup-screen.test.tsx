@@ -178,6 +178,7 @@ const harness = vi.hoisted(() => {
       auditReport: kind === "audit" ? defaultAuditReport() : null,
       repairReport: kind === "repair" ? repairReportFor(input) : null,
       cleanupResults: kind === "cleanup" ? input.agentIds.map(deletedResult) : null,
+      agentIds: kind === "cleanup" ? [...input.agentIds] : null,
     };
     state.operations.set(snapshot.id, snapshot);
     return snapshot;
@@ -351,6 +352,7 @@ function seedRunning(kind: OperationSnapshot["kind"], extra: Partial<OperationSn
     auditReport: null,
     repairReport: null,
     cleanupResults: null,
+    agentIds: null,
     ...extra,
   };
   harness.state.operations.set(snapshot.id, snapshot);
@@ -927,7 +929,7 @@ test("the audit/repair progress row and cancel button render while a repair task
 test("re-entering the page adopts a still-running task and keeps polling it", async () => {
   vi.useFakeTimers();
   harness.state.items = makeItems(3);
-  const running = seedRunning("cleanup", { progress: { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null } });
+  const running = seedRunning("cleanup", { agentIds: harness.state.items.map((item) => item.agentId), progress: { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null } });
   // No op.start in this session: the mount probe alone must adopt the task.
   const renderer = await renderScreen();
   expect(harness.opStart).not.toHaveBeenCalled();
@@ -943,6 +945,47 @@ test("re-entering the page adopts a still-running task and keeps polling it", as
   await advancePoll();
   expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
   expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话", { variant: "success" });
+  await act(async () => renderer.unmount());
+});
+
+test("adopted running cleanup cancel keeps the remainder continuable (agentIds adoption)", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(4);
+  const ids = harness.state.items.map((item) => item.agentId);
+  // The task was started by ANOTHER session: this screen only adopts it through
+  // the mount probe. The snapshot carries the submitted agentIds (server contract).
+  const running = seedRunning("cleanup", {
+    agentIds: ids,
+    progress: { phase: "running", processed: 1, total: 4, succeeded: 1, skipped: 0, failed: 0, detail: null },
+  });
+  const renderer = await renderScreen();
+  expect(harness.opStart).not.toHaveBeenCalled();
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 1 / 4…");
+
+  const cancel = renderer.root.findByProps({ testID: "cleanup-operation-cancel" });
+  await act(async () => {
+    cancel.props.onPress();
+  });
+  expect(harness.opCancel).toHaveBeenCalledWith({ operationId: running.id });
+
+  // The server closes the adopted task as cancelled with the partial results.
+  running.status = "cancelled";
+  running.finishedAt = "2026-12-17T00:01:00.000Z";
+  running.cleanupResults = [deletedResult(ids[0]!)];
+  await advancePoll();
+  expect(harness.toastShow).toHaveBeenCalledWith(
+    "清理已取消，已处理 1 项，剩余 3 项可继续清理",
+    { variant: "info" },
+  );
+  const banner = renderer.root.findByProps({ testID: "cleanup-remaining" });
+  expect(banner.props.label).toContain("3");
+  // Continue re-submits exactly the unprocessed remainder as ONE new operation.
+  await act(async () => {
+    banner.props.onPress();
+  });
+  const cleanupStarts = startCallsOfKind("cleanup");
+  expect(cleanupStarts).toHaveLength(1);
+  expect(cleanupStarts[0]!.kind === "cleanup" && cleanupStarts[0]!.agentIds).toEqual(ids.slice(1));
   await act(async () => renderer.unmount());
 });
 

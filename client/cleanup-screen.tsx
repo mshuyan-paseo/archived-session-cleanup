@@ -177,6 +177,13 @@ export function ArchivedCleanupScreen({
 
   const applyOperation = useCallback((snapshot: OperationSnapshot | null) => {
     operationRef.current = snapshot;
+    // Adoption contract (R26 82-B1): a RUNNING cleanup snapshot carries the
+    // submitted agentIds, so a task adopted on re-entry keeps its cancel/failure
+    // remainder continuable. Older servers send null — the remainder then stays
+    // unknown to this session (same behavior as before the contract extension).
+    if (snapshot?.kind === "cleanup" && snapshot.status === "running" && snapshot.agentIds) {
+      cleanupIds.current = [...snapshot.agentIds];
+    }
     setOperation(snapshot);
   }, []);
 
