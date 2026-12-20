@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.6（2026-12-20）
 
 - Aligned the Paseo SDK pins to `0.22.1` (`@getpaseo/plugin` devDep; runtime `@getpaseo/client` + `@getpaseo/protocol`) and removed the temporary `0.22.0`-era compatibility dependency `zod-aot`: upstream `0.22.1` (#14061) inlines the `CompiledSchema` local interface in `ws-outbound.aot.d.ts`, so the host compiler's type scan no longer needs it (dispatch 76-B).
 
