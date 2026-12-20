@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.8（2026-12-20）
 
 - 派单 89-A（R3 集中根治，仅推 dev 不发版）：R3-G1-03 统一收口前端与结果错误脱敏（C2）——`shared/sanitize.ts` 新增 `sanitizeDisplayError` / `sanitizeDisplayText`（复用同一 redact+cap 核心），`server/cleanup.ts`（CleanupResult.error）、`server/audit/reconciler.ts`（RepairResult.error 与 report.warnings 嵌入的适配器/跨主机警告、brain 批错误）、`server/operation-manager.ts`（OperationSnapshot.error）、`server/paseo/gateway.ts`（membership warnings）与客户端 RPC catch toast 全部经共享漏斗，含邮箱/Bearer/api_key/URL 凭据的模拟 CLI stderr 不再原样泄露进 UI（与 G1-05 residuals UI 行口径一致）；OVERVIEW 现时态不再声称 verbatim。R3-G1-04 归档修复批改为逐目标经 `liveList.read()` 序列门控读取活跃列表（静止命中缓存零额外 RPC，新建/更新会话即自动重拉），根治批中新建运行中孙代被批首过时快照漏看而放行祖先归档的窄窗口；列表读取失败仍 fail-closed。先红后绿：旧代码 5 条展示脱敏断言 + 1 条孙代阻断回归红，修复后全绿，孙代回归 20 连跑 0 失败；既有 prefetch 调用计数断言按新门控契约同步（不削弱安全/顺序断言）。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
 
