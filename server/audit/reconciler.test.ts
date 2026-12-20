@@ -144,8 +144,13 @@ beforeEach(async () => {
     ephemeralItems = ephemeralItems.filter((item) => item.nativeSessionId !== target.nativeSessionId);
     return "deleted" as const;
   });
+  // G1-05: both read routes share ONE list mock — these suites prove the
+  // repair/re-check behavior; the connection routing itself is proven by the
+  // gateway-level projectless suite.
+  const list = vi.fn(async () => agents);
   gateway = {
-    listAgents: vi.fn(async () => agents),
+    listAgents: list,
+    listLocalAgents: list,
     resolveWorkspaceStatuses: vi.fn(async (_paseo: PaseoApi, ids: readonly string[]) => {
       const statuses = new Map<string, WorkspaceMembershipStatus>();
       for (const id of ids) statuses.set(id, workspaceStatuses.get(id) ?? "missing");
@@ -1090,9 +1095,10 @@ describe("LAYER 3 symmetry: ephemeralOrphans shares the pre-delete live guard (R
     // The delete call is labelled with the ONE synthetic record id helper;
     // that label never participates in the sharing decision.
     expect(dshDeleteNative.mock.calls[0]![0].record.id).toBe("ephemeral-header-shell");
-    // CL-F1 unified guard: the entry snapshot PLUS the real-time re-read
-    // immediately before the irreversible delete.
-    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    // CL-F1 unified guard + G1-01 ③: the entry snapshot, the loop's pre-count
+    // verify, and deleteAndAudit's immediate pre-delete re-check (a cache hit
+    // with the observation gate; a real fetch in this guard-less fixture).
+    expect(gateway.listAgents).toHaveBeenCalledTimes(3);
     const entries = await readAuditEntries();
     expect(entries[0]).toMatchObject({ status: "deleted", targetId: "header-shell" });
   });
@@ -1861,6 +1867,7 @@ describe("89-A R3-G1-04 archive batch sees descendants created mid-batch", () =>
     let seq = 0;
     const snapshot = () => [...live.values()].map((r) => ({ ...r }));
     gateway.listAgents = vi.fn(async () => snapshot());
+    gateway.listLocalAgents = vi.fn(async () => snapshot());
     const paseo = {
       hosts: { list: async () => ({ self: { serverId: "srv_local", label: "local" }, hosts: [] }) },
       agents: {

@@ -1,5 +1,9 @@
 import { describe, expect, test, vi } from "vitest";
 
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
 import type { PaseoApi } from "@getpaseo/client";
 
 import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
@@ -150,7 +154,7 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
     const manager = createOperationManager({
       createAuditDependencies: () => ({}) as never,
       createCleanupDependencies: () =>
-        ({ paseo: {} as never, gateway: { listAgents: async () => { throw new Error(SECRET_CLI); } } as never }) as never,
+        ({ paseo: {} as never, gateway: { listAgents: async () => { throw new Error(SECRET_CLI); }, listLocalAgents: async () => { throw new Error(SECRET_CLI); } } as never }) as never,
     });
     const snap = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
     let cur = manager.status(snap.id)!;
@@ -168,6 +172,7 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
       paseo: localHosts(),
       gateway: {
         listAgents: async () => { throw new Error(SECRET_CLI); },
+        listLocalAgents: async () => { throw new Error(SECRET_CLI); },
         resolveWorkspaceStatuses: async () => ({ statuses: new Map(), warnings: [] }),
       } as never,
       pendingStore: { load: async () => {}, list: () => [] } as never,
@@ -199,6 +204,7 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
         paseo: localHosts(),
         gateway: {
           listAgents: async () => [orphan],
+          listLocalAgents: async () => [orphan],
           resolveWorkspaceStatuses: async (_p: PaseoApi, ids: readonly string[]) =>
             ({ statuses: new Map(ids.map((id) => [id, "archived" as const])), warnings: [] }),
         } as never,
@@ -213,14 +219,37 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
   });
 
   test("gateway workspace-membership warnings embed a redacted failure, never the raw error", async () => {
-    const gw = createPaseoGateway();
-    const res = await gw.resolveWorkspaceStatuses(
-      { workspaces: { list: async () => { throw new Error(SECRET_CLI); } } } as never,
-      ["ws-1"],
-    );
-    expect(res.warnings.length).toBeGreaterThan(0);
-    expectSanitizedText(res.warnings.join(" "));
-    await gw.dispose();
+    // G1-05: the active workspace list rides the managed connection; inject
+    // the client/API factories so the failing workspaces.list stays hermetic.
+    const home = await mkdtemp(path.join(tmpdir(), "asc-sanitize-membership-"));
+    await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
+    try {
+      const daemon = {
+        isConnected: false,
+        connect: vi.fn(async () => {
+          daemon.isConnected = true;
+        }),
+        close: vi.fn(async () => {}),
+        deleteAgent: vi.fn(async () => {}),
+        listArchivedWorkspaces: vi.fn(async () => ({ workspaces: [], hasMore: false })),
+        subscribe: vi.fn(() => () => {}),
+      };
+      const api = {
+        workspaces: { list: async () => { throw new Error(SECRET_CLI); } },
+        dispose: vi.fn(async () => {}),
+      };
+      const gw = createPaseoGateway({
+        paseoHome: home,
+        createDaemonClient: () => daemon as never,
+        createApi: () => api as never,
+      });
+      const res = await gw.resolveWorkspaceStatuses({} as never, ["ws-1"]);
+      expect(res.warnings.length).toBeGreaterThan(0);
+      expectSanitizedText(res.warnings.join(" "));
+      await gw.dispose();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
 
@@ -266,6 +295,7 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
       paseo: {} as never,
       gateway: {
         listAgents: async () => [rec],
+        listLocalAgents: async () => [rec],
         deleteAgent: async () => {
           throw new Error(SECRET_LONG);
         },
@@ -301,6 +331,7 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
           throw new Error(SECRET_LONG);
         },
         listAgents: async () => [rec],
+        listLocalAgents: async () => [rec],
       } as never,
       record: rec,
     });

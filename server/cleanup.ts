@@ -212,7 +212,8 @@ export type LiveDeleteRecheckOutcome =
  * skip only that per-target refresh; the real-time full-list re-check below
  * still applies to them.
  *
- * The real-time full list is then re-read through `gateway.listAgents` and
+ * The real-time full list is then re-read through `gateway.listLocalAgents`
+ * (G1-05: the opted-in managed connection, so projectless sharers count) and
  * becomes the shared-protection input; a failed read fails closed. The
  * freshest full-list copy of the target is the delete candidate. NOTHING is
  * deleted here — every refusal returns a result that keeps both the native
@@ -220,7 +221,7 @@ export type LiveDeleteRecheckOutcome =
  */
 export async function recheckLiveBeforeDelete(input: {
   paseo: PaseoApi;
-  gateway: Pick<PaseoGateway, "listAgents" | "refreshAgent">;
+  gateway: Pick<PaseoGateway, "refreshAgent" | "listLocalAgents">;
   record: ArchivedAgentRecord;
   /**
    * Fix-ASC-Speedup §3: optional gated live-list reader shared across the batch.
@@ -257,7 +258,7 @@ export async function recheckLiveBeforeDelete(input: {
   try {
     liveRecords = input.liveList
       ? await input.liveList.read()
-      : await gateway.listAgents(paseo);
+      : await gateway.listLocalAgents();
   } catch (error) {
     return {
       ok: false,

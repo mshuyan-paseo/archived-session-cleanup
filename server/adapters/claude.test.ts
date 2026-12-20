@@ -233,6 +233,7 @@ describe("claude transcript lookup cost (P2-3)", () => {
     try {
       const gateway = {
         listAgents: async () => records,
+        listLocalAgents: async () => records,
         deleteAgent: async () => {},
       } as unknown as PaseoGateway;
       results = await cleanupArchivedSessions(

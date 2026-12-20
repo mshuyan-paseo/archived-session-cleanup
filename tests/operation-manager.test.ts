@@ -99,8 +99,11 @@ beforeEach(() => {
   });
   appendAudit = vi.fn(async () => {});
   appendCleanupAudit = vi.fn(async () => {});
+  // G1-05: both read routes share ONE list mock (routing proven at gateway level).
+  const list = vi.fn(async () => [...records, ...agents]);
   gateway = {
-    listAgents: vi.fn(async () => [...records, ...agents]),
+    listAgents: list,
+    listLocalAgents: list,
     refreshAgent: vi.fn(async (_paseo: PaseoApi, agentId: string) =>
       [...records, ...agents].find((candidate) => candidate.id === agentId) ?? null,
     ),

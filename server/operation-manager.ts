@@ -1,7 +1,8 @@
 /**
  * Fix-ASC-Timeout: server-side single-flight background operation manager.
  *
- * Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS = 30_000) hard-caps
+ * The Paseo host (plugins/runtime.js REQUEST_TIMEOUT_MS = 30_000, unchanged
+ * since 0.21.5) hard-caps
  * every plugin RPC at 30 seconds and never sends a cancellation signal to the
  * plugin, so a long synchronous repair/cleanup RPC was rejected by the host
  * while the plugin kept deleting in the background (false failure + unbounded

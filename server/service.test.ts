@@ -80,8 +80,11 @@ beforeEach(() => {
     order.push("provider-delete");
     return "deleted" as const;
   });
+  // G1-05: both read routes share ONE list mock (routing proven at gateway level).
+  const list = vi.fn(async () => records);
   gateway = {
-    listAgents: vi.fn(async () => records),
+    listAgents: list,
+    listLocalAgents: list,
     deleteAgent: vi.fn(async (agentId: string) => {
       order.push(`paseo-delete:${agentId}`);
       records = records.filter((candidate) => candidate.id !== agentId);
@@ -100,7 +103,8 @@ describe("listArchivedSessions", () => {
       record("new", { archivedAt: "2026-11-05T00:00:00.000Z" }),
     ];
     const items = await listArchivedSessions(paseo, gateway);
-    expect(gateway.listAgents).toHaveBeenCalledWith(paseo);
+    // G1-05: the archived list rides the opted-in managed connection.
+    expect(gateway.listLocalAgents).toHaveBeenCalledTimes(1);
     expect(items).toEqual([
       {
         agentId: "new",
@@ -668,15 +672,17 @@ describe("CL-F1: per-item pre-delete live re-check", () => {
       return options.refreshed === undefined ? record("agent-1") : options.refreshed;
     });
     let listCalls = 0;
+    const list = vi.fn(async () => {
+      listCalls += 1;
+      // The FIRST read is the batch-head snapshot; every later read is the
+      // per-item pre-delete live re-check.
+      if (listCalls === 1) return records;
+      if (options.listThrows) throw new Error("list rpc down");
+      return options.liveRecords ?? records;
+    });
     const liveGateway = {
-      listAgents: vi.fn(async () => {
-        listCalls += 1;
-        // The FIRST read is the batch-head snapshot; every later read is the
-        // per-item pre-delete live re-check.
-        if (listCalls === 1) return records;
-        if (options.listThrows) throw new Error("list rpc down");
-        return options.liveRecords ?? records;
-      }),
+      listAgents: list,
+      listLocalAgents: list,
       refreshAgent,
       deleteAgent: vi.fn(async (agentId: string) => {
         records = records.filter((candidate) => candidate.id !== agentId);
@@ -856,8 +862,10 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     return record(id, { provider, persistence: { provider, sessionId: uuid } });
   }
   function liveGateway(refreshed?: PaseoAgentRecord | null) {
+    const list = vi.fn(async () => records);
     return {
-      listAgents: vi.fn(async () => records),
+      listAgents: list,
+      listLocalAgents: list,
       refreshAgent: vi.fn(async () => (refreshed === undefined ? records[0] ?? null : refreshed)),
       deleteAgent: vi.fn(async (agentId: string) => {
         records = records.filter((candidate) => candidate.id !== agentId);
@@ -1200,8 +1208,10 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
   test("G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete", async () => {
     records = [fileRecord("agent-1", "dsh", UUIDS[0]!)];
     let refreshCalls = 0;
+    const list = vi.fn(async () => records);
     const gw = {
-      listAgents: vi.fn(async () => records),
+      listAgents: list,
+      listLocalAgents: list,
       refreshAgent: vi.fn(async () => {
         refreshCalls += 1;
         // Main-loop recheck (call 1) sees archived; the spawn-task recheck (call 2) sees unarchived.
@@ -1226,16 +1236,18 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
   test("G1-07: a concurrent dsh delete refuses when a live sharer appears between dispatch and delete", async () => {
     records = [fileRecord("agent-1", "dsh", UUIDS[0]!)];
     let listCalls = 0;
+    const list = vi.fn(async () => {
+      listCalls += 1;
+      // batch-head=call1, main-loop recheck=call2 (no sharer); the spawn-task recheck=call3 sees
+      // a new live record sharing the native session.
+      if (listCalls >= 3) {
+        return [...records, record("sharer", { provider: "dsh", persistence: { provider: "dsh", sessionId: UUIDS[0]! }, archivedAt: null })];
+      }
+      return records;
+    });
     const gw = {
-      listAgents: vi.fn(async () => {
-        listCalls += 1;
-        // batch-head=call1, main-loop recheck=call2 (no sharer); the spawn-task recheck=call3 sees
-        // a new live record sharing the native session.
-        if (listCalls >= 3) {
-          return [...records, record("sharer", { provider: "dsh", persistence: { provider: "dsh", sessionId: UUIDS[0]! }, archivedAt: null })];
-        }
-        return records;
-      }),
+      listAgents: list,
+      listLocalAgents: list,
       refreshAgent: vi.fn(async () => records[0]!),
       deleteAgent: vi.fn(async (agentId: string) => {
         records = records.filter((candidate) => candidate.id !== agentId);
@@ -1255,8 +1267,10 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
   test("G1-07: an Antigravity batch slice re-verifies candidates before the CLI call (unarchived candidate excluded)", async () => {
     records = [agRecord("ag-0", UUIDS[0]!)];
     let refreshCalls = 0;
+    const list = vi.fn(async () => records);
     const gw = {
-      listAgents: vi.fn(async () => records),
+      listAgents: list,
+      listLocalAgents: list,
       refreshAgent: vi.fn(async () => {
         refreshCalls += 1;
         return refreshCalls >= 2 ? { ...records[0]!, archivedAt: null } : records[0]!;

@@ -326,9 +326,10 @@ describe("recheckLiveBeforeDelete (CL-F1 unit contract)", () => {
       if (options.listThrows) throw new Error("list down");
       return options.live ?? [agentRecord()];
     });
-    const gateway = { refreshAgent, listAgents } as unknown as Pick<
+    // G1-05: the full-list sharing read rides the opted-in managed connection.
+    const gateway = { refreshAgent, listLocalAgents: listAgents } as unknown as Pick<
       PaseoGateway,
-      "listAgents" | "refreshAgent"
+      "refreshAgent" | "listLocalAgents"
     >;
     const paseo = (
       options.withRef === false ? {} : { agents: { ref: () => ({}) } }

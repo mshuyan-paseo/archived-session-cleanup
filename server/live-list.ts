@@ -2,7 +2,7 @@
  * Fix-ASC-Speedup §3: observation-sequence-gated live agent list reuse.
  *
  * A 119-item hard-delete batch formerly issued 119 full paginated
- * `gateway.listAgents` RPCs (one per pre-delete live re-check). When the
+ * `gateway.listLocalAgents` RPCs (one per pre-delete live re-check). When the
  * gateway observation stream is HEALTHY and no sharing-relevant mutation has
  * happened within a short TTL, the live full list is provably unchanged and
  * can be reused across items, collapsing those reads to 1–2 real fetches.
@@ -26,8 +26,6 @@
  * every call — 100% backward compatible.
  */
 
-import type { PaseoApi } from "@getpaseo/client";
-
 import type { PaseoAgentRecord, PaseoGateway } from "./paseo/gateway";
 
 export interface LiveListGuard {
@@ -49,8 +47,7 @@ export interface LiveListReader {
 }
 
 export function createLiveListReader(
-  paseo: PaseoApi,
-  gateway: Pick<PaseoGateway, "listAgents">,
+  gateway: Pick<PaseoGateway, "listLocalAgents">,
   guard?: LiveListGuard,
   now: () => number = () => Date.now(),
 ): LiveListReader {
@@ -69,7 +66,9 @@ export function createLiveListReader(
     // fetch bumps the live sequence past the cached one, so the NEXT read
     // refetches instead of trusting a list that predates the mutation.
     const seqBefore = guard?.getMutationSeq() ?? 0;
-    const agents = await gateway.listAgents(paseo);
+    // G1-05: the local full list rides the opted-in managed connection so
+    // projectless sharers are visible to every pre-delete re-check.
+    const agents = await gateway.listLocalAgents();
     cache = { agents: [...agents], seq: seqBefore, fetchedAt: now() };
     return cache.agents;
   }

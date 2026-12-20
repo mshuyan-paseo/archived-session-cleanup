@@ -468,6 +468,18 @@ describe("managed local connection", () => {
 });
 
 describe("startObservation", () => {
+  // Dispatch 100-A stability hardening: poll for the expected mock call count
+  // instead of a fixed sleep, so scheduler jitter under parallel load cannot
+  // flake the recovery counts. Every assertion is unchanged; negative "no
+  // further retry" windows keep their fixed sleeps. The 3s deadline fails fast
+  // into the real count assertion instead of the 5s test timeout.
+  const waitForMockCalls = async (mock: ReturnType<typeof vi.fn>, count: number) => {
+    const deadline = Date.now() + 3_000;
+    while (mock.mock.calls.length < count && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+
   function makeObservationApi(initialAgents: PaseoAgent[]) {
     const handlers: {
       update: ((message: unknown) => void) | null;
@@ -684,7 +696,7 @@ describe("startObservation", () => {
       gateway.startObservation(callbacks);
       await flush(2);
       expect(callbacks.onError).toHaveBeenCalledTimes(1);
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await waitForMockCalls(daemon.connect as ReturnType<typeof vi.fn>, 2);
       await flush(2);
       expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
       expect(daemon.connect).toHaveBeenCalledTimes(2);
@@ -775,7 +787,7 @@ describe("startObservation", () => {
     expect(callbacks.onSnapshot).not.toHaveBeenCalled();
 
     // Let the backoff elapse; the second attempt connects and emits the snapshot.
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await waitForMockCalls(daemon.connect as ReturnType<typeof vi.fn>, 2);
     await flush(2);
     expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
     expect(callbacks.onSnapshot.mock.calls[0]![0].map((r) => r.id)).toEqual(["a1"]);
@@ -810,7 +822,7 @@ describe("startObservation", () => {
     };
     gateway.startObservation(callbacks);
     // Let all 8 failures plus the 9th (successful) attempt elapse (tiny delays).
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    await waitForMockCalls(daemon.connect as ReturnType<typeof vi.fn>, 9);
     await flush();
 
     // Observation recovered: one snapshot, exactly one successful setup.
@@ -864,7 +876,9 @@ describe("startObservation", () => {
       onError: vi.fn(),
     };
     gateway.startObservation(callbacks);
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    // The failed attempt keeps the connected client; the retry re-registers
+    // the agent_deleted handler, so subscribe (not connect) counts attempts.
+    await waitForMockCalls(daemon.subscribe as ReturnType<typeof vi.fn>, 2);
     await flush();
 
     // Two setup attempts ran; the first one's partial registrations were released.
@@ -996,7 +1010,7 @@ describe("startObservation", () => {
       onError: vi.fn(),
     };
     gateway.startObservation(callbacks);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await waitForMockCalls(daemon.connect as ReturnType<typeof vi.fn>, 12);
     await flush();
 
     expect(daemon.connect).toHaveBeenCalledTimes(12);
@@ -1021,6 +1035,113 @@ describe("startObservation", () => {
     expect(recovered).toHaveLength(1);
     expect(recovered[0]).toContain("11 failed attempt(s)");
     await gateway.dispose();
+  });
+
+  test("G1-06: a throwing onError on the server_info resync path does not escape as unhandledRejection", async () => {
+    const daemon = makeFakeDaemon();
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    const originalList = obs.list.getMockImplementation()!;
+    let failResync = true;
+    obs.list.mockImplementation(async (options?: { subscribe?: object }) => {
+      // resync uses the plain (non-subscribe) list; setup keeps working.
+      if (!options?.subscribe && failResync) throw new Error("resync list failed");
+      return originalList(options);
+    });
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {} },
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const callbacks = {
+        onSnapshot: vi.fn((_records: PaseoAgentRecord[]) => {}),
+        onUpdate: vi.fn(),
+        onDeleted: vi.fn(),
+        onError: vi.fn(() => {
+          throw new Error("onError boom");
+        }),
+      };
+      gateway.startObservation(callbacks);
+      await flush();
+      expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+
+      // Daemon restart resync fails; the throwing onError must stay contained.
+      obs.handlers.eventsUpdate!({ type: "status", payload: { status: "server_info" } });
+      await flush();
+      expect(callbacks.onError).toHaveBeenCalledTimes(1);
+
+      // The observation stays alive: a later successful resync re-emits state.
+      failResync = false;
+      obs.handlers.eventsUpdate!({ type: "status", payload: { status: "server_info" } });
+      await flush();
+      expect(callbacks.onSnapshot).toHaveBeenCalledTimes(2);
+      await gateway.dispose();
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+    await flush(2);
+    expect(unhandled).toHaveLength(0);
+  });
+
+  test("G1-06: a throwing onError on the reconnect snapshot path does not escape as unhandledRejection", async () => {
+    const daemon = makeFakeDaemon();
+    const obs = makeObservationApi([agentSnapshot("a1")]);
+    obs.list.mockImplementation(async (options?: { subscribe?: object; page?: { cursor?: string } }) => {
+      if (options?.subscribe) {
+        return {
+          ...listResult([agentSnapshot("a1")], { hasMore: false, nextCursor: null }),
+          subscription: obs.subscription,
+          subscriptionId: "sub-1",
+        };
+      }
+      // The reconnect snapshot's follow-up page fails.
+      if (options?.page?.cursor === "c1") throw new Error("page fetch failed");
+      return listResult([agentSnapshot("a1")], { hasMore: false, nextCursor: null });
+    });
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => obs.api as unknown as PaseoApi,
+      logger: { warn: () => {} },
+    });
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const callbacks = {
+        onSnapshot: vi.fn((_records: PaseoAgentRecord[]) => {}),
+        onUpdate: vi.fn((_record: PaseoAgentRecord) => {}),
+        onDeleted: vi.fn(),
+        onError: vi.fn(() => {
+          throw new Error("onError boom");
+        }),
+      };
+      const stop = gateway.startObservation(callbacks);
+      await flush();
+      expect(callbacks.onSnapshot).toHaveBeenCalledTimes(1);
+
+      // Reconnect restore: a partial snapshot whose remaining page fails.
+      obs.handlers.snapshot!(listResult([agentSnapshot("a9")], { hasMore: true, nextCursor: "c1" }));
+      await flush();
+      expect(callbacks.onError).toHaveBeenCalledTimes(1);
+
+      // Observation still dispatches live updates afterwards (chain intact).
+      obs.handlers.update!({
+        type: "agent_update",
+        payload: { kind: "upsert", agent: agentSnapshot("a2") },
+      });
+      expect(callbacks.onUpdate).toHaveBeenCalledTimes(1);
+      stop();
+      await gateway.dispose();
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
+    await flush(2);
+    expect(unhandled).toHaveLength(0);
   });
 });
 
@@ -1064,9 +1185,13 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
     daemon: ReturnType<typeof makeFakeDaemon>,
   ) {
     const paseo = { workspaces: { list } } as unknown as PaseoApi;
+    // G1-05: the active workspace list rides the opted-in managed connection;
+    // the injected API factory serves the same paginated list mock.
+    const api = { workspaces: { list }, dispose: vi.fn(async () => {}) };
     const gateway = createPaseoGateway({
       paseoHome: home,
       createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi: () => api as unknown as PaseoApi,
     });
     return { paseo, gateway };
   }
@@ -1097,9 +1222,9 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
       page: { limit: 200 },
     });
     expect(list.mock.calls[1]![0]!.page).toEqual({ limit: 200, cursor: "c1" });
-    // Active membership needs no managed connection and no archive probe.
+    // G1-05: active membership rides the managed connection but needs no archive probe.
     expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
-    expect(daemon.connect).not.toHaveBeenCalled();
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
@@ -1169,7 +1294,8 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
     expect(resolution.warnings.some((warning) => warning.includes("workspace list failed"))).toBe(true);
     expect(resolution.warnings.some((warning) => warning.includes("daemon offline"))).toBe(true);
     expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
-    expect(daemon.connect).not.toHaveBeenCalled();
+    // G1-05: the managed connection is dialed; the active LIST query fails.
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
@@ -1245,7 +1371,9 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
     expect(resolution.statuses.get("../evil")).toBe("unknown");
     expect(resolution.warnings.some((warning) => /unsafe/.test(warning))).toBe(true);
     expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
-    expect(daemon.connect).not.toHaveBeenCalled();
+    // G1-05: the active list still rides the managed connection; the unsafe id
+    // never reaches an archive probe.
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
@@ -1265,7 +1393,7 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
     await gateway.dispose();
   });
 
-  test("a disposed gateway fails closed to unknown for archive probes", async () => {
+  test("a disposed gateway fails closed to unknown for the whole membership resolution", async () => {
     const list = vi.fn(async (_options?: WorkspaceListOptions) =>
       workspaceListResult([workspaceDescriptor("ws-active")], { hasMore: false, nextCursor: null }),
     );
@@ -1275,7 +1403,9 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
 
     const resolution = await gateway.resolveWorkspaceStatuses(paseo, ["ws-active", "ws-gone"]);
 
-    expect(resolution.statuses.get("ws-active")).toBe("active");
+    // G1-05: the active list also rides the managed connection, so a disposed
+    // gateway withholds EVERY classification (stronger fail-closed).
+    expect(resolution.statuses.get("ws-active")).toBe("unknown");
     expect(resolution.statuses.get("ws-gone")).toBe("unknown");
     expect(resolution.warnings.some((warning) => warning.includes("disposed"))).toBe(true);
     expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();

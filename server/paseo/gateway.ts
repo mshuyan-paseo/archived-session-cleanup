@@ -5,10 +5,19 @@
  * reads, forked `paseo` CLI subprocesses, two ad-hoc WebSocket clients and the
  * SDK) into one module:
  *
- *  - Read-only queries (`listAgents`) go through the official
- *    `context.paseo: PaseoApi` provided by the plugin server context, with a
- *    complete pagination loop over `page: { limit, cursor }` /
- *    `pageInfo: { hasMore, nextCursor }`.
+ *  - Read-only queries use a complete pagination loop over
+ *    `page: { limit, cursor }` / `pageInfo: { hasMore, nextCursor }`.
+ *    Dispatch 100-A G1-05: the integrity-critical LOCAL full lists
+ *    (`listLocalAgents` and the active-workspace list inside
+ *    `resolveWorkspaceStatuses`) route through the SAME opted-in managed
+ *    connection (`createPaseoApi(leanClient)`), so observation, re-check and
+ *    cleanup see one consistent world. `listAgents(api)` remains the generic
+ *    paginator for a GIVEN API — the cross-host modules use it with the
+ *    remote `hosts.client` API (whose capabilities the remote host controls;
+ *    projectless entries stay an upstream boundary there, documented in
+ *    OVERVIEW.md). The official `context.paseo: PaseoApi` is retained for
+ *    hooks / config / hosts and single-target `refreshAgent` (a single-agent
+ *    fetch is not compat-filtered, so refresh works for projectless agents).
  *  - `deleteAgent` fills a documented SDK gap: the high-level `PaseoApi` does
  *    not yet expose it. It uses ONE managed local lean host client
  *    (`createLeanHostClient` from `@getpaseo/client/node/lean`; lazy connect
@@ -16,10 +25,14 @@
  *    "archived-session-cleanup-gateway"), released by `dispose()`. The lean
  *    client parses protocol envelopes instead of loading the full AOT/Zod
  *    validator up front: lower cold-start memory, and responses that carry
- *    `projectId: null` (projectless workspaces, introduced in versions after
- *    0.21.6 and not yet included as of 0.21.6, e.g.
+ *    `projectId: null` (projectless workspaces, introduced in 0.22.0 and
+ *    gated by the client capability opt-in `projectless_workspaces`; this
+ *    managed connection advertises it, e.g. for
  *    `workspace.archive.list.response`) are not rejected by strict schema
- *    validation. Since v0.6.3 (#13415) the managed connection prefers the
+ *    validation. The plugin-context connection does not declare the capability
+ *    (the host only grants it archiveWarnings), which is exactly why the
+ *    integrity-critical local reads above must use the opted-in connection.
+ *    Since v0.6.3 (#13415) the managed connection prefers the
  *    daemon's private `ownerEndpoint` IPC (owner pre-admission: no
  *    local-credential read, no hello credential) and re-resolves `paseo.pid`
  *    on every connect/reconnect attempt via a custom public transportFactory,
@@ -45,8 +58,8 @@
  *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
  *    neither is ever reported as `missing`. This `unknown` degradation is
  *    kept as defense in depth for any host where an official query is
- *    unavailable or fails. `requirements.paseo` is `>=0.21.5` (the
- *    fleet-unified floor); the official workspace
+ *    unavailable or fails. `requirements.paseo` is `>=0.22.0` (the
+ *    fleet-unified floor, dispatch 100-A); the official workspace
  *    queries the real workspace-orphan audit relies on exist since 0.21.3.
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
@@ -199,6 +212,13 @@ export interface GatewayClientConfig {
   reconnect: { enabled: boolean };
   suppressSendErrors: boolean;
   /**
+   * G1-05: client capability opt-ins merged into the hello
+   * ({...DEFAULT_CLIENT_CAPABILITIES, ...config.capabilities} in the SDK).
+   * The managed connection advertises projectless_workspaces so projectless
+   * agents/workspaces are visible to observation AND to every local read.
+   */
+  capabilities?: { projectless_workspaces?: boolean };
+  /**
    * Re-resolves `paseo.pid` on EVERY connect/reconnect attempt (Windows binds
    * a new random owner pipe per daemon start) and falls back once from a stale
    * ownerEndpoint to the validated local listen.
@@ -226,8 +246,19 @@ export interface PaseoGatewayOptions {
 }
 
 export interface PaseoGateway {
-  /** Full paginated agent list through the official plugin-context API. */
+  /**
+   * Generic full paginated agent list over a GIVEN API. The cross-host
+   * modules pass the remote `hosts.client` API here; local integrity-critical
+   * reads use `listLocalAgents` instead (G1-05).
+   */
   listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]>;
+  /**
+   * G1-05: full paginated LOCAL agent list through the opted-in managed
+   * connection (`createPaseoApi(leanClient)`), so projectless agents are
+   * visible to the cleanup/repair re-checks exactly as they are to
+   * observation. Fails closed when the connection is unavailable/disposed.
+   */
+  listLocalAgents(): Promise<PaseoAgentRecord[]>;
   /**
    * CL-F1: read-only live refresh of ONE agent through the public
    * `paseo.agents.ref(id).refresh()` contract (the SDK's fetchAgent path).
@@ -295,6 +326,10 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           connectTimeoutMs: 5_000,
           reconnect: { enabled: true },
           suppressSendErrors: true,
+          // G1-05: opt in to projectless workspaces on the managed connection
+          // (public hello capability merge); observation and every local
+          // integrity read below share this one opted-in world.
+          capabilities: { projectless_workspaces: true },
           transportFactory: createLocalDaemonTransportFactory(paseoHome),
         });
       }
@@ -324,11 +359,12 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     return instance;
   }
 
-  async function listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]> {
+  /** The ONE pagination loop every full-agent query in this gateway uses. */
+  async function paginateAgents(api: PaseoApi): Promise<PaseoAgentRecord[]> {
     const records: PaseoAgentRecord[] = [];
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
-      const result: PaseoAgentListResult = await paseo.agents.list({
+      const result: PaseoAgentListResult = await api.agents.list({
         filter: { ...FULL_AGENT_FILTER },
         page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
       });
@@ -340,6 +376,26 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       cursor = result.pageInfo.nextCursor;
     }
     throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
+  }
+
+  async function listAgents(paseo: PaseoApi): Promise<PaseoAgentRecord[]> {
+    return paginateAgents(paseo);
+  }
+
+  /**
+   * G1-05: the integrity-critical LOCAL full list rides the opted-in managed
+   * connection. The API scope is created per call and released afterwards
+   * (createPaseoApi.dispose only releases API-owned subscriptions; the shared
+   * daemon client stays managed by ensureClient/dispose).
+   */
+  async function listLocalAgents(): Promise<PaseoAgentRecord[]> {
+    const daemon = await ensureClient();
+    const api = apiFactory(daemon, new AbortController().signal);
+    try {
+      return await paginateAgents(api);
+    } finally {
+      await api.dispose().catch(() => {});
+    }
   }
 
   /**
@@ -355,16 +411,16 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   }
 
   /**
-   * Complete active-workspace id set through the official plugin-context API.
-   * `includeBackground: true` (top level AND filter) keeps background
-   * workspaces in the membership set; the same pagination guards as
-   * `listAgents` apply (stalled cursor / runaway page count throw).
+   * Complete active-workspace id set over a GIVEN API (production: the opted-in
+   * managed connection, G1-05). `includeBackground: true` (top level AND filter)
+   * keeps background workspaces in the membership set; the same pagination
+   * guards as `listAgents` apply (stalled cursor / runaway page count throw).
    */
-  async function listActiveWorkspaceIds(paseo: PaseoApi): Promise<Set<string>> {
+  async function paginateActiveWorkspaceIds(api: PaseoApi): Promise<Set<string>> {
     const ids = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
-      const result: PaseoWorkspaceListResult = await paseo.workspaces.list({
+      const result: PaseoWorkspaceListResult = await api.workspaces.list({
         includeBackground: true,
         filter: { includeBackground: true, includeInternal: false },
         page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
@@ -380,7 +436,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   }
 
   async function resolveWorkspaceStatuses(
-    paseo: PaseoApi,
+    _paseo: PaseoApi,
     workspaceIds: readonly string[],
   ): Promise<WorkspaceStatusResolution> {
     const uniqueIds = [...new Set(workspaceIds)];
@@ -390,9 +446,19 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
     // Fail-safe gate: without a COMPLETE active list, membership cannot be
     // verified — no id may be classified (least of all as `missing`).
+    // G1-05: BOTH the active list and the archive probes ride the SAME
+    // opted-in managed connection, so a projectless workspace is never
+    // "invisible active + filtered archive => false missing". The `paseo`
+    // parameter is retained for contract compatibility only.
     let activeWorkspaceIds: Set<string>;
     try {
-      activeWorkspaceIds = await listActiveWorkspaceIds(paseo);
+      const daemon = await ensureClient();
+      const api = apiFactory(daemon, new AbortController().signal);
+      try {
+        activeWorkspaceIds = await paginateActiveWorkspaceIds(api);
+      } finally {
+        await api.dispose().catch(() => {});
+      }
     } catch (error) {
       warnings.push(
         `workspace list failed: ${sanitizeDisplayError(error, "unknown error")}; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)`,
@@ -496,7 +562,13 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           await emitSnapshot(api, first);
         } catch (error) {
           if (!stopped) {
-            callbacks.onError?.(error);
+            // G1-06: a throwing onError must not escape the void async IIFE as
+            // an unhandledRejection (same containment as the runAttempt path).
+            try {
+              callbacks.onError?.(error);
+            } catch {
+              // best-effort callback; the resync log below still runs
+            }
             log.warn(
               `[archived-session-cleanup] gateway observation resync failed: ${sanitizeErrorForLog(error)}`,
             );
@@ -557,7 +629,14 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         snapshot: (snapshot) => {
           // Reconnect restore: a fresh (possibly partial) full snapshot.
           void emitSnapshot(api, snapshot).catch((error) => {
-            if (!stopped) callbacks.onError?.(error);
+            if (!stopped) {
+              // G1-06: contain a throwing onError (same pattern as runAttempt).
+              try {
+                callbacks.onError?.(error);
+              } catch {
+                // best-effort callback; never an unhandledRejection
+              }
+            }
           });
         },
         update: (message) => {
@@ -691,6 +770,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
   return {
     listAgents,
+    listLocalAgents,
     refreshAgent,
     resolveWorkspaceStatuses,
     deleteAgent,

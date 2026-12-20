@@ -11,8 +11,6 @@
  */
 import { describe, expect, test, vi } from "vitest";
 
-import type { PaseoApi } from "@getpaseo/client";
-
 import {
   createLiveListReader,
   DEFAULT_LIVE_LIST_MAX_AGE_MS,
@@ -58,12 +56,10 @@ function makeGuard(overrides: Partial<{ seq: number; healthy: boolean; maxAgeMs:
   return { guard, state };
 }
 
-const paseo = {} as PaseoApi;
-
 describe("createLiveListReader without a guard (legacy backward compatibility)", () => {
   test("every read real-fetches the full list", async () => {
     const listAgents = vi.fn(async () => [record("a")]);
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway);
     await reader.read();
     await reader.read();
     await reader.read();
@@ -80,7 +76,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
     let clock = 1_000;
     const listAgents = vi.fn(async () => [record("a"), record("b")]);
     const { guard } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
 
     const first = await reader.read();
     clock += 100;
@@ -98,7 +94,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
     let clock = 0;
     const listAgents = vi.fn(async () => [record("a")]);
     const { guard, state } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     state.seq += 1; // e.g. an agent_update / create / open landed
     await reader.read();
@@ -109,7 +105,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
     let clock = 0;
     const listAgents = vi.fn(async () => [record("a")]);
     const { guard, state } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     state.healthy = false; // observation onError
     await reader.read();
@@ -120,7 +116,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
     let clock = 0;
     const listAgents = vi.fn(async () => [record("a")]);
     const { guard } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     clock += DEFAULT_LIVE_LIST_MAX_AGE_MS; // exactly the TTL boundary -> not reusable
     await reader.read();
@@ -131,7 +127,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
     let clock = 0;
     const listAgents = vi.fn(async () => [record("a")]);
     const { guard } = makeGuard({ maxAgeMs: 50 });
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     clock += 49;
     await reader.read(); // still fresh
@@ -148,7 +144,7 @@ describe("createLiveListReader with a healthy quiescent guard", () => {
       .mockResolvedValueOnce([record("a")])
       .mockRejectedValueOnce(new Error("daemon offline"));
     const { guard, state } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     state.seq += 1; // force a refetch
     await expect(reader.read()).rejects.toThrow("daemon offline");
@@ -160,7 +156,7 @@ describe("forget() and in-flight merging", () => {
     let clock = 0;
     const listAgents = vi.fn(async () => [record("a"), record("b"), record("c")]);
     const { guard } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard, () => clock);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard, () => clock);
     await reader.read();
     reader.forget("b"); // this plugin's own delete
     const next = await reader.read();
@@ -172,7 +168,7 @@ describe("forget() and in-flight merging", () => {
     const gate = deferred<PaseoAgentRecord[]>();
     const listAgents = vi.fn(() => gate.promise);
     const { guard } = makeGuard();
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard);
 
     const reads = [reader.read(), reader.read(), reader.read(), reader.read()];
     expect(listAgents).toHaveBeenCalledTimes(1);
@@ -186,7 +182,7 @@ describe("forget() and in-flight merging", () => {
     const gate = deferred<PaseoAgentRecord[]>();
     const listAgents = vi.fn(() => gate.promise);
     const { guard, state } = makeGuard({ seq: 5 });
-    const reader = createLiveListReader(paseo, { listAgents } as unknown as PaseoGateway, guard);
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard);
 
     const first = reader.read(); // captures seq 5, then awaits the fetch
     state.seq = 6; // a mutation lands DURING the fetch

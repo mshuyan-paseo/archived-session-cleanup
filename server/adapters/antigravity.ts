@@ -130,6 +130,61 @@ export const ANTIGRAVITY_CLI_BATCH_SIZE = 25;
 /** Fix-ASC-Speedup §2: bounded concurrency for independent brain orphan deletes. */
 export const BRAIN_DELETE_CONCURRENCY = 4;
 
+export interface AntigravityRootOptions {
+  /** Test sandbox home; root becomes `<home>/.gemini/antigravity-cli` when env has no override. */
+  home?: string;
+  /**
+   * Environment to search for ANTIGRAVITY_HOME. When provided it is
+   * authoritative: an explicit env (even empty) never falls back to the host
+   * process.env.
+   */
+  env?: NodeJS.ProcessEnv;
+  /** Platform override for tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
+}
+
+/**
+ * Dispatch 100-A G1-03: resolve the effective Antigravity data root with the
+ * same strict priority as dsh.ts resolveDshRoot (test-sandbox escape red line):
+ *   1. injected env with a non-empty ANTIGRAVITY_HOME → that value AS-IS.
+ *      Upstream's builtin usage source treats the override as the data root
+ *      itself (`env.ANTIGRAVITY_HOME ?? path.join(env.HOME ?? homedir(),
+ *      ".gemini", "antigravity-cli")`) — no tilde expansion, unlike DSH.
+ *   2. injected home → `<home>/.gemini/antigravity-cli` (NEVER the host's
+ *      ANTIGRAVITY_HOME — an explicit test sandbox must not escape to the real
+ *      store);
+ *   3. neither injected → process.env ANTIGRAVITY_HOME, else the default root.
+ * Env keys match case-insensitively on Windows (exact key on POSIX), mirroring
+ * resolveDshRoot. Every scan / probe / brain / jetbox / batch-verify root in
+ * this adapter resolves through here so a daemon-level ANTIGRAVITY_HOME can
+ * never split the disk probes from the CLI's real data root.
+ */
+export function resolveAntigravityRoot(options: AntigravityRootOptions = {}): string {
+  const { home, env, platform = process.platform } = options;
+  const findAntigravityHome = (source: NodeJS.ProcessEnv): string | undefined => {
+    if (platform === "win32") {
+      for (const [key, candidate] of Object.entries(source)) {
+        if (key.toLowerCase() === "antigravity_home" && typeof candidate === "string" && candidate.trim()) {
+          return candidate.trim();
+        }
+      }
+      return undefined;
+    }
+    const value = source.ANTIGRAVITY_HOME;
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+  };
+  if (env !== undefined) {
+    const fromEnv = findAntigravityHome(env);
+    if (fromEnv) return fromEnv;
+  }
+  if (home !== undefined) return path.join(home, ".gemini", "antigravity-cli");
+  if (env === undefined) {
+    const fromProcess = findAntigravityHome(process.env);
+    if (fromProcess) return fromProcess;
+  }
+  return path.join(homedir(), ".gemini", "antigravity-cli");
+}
+
 /**
  * Antigravity keeps conversations in a local SQLite store. No native
  * soft-archive sync: archiving keeps the underlying data; hard delete goes
@@ -282,7 +337,7 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
     return out;
   },
   async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
-    const baseDir = path.join(context.home ?? homedir(), ".gemini", "antigravity-cli");
+    const baseDir = resolveAntigravityRoot({ home: context.home, env: context.env, platform: context.platform });
     const dbPath = path.join(baseDir, "conversation_summaries.db");
     const conversationsDir = path.join(baseDir, "conversations");
 
@@ -450,7 +505,7 @@ async function deleteBrainOrphan(
   dependencies: AdapterDependencies,
   options: { summaryVerified?: boolean } = {},
 ): Promise<"deleted" | "missing"> {
-  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const baseDir = resolveAntigravityRoot({ home: dependencies.home, env: dependencies.env, platform: dependencies.platform });
   const brainDir = path.join(baseDir, "brain");
   const dirPath = path.join(brainDir, id);
   let info;
@@ -547,7 +602,7 @@ async function deleteJetboxTmpOrphan(
   id: string,
   dependencies: AdapterDependencies,
 ): Promise<"deleted" | "missing"> {
-  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const baseDir = resolveAntigravityRoot({ home: dependencies.home, env: dependencies.env, platform: dependencies.platform });
   const filePath = path.join(baseDir, `jetbox_summaries_proto.pb.${id}.tmp`);
   let info;
   try {
@@ -583,7 +638,7 @@ async function probeAntigravityExisting(
   ids: readonly string[],
   dependencies: AdapterDependencies,
 ): Promise<Set<string>> {
-  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const baseDir = resolveAntigravityRoot({ home: dependencies.home, env: dependencies.env, platform: dependencies.platform });
   const conversationsDir = path.join(baseDir, "conversations");
   const existing = new Set<string>();
   for (const id of ids) {
@@ -638,7 +693,7 @@ export async function verifyBrainOrphanBatchSummary(
   ids: readonly string[],
   dependencies: AdapterDependencies,
 ): Promise<void> {
-  const baseDir = path.join(dependencies.home ?? homedir(), ".gemini", "antigravity-cli");
+  const baseDir = resolveAntigravityRoot({ home: dependencies.home, env: dependencies.env, platform: dependencies.platform });
   let db: DatabaseSync;
   try {
     db = await openReadOnlySqlite(path.join(baseDir, "conversation_summaries.db"));

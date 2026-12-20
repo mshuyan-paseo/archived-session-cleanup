@@ -121,8 +121,12 @@ beforeEach(async () => {
   cliMocks.run.mockReset();
   sqliteMocks.open.mockClear();
   appendAudit = vi.fn(async () => {});
+  // G1-05: both read routes share ONE list mock (routing is proven by the
+  // gateway-level projectless suite; here the counts cover every full read).
+  const list = vi.fn(async () => [] as PaseoAgentRecord[]);
   gateway = {
-    listAgents: vi.fn(async () => [] as PaseoAgentRecord[]),
+    listAgents: list,
+    listLocalAgents: list,
     resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] as string[] })),
     refreshAgent: vi.fn(async () => null),
     deleteAgent: vi.fn(async () => {}),
@@ -219,14 +223,15 @@ describe("liveListGuard: observation-gated live-list reuse across hard deletes",
     expect(gateway.listAgents).toHaveBeenCalledTimes(1);
   });
 
-  test("without a guard each verifyLive real-fetches (1 entry + N re-checks)", async () => {
+  test("without a guard each verifyLive real-fetches (1 entry + N collection + N slice pre-checks)", async () => {
     const ids = await seedZeroStep(4);
     stubCli();
     await runConsistencyRepair(
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
       deps,
     );
-    expect(gateway.listAgents).toHaveBeenCalledTimes(1 + ids.length);
+    // G1-01 ② adds one execution-phase re-check per CLI slice item.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1 + ids.length * 2);
   });
 
   test("an onUpdate/create seq bump mid-fetch forces a refetch, then reuse resumes", async () => {
@@ -289,8 +294,9 @@ describe("liveListGuard: observation-gated live-list reuse across hard deletes",
       { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
       { ...deps, liveListGuard: guard },
     );
-    // entry + one refetch per verify (unhealthy never reuses).
-    expect(gateway.listAgents).toHaveBeenCalledTimes(1 + ids.length);
+    // entry + one refetch per verify (unhealthy never reuses): collection
+    // re-checks AND the G1-01 ② slice pre-checks each real-fetch.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1 + ids.length * 2);
   });
 
   test("a failed refetch fail-closes the hard delete (no CLI, failed result)", async () => {

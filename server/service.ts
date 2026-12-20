@@ -1,8 +1,9 @@
 /**
  * Archived-session RPC services (task G module 5).
  *
- * Every read goes through `gateway.listAgents(paseo)` (official SDK, full
- * pagination) — no direct disk reads. Deletion goes through
+ * Every LOCAL read goes through `gateway.listLocalAgents()` (G1-05: the
+ * opted-in managed connection, full pagination) — no direct disk reads.
+ * Deletion goes through
  * `gateway.deleteAgent`, which resolves only after the daemon's `agent_deleted`
  * ack, so the former 3s/100ms disk-polling existence check is gone. Provider
  * and native session ids are pre-extracted BEFORE deletion and carried in each
@@ -55,8 +56,13 @@ import { createLiveListReader, type LiveListGuard } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
 import type { ProviderLaunchResolver } from "./provider-launch";
 
-export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGateway) {
-  const records = await gateway.listAgents(paseo);
+/**
+ * G1-05: the `paseo` parameter is retained for contract compatibility; the
+ * archived list is an integrity-critical local read and rides the opted-in
+ * managed connection so archived projectless sessions are observable.
+ */
+export async function listArchivedSessions(_paseo: PaseoApi, gateway: PaseoGateway) {
+  const records = await gateway.listLocalAgents();
   return records
     .filter((record) => record.archivedAt)
     .sort((left, right) => String(right.archivedAt).localeCompare(String(left.archivedAt)))
@@ -74,7 +80,7 @@ export async function listArchivedSessions(paseo: PaseoApi, gateway: PaseoGatewa
  * starting new items once the budget is exhausted so a single RPC can never
  * become an unbounded mega-call (200 items x 30s provider CLI worst case).
  *
- * Fix-ASC-Timeout: Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS =
+ * Fix-ASC-Timeout: the Paseo host (plugins/runtime.js REQUEST_TIMEOUT_MS =
  * 30_000) hard-caps every plugin RPC at 30 seconds and never cancels the plugin
  * side. The former 90_000 budget always outlived that cap; 20s leaves a 10s
  * margin for the opening list read, validation and transport so a direct
@@ -186,8 +192,9 @@ export async function cleanupArchivedSessions(
   // Fix-ASC-Speedup §3: ONE gated live-list reader shared across the task. The
   // batch-head snapshot below stays a DIRECT real fetch (legacy CL-F1 fixtures
   // count listAgents call order); only the per-item sharing check uses reader.
-  const reader = createLiveListReader(paseo, gateway, dependencies.liveListGuard, now);
-  const records = await gateway.listAgents(paseo);
+  // G1-05: both ride the opted-in managed connection (projectless visible).
+  const reader = createLiveListReader(gateway, dependencies.liveListGuard, now);
+  const records = await gateway.listLocalAgents();
   const total = agentIds.length;
   let processed = 0;
   let succeeded = 0;

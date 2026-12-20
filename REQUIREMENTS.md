@@ -15,6 +15,7 @@
   2. 三层共享保护：layer-1 observer 拒绝 enqueue 共享原生会话；layer-2 审计排除仍共享的残留；layer-3 每次不可逆删除前实时全量复核（family-scoped canonical id 比较）。
   3. refresh 失败/全量列表失败 → fail-closed 拒绝删除（provider_failed）；目标复活（取消归档）→ not_archived 拒绝。
   4. 真实浏览器设置页内勾选→批量删除确认框「取消」保留数据→「确认」删除并写审计、列表刷新；重进页面接管的运行中清理任务被取消后，剩余未处理项保持选中并给出「继续清理剩余 N 项」横幅，继续仅重提剩余项（R26 82-B1 根治：OperationSnapshot.agentIds 采纳）。
+  5. 体检硬删真实批量路径执行期实时复检（派单 100-A G1-01）：收集期结束后、brain 批量执行期间注入新共享者认领 zero-step 目标 → 该目标在 CLI 分片前被拒（skipped + 共享拒绝文案 + 审计），原生数据保留，仅仍安全目标进入批量 CLI；brain 项在批执行前逐项复检剔除新共享者；CLI 失败逐项回退与 jetbox/perItem 路径紧邻删除前同样复检；分片全部被共享时跳过 CLI 调用。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
@@ -26,6 +27,11 @@
   - `tests/ui-browser/verify-ui.mjs` :: `running cleanup task: remount adoption, progress, cooperative cancel and continue`
   - `client/cleanup-screen.test.tsx` :: `adopted running cleanup cancel keeps the remainder continuable`
   - `tests/operation-manager.test.ts` :: `cleanup snapshots carry the submitted agentIds for adoption`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `a sharer claiming a zero-step target DURING the brain batch is refused before the CLI slice`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `a sharer claiming a brain orphan after collection is excluded before the brain batch executes`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `when every CLI slice target becomes shared mid-execution the CLI call is skipped entirely`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `the per-item CLI fallback re-verifies immediately before deleteNative`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `the jetbox per-item path re-verifies immediately before deletion`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -35,6 +41,7 @@
   1. 归档守卫对共享副本中全部后代（BFS，含孙代与已归档后代）增量 refresh；快照 idle 但 live running 的孙代阻断父归档；批中被复活（取消归档）且运行中的已归档后代同样重新核验并阻断祖先归档；refresh 失败 fail-closed。
   2. 并发 dsh/claude/无 persistence 任务与 Antigravity 批量 slice 在删除前经门控 reader.read()+refresh 复核；分派后复活/出现共享者 → 拒绝（not_archived/provider_shared），原生数据保留。
   3. 归档修复批进行中，目标某后代 D 新建运行中孙代 C 后 D 回到 idle：批首旧快照不含 C，但逐目标经序列门控 liveList.read() 在 mutation 后自动重拉全量列表，守卫发现 C 并阻断祖先 T 归档（静止时命中缓存零额外 RPC；列表读取失败仍 fail-closed 拒归档）。
+  4. brain 批量 fail-closed 拒整批（存储锁定/不可读、summary 行复现）时，未 settle 的 brain 项逐项 failed（错误经共享脱敏漏斗）+ 审计，修复任务继续执行 CLI/perItem 类别（与 CLI 批量回退语义对称，派单 100-A G1-02）；fail-closed 判定不变，未通过校验的目录绝不删除。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/safety/archive-guard.test.ts` :: `G1-13: a grandchild idle in the snapshot but running live blocks the parent`
@@ -43,6 +50,8 @@
   - `server/service.test.ts` :: `G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete`
   - `server/service.test.ts` :: `G1-07: an Antigravity batch slice re-verifies candidates before the CLI call`
   - `server/audit/reconciler.test.ts` :: `a running grandchild created after the batch prefetch blocks its ancestor's archive`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `a locked store during brain verify fails brain items closed (sanitized) and still cleans zero-step`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `a reappeared summary row refuses the brain batch per-item while CLI targets still run`
 
 ### REQ-03：启动连接无限退避重试、不重复注册监听、回调异常不断链
 - 状态：`active`
@@ -51,12 +60,15 @@
 - 验收场景与真实宿主契约：
   1. init 失败超过旧尝试预算仍持续重试并最终恢复，部分建立的观察在重试前释放，监听绝不重复；恢复打一条恢复日志。
   2. onError 抛错被包裹、重试链继续；onError 同步 stop 后不再排残留 retryTimer；停止/卸载取消 pending 重试。
+  3. server_info resync 失败路径与重连快照恢复路径的 onError 抛错同样被包裹，不产生 unhandledRejection，观察链继续（派单 100-A G1-06，与 runAttempt 路径 G1-12 对齐）。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/paseo/gateway.test.ts` :: `R16 B1-1: observation init keeps retrying beyond the former attempt budget and recovers without duplicate listeners`
   - `server/paseo/gateway.test.ts` :: `R16 B1-1: a partially-built observation is released before retry so listeners are never duplicated`
   - `server/paseo/gateway.test.ts` :: `G1-12: a throwing onError does not break the retry chain`
   - `server/paseo/gateway.test.ts` :: `G1-12: onError that synchronously stops observation leaves no stray retry timer`
+  - `server/paseo/gateway.test.ts` :: `G1-06: a throwing onError on the server_info resync path does not escape as unhandledRejection`
+  - `server/paseo/gateway.test.ts` :: `G1-06: a throwing onError on the reconnect snapshot path does not escape as unhandledRejection`
 
 ### REQ-04：残留清理队列与审计日志凭据脱敏
 - 状态：`active`
@@ -103,6 +115,9 @@
   1. 无 confirmTargetIds 的不可逆修复即使队列为空也拒绝；dry-run 仅报告 planned 不改数据。
   2. 实时列表不可用 → 硬删除 fail-closed 拒绝；残留删除 deleted/missing 出队并写审计，失败保留队列带 lastError。
   3. 真实浏览器忠实 PageLayout 壳体内：体检→干跑预览断言数据零变更→硬删除确认框真实点击「取消」保留目标→「确认删除」执行并写审计、自动复检计数归零；205 条长列表在宿主滚动容器内可滚动触底、确认按钮像素可见（getBoundingClientRect）；设置屏内部 0 嵌套 ScrollView（宿主负责滚动）。
+  4. ANTIGRAVITY_HOME 覆盖根 parity（派单 100-A G1-03）：注入 env 权威 → 注入 home 沙箱不逃逸真实 env → 真实 process.env → homedir 默认；扫描/brain/jetbox/批量预探针全部跟随覆盖根，默认根 fixture 行为不变（与 dsh/claude/opencode 的 *_HOME 镜像同构）。
+  5. projectless 一致性（派单 100-A G1-05，宿主 0.22.0 COMPAT 门控）：托管 lean 连接 opt-in projectless_workspaces；完整性关键的全量活跃列表与工作区状态读取统一路由同一 opted-in 连接（createPaseoApi(leanClient)），context.paseo 保留给 hooks/config/hosts/单目标 refresh；未 opt-in 客户端收 remove 降级/过滤、opt-in 收完整 upsert（替身忠实宿主 compat 源码）；projectless 活跃会话进入共享保护（layer-2 残留排除、layer-3 硬删拒绝、清理 provider_shared），归档 projectless 会话可观察并可清理；跨主机 hosts.client 远端读取为宿主控制的上游边界（如实注明，不自建绕行）。
+  6. 宿主底线 >=0.22.0（派单 100-A）：0.22.0/0.22.1/1.0.0 可用，0.21.6 及以下拒绝。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
@@ -111,6 +126,18 @@
   - `tests/ui-browser/verify-ui.mjs` :: `hard delete: dry-run preview changes nothing, cancel keeps targets, confirm deletes with audit`
   - `tests/ui-browser/verify-ui.mjs` :: `205-item long list scrolls in the host container and confirm buttons stay pixel-visible`
   - `tests/ui-browser/verify-ui.mjs` :: `settings screen renders in the host PageLayout with zero nested ScrollView`
+  - `server/adapters/antigravity-root.test.ts` :: `scanEphemeralOrphans finds all three classes in the override root`
+  - `server/adapters/antigravity-root.test.ts` :: `deleteNativeBatch pre/post probes read the override root (deleted, never false missing)`
+  - `server/adapters/antigravity-root.test.ts` :: `RED LINE: an explicit home sandbox is never polluted by the host ANTIGRAVITY_HOME`
+  - `server/paseo/gateway-projectless.test.ts` :: `the managed lean connection advertises projectless_workspaces`
+  - `server/paseo/gateway-projectless.test.ts` :: `listLocalAgents reads the FULL list through the opted-in managed connection (projectless included)`
+  - `server/paseo/gateway-projectless.test.ts` :: `observation on the opted-in connection receives projectless upserts intact`
+  - `server/paseo/gateway-projectless.test.ts` :: `resolveWorkspaceStatuses classifies projectless workspaces through the opted-in connection`
+  - `server/paseo/gateway-projectless.test.ts` :: `cleanup refuses an archived target shared by a PROJECTLESS active session (provider_shared)`
+  - `server/paseo/gateway-projectless.test.ts` :: `an archived PROJECTLESS session is observable and cleanable`
+  - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
+  - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
+  - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.0 requirement`
 
 ## 非目标与显式取舍
 
@@ -126,3 +153,4 @@
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-01/REQ-06 新增 verify:ui 绑定与验收场景）；根治接管后取消丢失剩余项提示（OperationSnapshot.agentIds 契约扩展 + 客户端采纳，先红后绿：新 vitest 回归在旧客户端上红「清理已取消，已处理 1 项」缺剩余提示，修复后全绿；浏览器用例同覆盖）。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G2 与 dispatch-82b1-r26-ui-e2e-batch1.md。
 - `2026-12-20`：派单 89-A 根治 R3-G1-03/04（R3 复查）。R3-G1-03：shared/sanitize.ts 新增 sanitizeDisplayError/sanitizeDisplayText，cleanup.ts/reconciler.ts/operation-manager.ts/gateway.ts 的结果错误与警告及客户端 RPC catch toast 统一经共享脱敏漏斗（REQ-04 新增验收场景 4 与 3 条绑定），含凭据 CLI stderr 不再原样进 UI。R3-G1-04：归档修复批改为逐目标经 liveList.read() 序列门控读取（REQ-02 新增验收场景 3 与 1 条绑定），根治批中新建运行中孙代漏看窄窗口。先红后绿：旧代码 5 条展示脱敏 + 1 条孙代阻断红，修复后全绿，孙代回归 20 连跑 0 失败；既有 prefetch 调用计数断言按新门控契约同步。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
 - `2026-12-20`：派单 93 根治 R4-A-01（R4 复查 A 路立项）。Antigravity 批量 `paseo_failed` 出口（service.ts:471）改经 sanitizeDisplayError；settle()/result() 出口边界结构守卫统一脱敏任何非空 CleanupResult.error；capText 截断标记计入上限使所有漏斗输出严格 ≤maxLen（契约收紧，含审计/日志/展示三面）。REQ-04 新增验收场景 5 与 4 条绑定。先红后绿：旧代码 3 条红（批量出口明文凭据、前缀路径 575>500、cap 512≠500），修复后全绿。依据 artifacts/goal-zero/r4-audit-A.md 与 dispatch-93-asc-r4-a-01.md。
+- `2026-12-20`：派单 100-A 全量先红后绿根治（audit-98-g1 §2 六项 + 模板/底线同步）。G1-01 体检硬删真实批量路径执行期实时复检（brain 批前逐项、CLI 分片前逐项、perItem/回退紧邻删除前；最坏时序对抗：brain 执行期注入共享者，旧代码误删红 → 修后拒绝绿，10 连跑 0 失败）；G1-02 brain 批 fail-closed 逐项 failed + 继续后续类别；G1-03 resolveAntigravityRoot 镜像 ANTIGRAVITY_HOME（含横扫发现的 verifyBrainOrphanBatchSummary 第 5 处根）；G1-04 projectless 措辞更新为 0.22.0 opt-in 现状；G1-05 lean 连接 opt-in + 本地完整性读取统一路由（listLocalAgents/工作区状态），忠实宿主 compat 替身回归；G1-06 resync/重连快照 onError 包裹。底线抬升 >=0.22.0（compatibility 测试同步）。REQ-01 场景 5、REQ-02 场景 4、REQ-03 场景 3、REQ-06 场景 4/5/6 与 22 条新绑定。先红后绿：旧代码 32 条红基线留证 artifacts/optimize-check-97/fix-100a-asc/red-baseline.txt。依据 artifacts/optimize-check-97/audit-98-g1.md 与 dispatch-100a-asc.md。

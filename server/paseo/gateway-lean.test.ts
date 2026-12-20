@@ -8,8 +8,9 @@ import { createPaseoGateway } from "./gateway";
 /**
  * v0.6.1: the DEFAULT managed connection is the lean host client
  * (`createLeanHostClient` from `@getpaseo/client/node/lean`): envelope-level
- * parsing tolerates `projectId: null` responses (projectless workspaces from
- * versions after 0.21.6, not yet included as of 0.21.6) and lowers cold-start
+ * parsing tolerates `projectId: null` responses (projectless workspaces,
+ * introduced in 0.22.0 and gated by the client capability opt-in
+ * `projectless_workspaces`, which this managed connection advertises) and lowers cold-start
  * memory. These tests prove the default
  * factory wiring, the unchanged connect-failure/reconnect lifecycle and the
  * normalized event stream compatibility — the injected-factory suites in
@@ -75,6 +76,8 @@ describe("default lean client wiring", () => {
       connectTimeoutMs: 5_000,
       reconnect: { enabled: true },
       suppressSendErrors: true,
+      // G1-05: the default factory wiring carries the projectless opt-in.
+      capabilities: { projectless_workspaces: true },
     });
     // 0.22.0 static contract: the TCP track reads the credential file ONCE at
     // client creation and passes it as the static legacyLocalCredential string.

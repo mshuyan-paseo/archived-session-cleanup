@@ -26,7 +26,13 @@
  *             a REAL-TIME live agent list re-read immediately before the
  *             delete (CL-F1 unified pre-delete re-check, the same pattern as
  *             the cleanup batch), skipping shared sessions and failing closed
- *             when the list is unavailable. One repair RPC stays bounded (at
+ *             when the list is unavailable. Dispatch 100-A G1-01: the REAL
+ *             batch execution paths re-verify too — every brain item before
+ *             deleteBrainOrphanBatch, every CLI slice item before
+ *             deleteNativeBatch, and every per-item / fallback delete inside
+ *             deleteAndAudit — so a sharer appearing AFTER collection (during
+ *             the minutes-long brain batch) is still refused, never deleted.
+ *             One repair RPC stays bounded (at
  *             most MAX_BATCH_SIZE confirmed targets and the same 20s budget
  *             as a cleanup batch); the client re-runs the audit before the
  *             next batch. Fix-ASC-Timeout: background operations run through
@@ -71,7 +77,7 @@ import {
   type BrainBatchItemResult,
 } from "../adapters/antigravity";
 import type { NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
-import { sanitizeDisplayError, sanitizeDisplayText } from "../../shared/sanitize";
+import { errorToMessage, sanitizeDisplayError, sanitizeDisplayText } from "../../shared/sanitize";
 import {
   createLiveListReader,
   type LiveListGuard,
@@ -174,7 +180,7 @@ const LIVE_LIST_UNAVAILABLE_PREVIEW =
  * once the budget is spent, so a single call can never become an unbounded
  * mega-call (200 items x 30s provider CLI worst case).
  *
- * Fix-ASC-Timeout: Paseo 0.21.5 host (plugins/runtime.js REQUEST_TIMEOUT_MS =
+ * Fix-ASC-Timeout: the Paseo host (plugins/runtime.js REQUEST_TIMEOUT_MS =
  * 30_000) hard-caps every plugin RPC at 30 seconds and never cancels the plugin
  * side. The former 90_000 budget always outlived that cap, so a direct legacy
  * caller could be rejected by the host while the plugin kept deleting in the
@@ -262,7 +268,7 @@ async function verifyLiveBeforeHardDelete(
   try {
     agents = liveList
       ? await liveList.read()
-      : await dependencies.gateway.listAgents(dependencies.paseo);
+      : await dependencies.gateway.listLocalAgents();
   } catch {
     return { ok: false, status: "failed", error: LIVE_LIST_UNAVAILABLE_ERROR };
   }
@@ -318,7 +324,7 @@ async function collectConsistencySnapshot(
   try {
     agents = options?.liveList
       ? await options.liveList.read()
-      : await dependencies.gateway.listAgents(dependencies.paseo);
+      : await dependencies.gateway.listLocalAgents();
   } catch (error) {
     agentsAvailable = false;
     warnings.push(
@@ -516,8 +522,9 @@ export async function runConsistencyRepair(
   // Fix-ASC-Speedup §3: one gated live-list reader shared by the entry snapshot
   // and every pre-delete re-check (119 full reads -> 1–2 when healthy/quiescent).
   // Without a guard (legacy fixtures) it real-fetches every call, unchanged.
+  // G1-05: the reader routes through the opted-in managed connection so
+  // projectless sharers protect every hard delete.
   const liveList = createLiveListReader(
-    dependencies.paseo,
     dependencies.gateway,
     dependencies.liveListGuard,
     () => now().getTime(),
@@ -872,6 +879,22 @@ export async function runConsistencyRepair(
         adapter: ProviderLifecycleAdapter,
       ): Promise<void> => {
         const action = `删除临时空壳孤儿（${item.reason}）`;
+        // G1-01 ③: the per-item path and every CLI batch fallback re-verify in
+        // real time IMMEDIATELY before the irreversible deleteNative, so a
+        // sharer appearing during the batch execution is still seen. The
+        // legacy non-batch loop keeps its own pre-check (it gates
+        // hardDeletesStarted before counting); with the observation-gated
+        // reader this second read is a cache hit while quiescent.
+        const guard = await verifyLiveBeforeHardDelete(
+          dependencies,
+          { provider: item.provider, nativeSessionId: item.nativeSessionId },
+          liveList,
+        );
+        if (!guard.ok) {
+          pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
+          await auditItem(item, guard.status, guard.error);
+          return;
+        }
         try {
           const result = await adapter.deleteNative(targetFor(item), adapterDeps);
           if (result === "missing") {
@@ -982,22 +1005,68 @@ export async function runConsistencyRepair(
           if (budgetExhausted()) {
             skipBudget(brainItems);
           } else {
-            const brainById = new Map(brainItems.map((item) => [item.nativeSessionId, item]));
-            await deleteBrainOrphanBatch(brainIds, adapterDeps, {
-              signal,
-              onResult: async (result: BrainBatchItemResult) => {
-                const item = brainById.get(result.id);
-                if (!item) return;
-                if (result.status === "failed") {
+            // G1-01 ①: collection-time re-checks go stale while the batch runs
+            // (119 brain directories can take minutes). Re-verify EVERY brain
+            // target in real time immediately before the batch executes; a
+            // newly appeared sharer is excluded (settle + audit) and never
+            // reaches the disk delete. The disk signature re-verification
+            // inside the batch stays as defense in depth.
+            const safeBrainItems: EphemeralOrphanItem[] = [];
+            for (const item of brainItems) {
+              if (signal?.aborted) break;
+              const action = `删除临时空壳孤儿（${item.reason}）`;
+              const guard = await verifyLiveBeforeHardDelete(
+                dependencies,
+                { provider: item.provider, nativeSessionId: item.nativeSessionId },
+                liveList,
+              );
+              if (!guard.ok) {
+                pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
+                await auditItem(item, guard.status, guard.error);
+                continue;
+              }
+              safeBrainItems.push(item);
+            }
+            if (safeBrainItems.length > 0 && !signal?.aborted) {
+              const brainById = new Map(safeBrainItems.map((item) => [item.nativeSessionId, item]));
+              const settledBrainIds = new Set<string>();
+              // G1-02: a fail-closed batch refusal (locked/unreadable store, a
+              // reappeared summary row) settles the unsettled brain items
+              // per-item failed (sanitized display funnel) and CONTINUES the
+              // CLI / per-item categories — symmetric with the CLI batch
+              // fallback below. The fail-closed judgment is unchanged: nothing
+              // that failed verification is deleted.
+              try {
+                await deleteBrainOrphanBatch(
+                  safeBrainItems.map((item) => item.nativeSessionId),
+                  adapterDeps,
+                  {
+                    signal,
+                    onResult: async (result: BrainBatchItemResult) => {
+                      const item = brainById.get(result.id);
+                      if (!item) return;
+                      settledBrainIds.add(result.id);
+                      if (result.status === "failed") {
+                        const action = `删除临时空壳孤儿（${item.reason}）`;
+                        const error = result.error == null ? null : sanitizeDisplayText(result.error);
+                        pushWithProgress(category, item.nativeSessionId, action, "failed", error);
+                        await auditItem(item, "failed", error);
+                      } else {
+                        await settleNativeOutcome(item, result.status);
+                      }
+                    },
+                  },
+                );
+              } catch (error) {
+                const message = sanitizeDisplayText(errorToMessage(error));
+                for (const item of safeBrainItems) {
+                  if (settledBrainIds.has(item.nativeSessionId)) continue;
                   const action = `删除临时空壳孤儿（${item.reason}）`;
-                  const error = result.error == null ? null : sanitizeDisplayText(result.error);
-                  pushWithProgress(category, item.nativeSessionId, action, "failed", error);
-                  await auditItem(item, "failed", error);
-                } else {
-                  await settleNativeOutcome(item, result.status);
+                  pushWithProgress(category, item.nativeSessionId, action, "failed", message);
+                  await auditItem(item, "failed", message);
                 }
-              },
-            });
+              }
+            }
           }
         }
         // zero-step CLI batch: <=25 ids per call, signal checked between slices.
@@ -1009,13 +1078,37 @@ export async function runConsistencyRepair(
           }
           const sliceTargets = cliTargets.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
           const sliceItems = cliItems.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
+          // G1-01 ②: re-verify EVERY slice target in real time immediately
+          // before the batch CLI call (the same pattern as the cleanup batch,
+          // service.ts G1-07). A target claimed since collection is excluded
+          // (settle + audit); an emptied slice skips the CLI call entirely.
+          const safeTargets: NativeTarget[] = [];
+          const safeItems: EphemeralOrphanItem[] = [];
+          for (let index = 0; index < sliceItems.length; index += 1) {
+            if (signal?.aborted) break;
+            const item = sliceItems[index]!;
+            const action = `删除临时空壳孤儿（${item.reason}）`;
+            const guard = await verifyLiveBeforeHardDelete(
+              dependencies,
+              { provider: item.provider, nativeSessionId: item.nativeSessionId },
+              liveList,
+            );
+            if (!guard.ok) {
+              pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
+              await auditItem(item, guard.status, guard.error);
+              continue;
+            }
+            safeTargets.push(sliceTargets[index]!);
+            safeItems.push(item);
+          }
+          if (safeTargets.length === 0 || signal?.aborted) continue;
           let outcomes = new Map<string, "deleted" | "missing" | "unsupported">();
           try {
-            outcomes = await batchAdapter!.deleteNativeBatch!(sliceTargets, adapterDeps);
+            outcomes = await batchAdapter!.deleteNativeBatch!(safeTargets, adapterDeps);
           } catch {
             outcomes = new Map();
           }
-          for (const item of sliceItems) {
+          for (const item of safeItems) {
             if (signal?.aborted) break;
             const outcome = outcomes.get(item.nativeSessionId);
             if (outcome === undefined) {

@@ -75,9 +75,11 @@ async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
 }
 
 export default function contribute(server: PluginServerContext) {
-  // One managed gateway connection for delete + observation; read-only
-  // queries use the official context.paseo passed into each RPC handler and
-  // lifecycle hook (v0.6.0: no separate background API any more).
+  // One managed gateway connection for delete + observation + the
+  // integrity-critical LOCAL full lists (G1-05: opted-in projectless). The
+  // official context.paseo passed into each RPC handler and lifecycle hook
+  // stays for hooks/config/hosts and single-target refresh; cross-host remote
+  // reads keep the host-controlled hosts.client boundary (see OVERVIEW.md).
   const gateway = createPaseoGateway();
   const pendingStore = createPendingNativeCleanupStore();
   const guard = createArchiveGuard();
