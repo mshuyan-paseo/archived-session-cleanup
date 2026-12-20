@@ -35,10 +35,11 @@
  * A2-ASC-4: archiving repairs (orphanWorkspaceAgents / crossHostOrphanChildren)
  * are bounded too: at most ARCHIVE_REPAIR_BATCH_LIMIT attempted archives per
  * RPC under the same repairBudgetMs budget (the first attempt is never
- * starved), and the batch prefetches ONE real-time full agent list that the
- * archive guard shares across targets (kept current after every successful
- * archive) instead of fetching per target. A failed prefetch fails the
- * archive targets closed.
+ * starved). 89-A R3-G1-04: each archive target reads the live full list through
+ * the observation-sequence-gated reader (a cache hit when healthy/quiescent, an
+ * automatic refetch on any create/update so descendants CREATED mid-batch are
+ * seen, not just refreshed); a failed read fails that target closed. The guard
+ * still incrementally refreshes the target's copy entry and every descendant.
  */
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -70,7 +71,7 @@ import {
   type BrainBatchItemResult,
 } from "../adapters/antigravity";
 import type { NativeTarget, ProviderLifecycleAdapter } from "../adapters/types";
-import { errorMessage } from "../adapters/util";
+import { sanitizeDisplayError, sanitizeDisplayText } from "../../shared/sanitize";
 import {
   createLiveListReader,
   type LiveListGuard,
@@ -85,8 +86,10 @@ import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
 import { resolvePaseoHome } from "../storage";
-import { appendDeletionAuditEntry, sanitizeAuditError, type DeletionAuditEntry } from "./audit-log";
+import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
 import { sanitizeErrorForLog } from "../../shared/sanitize";
+// 89-A R3-G1-03: sanitizeDisplayError / sanitizeDisplayText (imported above) converge every
+// user-visible result.error / report.warning on the same redact + cap core as the audit trail.
 import {
   collectCrossHostOrphanChildren,
   type CrossHostChildrenDependencies,
@@ -319,7 +322,7 @@ async function collectConsistencySnapshot(
   } catch (error) {
     agentsAvailable = false;
     warnings.push(
-      `Paseo agent list failed: ${errorMessage(error, "unknown error")}; audit results may be incomplete`,
+      `Paseo agent list failed: ${sanitizeDisplayError(error, "unknown error")}; audit results may be incomplete`,
     );
   }
 
@@ -348,7 +351,7 @@ async function collectConsistencySnapshot(
       // Defensive fail-safe: even an unexpected resolver failure must withhold
       // workspace orphans instead of misclassifying them as missing.
       warnings.push(
-        `workspace membership resolution failed: ${errorMessage(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
+        `workspace membership resolution failed: ${sanitizeDisplayError(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
       );
     }
     for (const agent of agents) {
@@ -378,7 +381,7 @@ async function collectConsistencySnapshot(
       agents,
     });
     crossHostOrphanChildren.push(...crossHostResult.items);
-    warnings.push(...crossHostResult.warnings);
+    warnings.push(...crossHostResult.warnings.map(sanitizeDisplayText));
   }
 
   // v0.6.0: ownership is scoped per provider family (canonical id spelling),
@@ -397,13 +400,14 @@ async function collectConsistencySnapshot(
           home: dependencies.home,
         });
         ephemeralOrphans.push(...scanResult.items);
-        // Merge adapter-reported warnings (locked/corrupt DB, missing module...).
-        warnings.push(...scanResult.warnings);
+        // Merge adapter-reported warnings (locked/corrupt DB, missing module...), redacted + capped
+        // before they reach the user-visible audit panel (89-A R3-G1-03).
+        warnings.push(...scanResult.warnings.map(sanitizeDisplayText));
       } catch (error) {
         // A provider scan must never break the whole audit, but it must be
         // visible to the user (G3).
         warnings.push(
-          `provider "${adapter.id}" ephemeral scan failed: ${errorMessage(error, "unknown error")}`,
+          `provider "${adapter.id}" ephemeral scan failed: ${sanitizeDisplayError(error, "unknown error")}`,
         );
       }
     }
@@ -416,7 +420,7 @@ async function collectConsistencySnapshot(
       pendingItems = dependencies.pendingStore.list();
     } catch (error) {
       warnings.push(
-        `pending cleanup queue load failed: ${errorMessage(error, "unknown error")}`,
+        `pending cleanup queue load failed: ${sanitizeDisplayError(error, "unknown error")}`,
       );
     }
   }
@@ -659,24 +663,28 @@ export async function runConsistencyRepair(
     return null;
   };
 
-  // ONE real-time full list per executed archive batch, shared by every
-  // guarded archive instead of a per-target fetch inside the guard. A failed
-  // prefetch fails the archive targets closed — never archive against a
-  // stale or absent list.
+  // 89-A R3-G1-04: each archive target reads the live full list through the SAME
+  // observation-sequence-gated reader the hard-delete channels use (createLiveListReader above).
+  // A quiescent healthy stream hits the sequence-gated cache (zero extra RPC within the TTL); a
+  // session create/update — e.g. a descendant spawning a running child MID-BATCH — an unhealthy
+  // observation or TTL expiry automatically refetches, so the guard sees descendants created
+  // AFTER the batch started instead of a stale batch-first snapshot (the old one-time prefetch
+  // never saw them). A read failure fails the target closed — never archive against an absent
+  // list. Each target gets its own shallow copy so the guard's in-place descendant refresh and
+  // archive marks never corrupt the reader's shared cache.
   const archiveRepairSelected =
     !input.dryRun &&
     dependencies.archiveAgent !== undefined &&
     (input.categories.includes("orphanWorkspaceAgents") ||
       input.categories.includes("crossHostOrphanChildren"));
-  let prefetchedAgents: PaseoAgentRecord[] | undefined;
-  let archiveListUnavailable = false;
-  if (archiveRepairSelected) {
+  const readArchiveList = async (): Promise<PaseoAgentRecord[] | null> => {
+    if (!archiveRepairSelected) return null;
     try {
-      prefetchedAgents = await dependencies.gateway.listAgents(dependencies.paseo);
+      return (await liveList.read()).map((agent) => ({ ...agent }));
     } catch {
-      archiveListUnavailable = true;
+      return null;
     }
-  }
+  };
 
   for (const category of input.categories) {
     // Fix-ASC-Timeout: cooperative cancellation — stop before the next target;
@@ -698,18 +706,21 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
-        if (archiveListUnavailable) {
-          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
-          continue;
-        }
         const archiveGateReason = archiveGate();
         if (archiveGateReason) {
           pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
           continue;
         }
+        // 89-A R3-G1-04: gated live read per target (cache hit when quiescent; refetch on any
+        // mutation so descendants created mid-batch are seen). A failed read fails closed.
+        const liveAgents = await readArchiveList();
+        if (!liveAgents) {
+          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          continue;
+        }
         archiveAttemptsStarted += 1;
         try {
-          const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
+          const outcome = await dependencies.archiveAgent(item.agentId, liveAgents);
           if (outcome.status === "archived") {
             pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
@@ -734,7 +745,7 @@ export async function runConsistencyRepair(
             });
           }
         } catch (error) {
-          const message = errorMessage(error, "Archive failed");
+          const message = sanitizeDisplayError(error, "Archive failed");
           pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
@@ -769,18 +780,21 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
-        if (archiveListUnavailable) {
-          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
-          continue;
-        }
         const archiveGateReason = archiveGate();
         if (archiveGateReason) {
           pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
           continue;
         }
+        // 89-A R3-G1-04: gated live read per target (cache hit when quiescent; refetch on any
+        // mutation so descendants created mid-batch are seen). A failed read fails closed.
+        const liveAgents = await readArchiveList();
+        if (!liveAgents) {
+          pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
+          continue;
+        }
         archiveAttemptsStarted += 1;
         try {
-          const outcome = await dependencies.archiveAgent(item.agentId, prefetchedAgents);
+          const outcome = await dependencies.archiveAgent(item.agentId, liveAgents);
           if (outcome.status === "archived") {
             pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
@@ -803,7 +817,7 @@ export async function runConsistencyRepair(
             });
           }
         } catch (error) {
-          const message = errorMessage(error, "Archive failed");
+          const message = sanitizeDisplayError(error, "Archive failed");
           pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
@@ -871,7 +885,7 @@ export async function runConsistencyRepair(
             await auditItem(item, "deleted", null);
           }
         } catch (error) {
-          const message = errorMessage(error, "Deletion failed");
+          const message = sanitizeDisplayError(error, "Deletion failed");
           pushWithProgress(category, item.nativeSessionId, action, "failed", message);
           await auditItem(item, "failed", message);
         }
@@ -976,8 +990,9 @@ export async function runConsistencyRepair(
                 if (!item) return;
                 if (result.status === "failed") {
                   const action = `删除临时空壳孤儿（${item.reason}）`;
-                  pushWithProgress(category, item.nativeSessionId, action, "failed", result.error);
-                  await auditItem(item, "failed", result.error);
+                  const error = result.error == null ? null : sanitizeDisplayText(result.error);
+                  pushWithProgress(category, item.nativeSessionId, action, "failed", error);
+                  await auditItem(item, "failed", error);
                 } else {
                   await settleNativeOutcome(item, result.status);
                 }
@@ -1167,9 +1182,10 @@ export async function runConsistencyRepair(
             });
           }
         } catch (error) {
-          // Dispatch 51-A G1-05: redact before the error reaches the durable queue, the UI row and
-          // the audit log (the queue/store and audit also redact defensively; this keeps them consistent).
-          const message = sanitizeAuditError(errorMessage(error, "Deletion failed"));
+          // Dispatch 51-A G1-05 / 89-A R3-G1-03: redact before the error reaches the durable queue,
+          // the UI row and the audit log — one shared display funnel (the queue/store and audit also
+          // redact defensively; this keeps them consistent).
+          const message = sanitizeDisplayError(error, "Deletion failed");
           // Failure keeps the item queued with the real error for the next pass.
           await dependencies.pendingStore.setError(item.agentId, message);
           pushWithProgress(category, item.agentId, action, "failed", message);

@@ -1406,11 +1406,11 @@ describe("A2-ASC-4: bounded archive repair (batch limit + shared time budget)", 
     expect(archiveAgent).toHaveBeenCalledTimes(ARCHIVE_REPAIR_BATCH_LIMIT);
   });
 
-  test("a failed batch prefetch fails archive targets closed (no stale-list archiving)", async () => {
+  test("a failed live read fails archive targets closed (no stale-list archiving)", async () => {
     pushOrphans(2);
     (gateway.listAgents as ReturnType<typeof vi.fn>)
       .mockResolvedValueOnce(agents) // the entry snapshot succeeds
-      .mockRejectedValueOnce(new Error("daemon offline")); // the batch prefetch fails
+      .mockRejectedValue(new Error("daemon offline")); // 89-A R3-G1-04: every per-target archive live read fails
     const report = await runConsistencyRepair(
       { categories: ["orphanWorkspaceAgents"], dryRun: false },
       deps,
@@ -1476,20 +1476,22 @@ describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)",
     };
   }
 
-  test("K archived orphans cost ONE batch prefetch, not K per-target live lists", async () => {
+  test("K archived orphans reuse the gated live-list cache (no per-target refetch when quiescent)", async () => {
     for (const id of ["orphan-a", "orphan-b", "orphan-c"]) {
       agents.push(record(id, { workspaceId: "ws-archived" }));
     }
     const archive = vi.fn(async (_id: string) => ({ archivedAt: "2026-11-07T00:00:00.000Z" }));
     const report = await runConsistencyRepair(
       { categories: ["orphanWorkspaceAgents"], dryRun: false },
-      realGuardDeps(archive),
+      { ...realGuardDeps(archive), liveListGuard: { getMutationSeq: () => 0, isHealthy: () => true, maxAgeMs: 60_000 } },
     );
     expect(report.results.every((result) => result.status === "repaired")).toBe(true);
     expect(archive).toHaveBeenCalledTimes(3);
-    // Entry snapshot + ONE batch prefetch; the guard never re-lists per
-    // target (the pre-fix behavior was 1 + K paginated reads).
-    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    // 89-A R3-G1-04: the entry snapshot fetches once; every archive target reuses the
+    // sequence-gated cache while the stream is healthy and quiescent (zero per-target refetch).
+    // A mutation-sequence bump (a descendant created mid-batch) forces a refetch — covered by
+    // the "running grandchild created after the batch prefetch" regression below.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(1);
   });
 
   test("a running child in the prefetched list still blocks its parent strictly", async () => {
@@ -1537,11 +1539,11 @@ describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)",
     expect(archive).not.toHaveBeenCalled();
   });
 
-  test("the local-copy update unblocks a parent whose child was archived earlier in the SAME batch", async () => {
-    // Snapshot order: the child first. It reads "running" in the batch
-    // snapshot but its own live refresh answers "idle". After the child is
-    // archived, the guard marks it archived in the shared copy, so the
-    // parent's descendant check passes instead of seeing stale "running".
+  test("a parent is unblocked when its child was archived earlier in the SAME batch (fresh gated read)", async () => {
+    // Snapshot order: the child first. It reads "running" in the entry snapshot but its own
+    // live refresh answers "idle". After the child is archived, the parent's per-target gated
+    // read returns a fresh list reflecting the child's archive, so the parent's descendant
+    // check passes instead of seeing stale "running" (89-A R3-G1-04: no shared batch copy).
     agents.push(
       record("stale-running-child", {
         workspaceId: "ws-archived",
@@ -1560,7 +1562,8 @@ describe("A2-ASC-4: one batch-prefetched live list for K archives (real guard)",
       ["orphan-parent", "repaired"],
     ]);
     expect(archive.mock.calls.map((call) => call[0])).toEqual(["stale-running-child", "orphan-parent"]);
-    expect(gateway.listAgents).toHaveBeenCalledTimes(2);
+    // Without a live-list guard each target real-fetches: entry snapshot + child + parent = 3.
+    expect(gateway.listAgents).toHaveBeenCalledTimes(3);
   });
 
   test("CL-F11: a child that started running MID-BATCH blocks its parent's archive", async () => {
@@ -1833,5 +1836,69 @@ describe("Fix-ASC-Timeout: cooperative cancellation + live progress", () => {
     // The full-snapshot answer is unchanged: the unconfirmed skip row stays.
     expect(report.results).toHaveLength(3);
     expect(report.results[2]).toMatchObject({ targetId: "shell-c", status: "skipped" });
+  });
+});
+
+/**
+ * Dispatch 89-A R3-G1-04: the archive repair batch must see descendants CREATED mid-batch.
+ * A running grandchild C spawned under an archived descendant D after the batch's first
+ * list read (while D returns to idle) must block its ancestor T2's archive. The old
+ * one-time batch prefetch never sees C and wrongly archives T2; the gated live-list reader
+ * refetches on the mutation-sequence bump and the guard blocks on C.
+ */
+describe("89-A R3-G1-04 archive batch sees descendants created mid-batch", () => {
+  test("a running grandchild created after the batch prefetch blocks its ancestor's archive", async () => {
+    const T1 = record("T1", { workspaceId: "ws-archived", status: "idle" });
+    const T2 = record("T2", { workspaceId: "ws-archived", status: "idle" });
+    const D = record("D", {
+      workspaceId: "ws-live",
+      status: "idle",
+      archivedAt: "2026-12-20T00:00:00.000Z",
+      labels: { "paseo.parent-agent-id": "T2" },
+    });
+    const C = record("C", { workspaceId: "ws-live", status: "running", labels: { "paseo.parent-agent-id": "D" } });
+    const live = new Map<string, PaseoAgentRecord>([["T1", T1], ["T2", T2], ["D", D]]);
+    let seq = 0;
+    const snapshot = () => [...live.values()].map((r) => ({ ...r }));
+    gateway.listAgents = vi.fn(async () => snapshot());
+    const paseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv_local", label: "local" }, hosts: [] }) },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => (live.has(id) ? { agent: { ...live.get(id)! } } : null),
+          archive: async () => {
+            const r = live.get(id)!;
+            r.archivedAt = "2026-12-20T01:00:00.000Z";
+            return { archivedAt: r.archivedAt };
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+    const guard = createArchiveGuard();
+    const archiveAgent = async (agentId: string, prefetched?: PaseoAgentRecord[]) => {
+      const outcome = await guard.archiveAgentSafely({ paseo, gateway, agentId, prefetchedAgents: prefetched });
+      if (agentId === "T1") {
+        // Mid-batch: D spawns a running child C and returns to idle; the observer sequence bumps.
+        live.set("C", C);
+        seq += 1;
+      }
+      return outcome;
+    };
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      {
+        ...deps,
+        paseo,
+        gateway,
+        archiveAgent,
+        liveListGuard: { getMutationSeq: () => seq, isHealthy: () => true, maxAgeMs: 60_000 },
+      },
+    );
+    // T1 (no descendants) archives; T2 must be blocked by the running grandchild C.
+    expect(live.get("T1")!.archivedAt).not.toBeNull();
+    expect(live.get("T2")!.archivedAt).toBeNull();
+    const t2 = report.results.find((r) => r.targetId === "T2");
+    expect(t2?.status).toBe("skipped");
+    expect(String(t2?.error)).toContain("C");
   });
 });

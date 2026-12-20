@@ -2,9 +2,12 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { PaseoApi } from "@getpaseo/client";
 
+import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
+import { createOperationManager } from "./operation-manager";
+import { runConsistencyAudit, runConsistencyRepair } from "./audit/reconciler";
 import { createArchiveGuard } from "./safety/archive-guard";
+import { createPaseoGateway, type PaseoAgentRecord } from "./paseo/gateway";
 import { createSessionObserver } from "./state/session-observer";
-import type { PaseoAgentRecord } from "./paseo/gateway";
 
 /**
  * Dispatch 65-A R2-G1-04 (C2): every ASC error-log exit must converge on the repo's
@@ -88,5 +91,132 @@ describe("R2-G1-04 error-log exits converge on redact + cap", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(captured.length).toBeGreaterThan(0);
     for (const args of captured) expectSanitized(args);
+  });
+});
+
+/**
+ * Dispatch 89-A R3-G1-03 (C2 display convergence): the SAME secret-bearing provider CLI
+ * stderr that is redacted before the durable audit trail must ALSO be redacted before it
+ * reaches a user-visible surface — CleanupResult.error, OperationSnapshot.error,
+ * RepairResult.error and the audit/gateway warnings rendered verbatim by the client.
+ * These inject a secret-bearing failure into the REAL modules and assert the display text
+ * is redacted + length-capped while keeping a readable diagnostic summary.
+ */
+const SECRET_CLI =
+  "agy conversations clean failed: account user@example.com Bearer eyJhbGciOiJIUzI1NiJ9.supersecrettoken api_key=sk-live-abcdef123456 https://user:pass123@host.example:6767/ws";
+
+function expectSanitizedText(text: string | null | undefined) {
+  expect(typeof text).toBe("string");
+  const s = String(text);
+  expect(s).not.toContain("user@example.com");
+  expect(s).not.toContain("supersecrettoken");
+  expect(s).not.toContain("sk-live-abcdef123456");
+  expect(s).not.toContain("pass123");
+  expect(s).toContain("<REDACTED>");
+  // Readable diagnostic prefix survives; redacted text stays length-capped.
+  expect(s.length).toBeLessThanOrEqual(600);
+}
+
+const localHosts = () =>
+  ({ hosts: { list: async () => ({ self: { serverId: "srv_local", label: "local" }, hosts: [] }) } }) as unknown as PaseoApi;
+
+describe("89-A R3-G1-03 display/result error exits converge on redact + cap", () => {
+  test("cleanup provider_failed result.error is redacted, never the raw CLI stderr", async () => {
+    const rec = {
+      id: "a1",
+      provider: "antigravity",
+      cwd: "x",
+      archivedAt: "2026-12-20T00:00:00.000Z",
+      persistence: { provider: "antigravity", sessionId: "11111111-2222-3333-4444-555555555555" },
+    } as ArchivedAgentRecord;
+    const result = await cleanupArchivedAgent({
+      record: rec,
+      allRecords: [rec],
+      dependencies: {
+        deleteProviderSession: async () => {
+          throw new Error(SECRET_CLI);
+        },
+        deletePaseoAgent: async () => {},
+      },
+    });
+    expect(result.status).toBe("provider_failed");
+    expectSanitizedText(result.error);
+  });
+
+  test("operation-manager failed snapshot.error is redacted, never the raw engine error", async () => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as never,
+      createCleanupDependencies: () =>
+        ({ paseo: {} as never, gateway: { listAgents: async () => { throw new Error(SECRET_CLI); } } as never }) as never,
+    });
+    const snap = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    let cur = manager.status(snap.id)!;
+    while (cur.status === "running") {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      cur = manager.status(snap.id)!;
+    }
+    expect(cur.status).toBe("failed");
+    expectSanitizedText(cur.error);
+    await manager.dispose();
+  });
+
+  test("audit report.warnings embed a redacted agent-list failure, never the raw error", async () => {
+    const report = await runConsistencyAudit({
+      paseo: localHosts(),
+      gateway: {
+        listAgents: async () => { throw new Error(SECRET_CLI); },
+        resolveWorkspaceStatuses: async () => ({ statuses: new Map(), warnings: [] }),
+      } as never,
+      pendingStore: { load: async () => {}, list: () => [] } as never,
+      adapters: [],
+    });
+    expect(report.warnings.length).toBeGreaterThan(0);
+    expectSanitizedText(report.warnings.join(" "));
+  });
+
+  test("repair archive-failed result.error is redacted, never the raw guard error", async () => {
+    const orphan = {
+      id: "T",
+      provider: "dsh",
+      cwd: "x",
+      workspaceId: "ws-archived",
+      title: null,
+      archivedAt: null,
+      persistence: null,
+      runtimeInfo: null,
+      labels: null,
+      background: false,
+      status: "idle",
+      waitingOn: null,
+      backgroundWork: null,
+    } as PaseoAgentRecord;
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      {
+        paseo: localHosts(),
+        gateway: {
+          listAgents: async () => [orphan],
+          resolveWorkspaceStatuses: async (_p: PaseoApi, ids: readonly string[]) =>
+            ({ statuses: new Map(ids.map((id) => [id, "archived" as const])), warnings: [] }),
+        } as never,
+        pendingStore: { load: async () => {}, list: () => [], get: () => undefined } as never,
+        adapters: [],
+        archiveAgent: async () => { throw new Error(SECRET_CLI); },
+      },
+    );
+    const failed = report.results.find((r) => r.status === "failed");
+    expect(failed).toBeTruthy();
+    expectSanitizedText(failed!.error);
+  });
+
+  test("gateway workspace-membership warnings embed a redacted failure, never the raw error", async () => {
+    const gw = createPaseoGateway();
+    const res = await gw.resolveWorkspaceStatuses(
+      { workspaces: { list: async () => { throw new Error(SECRET_CLI); } } } as never,
+      ["ws-1"],
+    );
+    expect(res.warnings.length).toBeGreaterThan(0);
+    expectSanitizedText(res.warnings.join(" "));
+    await gw.dispose();
   });
 });

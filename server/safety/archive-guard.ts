@@ -160,12 +160,15 @@ export interface ArchiveGuardInput {
   gateway: PaseoGateway;
   agentId: string;
   /**
-   * A2-ASC-4: optional batch-prefetched REAL-TIME full agent list (all
-   * statuses, archived included), fetched ONCE by the repair batch before its
-   * loop and passed as the SAME array to every target. After each successful
-   * archive the guard updates this local copy's target `archivedAt`, so later
-   * targets' descendant checks see the fresh archive state. Omitted by the
-   * cross-host reclaimer, which keeps the original per-target live fetch.
+   * Optional REAL-TIME full agent list copy (all statuses, archived included)
+   * supplied by the caller so the guard need not fetch its own. 89-A R3-G1-04:
+   * the repair batch passes a PER-TARGET shallow copy read through the
+   * observation-sequence-gated live-list reader (cache hit when quiescent,
+   * refetch on any mutation so descendants created mid-batch are present),
+   * replacing the former one-time batch-shared array. The guard refreshes the
+   * target's copy entry and every descendant in place and marks the target
+   * `archivedAt` after a successful archive. Omitted by the cross-host
+   * reclaimer, which keeps the original per-target live fetch.
    */
   prefetchedAgents?: PaseoAgentRecord[];
 }

@@ -38,7 +38,7 @@ import {
   type OperationSnapshot,
   type OperationStartRequest,
 } from "../shared/contracts";
-import { errorMessage } from "./adapters/util";
+import { sanitizeDisplayError } from "../shared/sanitize";
 import {
   HARD_DELETE_CONFIRM_ERROR,
   runConsistencyAudit,
@@ -157,7 +157,8 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       snapshot.status = signal.aborted ? "cancelled" : "completed";
     } catch (error) {
       snapshot.status = signal.aborted ? "cancelled" : "failed";
-      snapshot.error = errorMessage(error, "任务执行失败");
+      // 89-A R3-G1-03: the snapshot error is toasted verbatim by the client — redact + cap it.
+      snapshot.error = sanitizeDisplayError(error, "任务执行失败");
     } finally {
       snapshot.finishedAt = now().toISOString();
       snapshot.progress.phase = "finalizing";

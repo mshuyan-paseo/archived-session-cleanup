@@ -169,7 +169,7 @@ export function ArchivedCleanupScreen({
       });
     } catch (error) {
       if (generation !== loadGeneration.current) return;
-      toast.error(error instanceof Error ? error.message : String(error));
+      toast.error(sanitizeErrorForLog(error));
     } finally {
       if (generation === loadGeneration.current && showLoading) setLoading(false);
     }
@@ -220,11 +220,7 @@ export function ArchivedCleanupScreen({
           if (!alive.current) return;
           pollErrors.current += 1;
           if (pollErrors.current >= OPERATION_POLL_MAX_ERRORS) {
-            toast.error(
-              error instanceof Error
-                ? `任务进度查询连续失败，已停止刷新：${error.message}`
-                : "任务进度查询连续失败，已停止刷新；后台任务可能仍在运行，可重进页面查看",
-            );
+            toast.error(`任务进度查询连续失败，已停止刷新：${sanitizeErrorForLog(error)}`);
             applyOperation(null);
           } else {
             schedulePoll(operationId);
@@ -258,7 +254,7 @@ export function ArchivedCleanupScreen({
         hardConfirmPending.current = null;
         preserveRepairResults.current = false;
         if (!alive.current) return;
-        toast.error(error instanceof Error ? error.message : String(error));
+        toast.error(sanitizeErrorForLog(error));
       }
     },
     [startOperation, toast, schedulePoll, applyOperation],
@@ -504,7 +500,7 @@ export function ArchivedCleanupScreen({
         if (updated) applyOperation(updated);
       } catch (error) {
         if (alive.current) {
-          toast.error(error instanceof Error ? error.message : String(error));
+          toast.error(sanitizeErrorForLog(error));
         }
       }
     })();

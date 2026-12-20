@@ -49,3 +49,24 @@ export function errorToMessage(error: unknown): string {
 export function sanitizeErrorForLog(error: unknown, maxLen = 500): string {
   return capText(redactSecretText(errorToMessage(error)), maxLen);
 }
+
+/**
+ * Dispatch 89-A R3-G1-03 (C2 display convergence): sanitized, length-capped error text for a
+ * USER-VISIBLE surface — a cleanup/repair result row, an operation snapshot error, a toast or an
+ * audit/gateway warning rendered by the client. Uses the SAME redaction core as the durable audit
+ * trail (sanitizeAuditError) so a secret-bearing provider CLI stderr can never reach the UI raw,
+ * while a readable diagnostic summary survives. Mirrors the errorMessage selection (an Error's
+ * non-blank message wins, else the fallback) then redacts BEFORE capping.
+ */
+export function sanitizeDisplayError(error: unknown, fallback: string): string {
+  const message = error instanceof Error && error.message.trim() ? error.message : fallback;
+  return capText(redactSecretText(message), 500);
+}
+
+/**
+ * Dispatch 89-A R3-G1-03: redact + cap an already-built display string (e.g. an adapter scan
+ * warning or a batch item error) before it reaches a user-visible warning/result surface.
+ */
+export function sanitizeDisplayText(text: string): string {
+  return capText(redactSecretText(text), 500);
+}

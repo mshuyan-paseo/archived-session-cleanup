@@ -1,5 +1,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 
+import { sanitizeDisplayError } from "../shared/sanitize";
 import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
 import type { LiveListReader } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
@@ -183,9 +184,10 @@ function result(
   };
 }
 
+// 89-A R3-G1-03: result.error / recheck refusal text is user-visible (rendered verbatim by the
+// client), so it converges on the shared redact + cap funnel — never raw provider CLI stderr.
 function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error && error.message.trim()) return error.message;
-  return fallback;
+  return sanitizeDisplayError(error, fallback);
 }
 
 /** Outcome of the CL-F1 pre-delete live re-check. */

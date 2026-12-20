@@ -66,9 +66,8 @@ import {
 } from "@getpaseo/client";
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
 
-import { errorMessage } from "../adapters/util";
 import { sanitizeAuditError } from "../audit/audit-log";
-import { sanitizeErrorForLog } from "../../shared/sanitize";
+import { sanitizeDisplayError, sanitizeErrorForLog } from "../../shared/sanitize";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
@@ -396,7 +395,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       activeWorkspaceIds = await listActiveWorkspaceIds(paseo);
     } catch (error) {
       warnings.push(
-        `workspace list failed: ${errorMessage(error, "unknown error")}; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)`,
+        `workspace list failed: ${sanitizeDisplayError(error, "unknown error")}; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)`,
       );
       for (const id of uniqueIds) statuses.set(id, "unknown");
       return { statuses, warnings };
@@ -424,7 +423,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         // repair for a workspace whose state could not be verified.
         statuses.set(id, "unknown");
         warnings.push(
-          `archived workspace query failed for ${id}: ${errorMessage(error, "unknown error")}; membership unknown (not repairable)`,
+          `archived workspace query failed for ${id}: ${sanitizeDisplayError(error, "unknown error")}; membership unknown (not repairable)`,
         );
       }
     }
