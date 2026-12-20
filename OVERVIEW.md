@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.5（2026-12-20）
 
 - Dispatch 65-A R2-G1-03 (C5): the archive guard now refreshes EVERY descendant in the batch shared copy (BFS, archived included), not just unarchived ones. An archived descendant revived (unarchived by a prompt) and running mid-batch is re-verified live and blocks its ancestor's archive (refresh + judge, fail-closed), closing the residual G1-13 window where the host cascade would otherwise close a revived running child's runtime. Same re-verify-before-irreversible-action pattern as the G1-07 gated pre-delete check.
 - Dispatch 65-A R2-G1-04 (C2): every server AND client error-log exit converges on the single shared redaction + length-cap core (`shared/sanitize.ts`); `sanitizeAuditError` delegates to the same core (audit-trail behavior unchanged). Raw Error objects / unredacted messages no longer reach any console/log call (index.server, archive-guard, gateway resync, reconciler, session-observer, cross-host-reclaim, pending-native-cleanup-store, cleanup-screen). The synced `local-daemon-connection.ts` template already redacts and is untouched.
