@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.10（2026-12-20）
 
 - 派单 102-A F1-01（audit-101-f1 §2.4 建议修复，仅推 dev 不发版）：清理批量 Antigravity CLI 失败回退的陈旧快照共享复核根治——回退分支不再复用分片期快照，改为紧邻逐项删除前重跑同一实时复检（逐目标 `refresh()` + 门控 reader 全量重读，失败 fail-closed），与体检硬删 `deleteAndAudit` 的回退复检对称；同步移除不再消费的分片快照字段。最坏时序对抗回归在真实批量路径（真实 adapter + 沙箱磁盘 + 真实 SQLite 夹具，CLI 仅在共享边界拦截）于批量 CLI 失败执行期注入共享者/解归档/读取失败：旧代码 4 条红 → 修后全绿，对照用例证明不过度拒绝；红基线留证 artifacts/optimize-check-97/fix-102a-asc-ag/red-baseline.txt。REQ-01 新增场景 6 与 5 条绑定。
 - 派单 100-A（audit-98-g1 §2 六项全量先红后绿根治，仅推 dev 不发版）：G1-01 体检硬删真实批量路径执行期实时复检——brain 批执行前逐项 `verifyLiveBeforeHardDelete` 剔除新共享者、每个 CLI 分片调用前逐项复检（分片清空跳过 CLI）、perItem 与 CLI 失败回退 `deleteAndAudit` 紧邻删除前复检；最坏时序对抗回归在真实批量路径（真实 antigravityAdapter + 沙箱磁盘 + mock CLI）于 brain 执行期注入共享者，旧代码误删红 → 修后拒绝并记共享拒绝绿，10 连跑 0 失败；speedup 计数断言按新契约同步（不削弱安全断言）。G1-02 brain 批 fail-closed 抛错改为逐项 failed（脱敏）+ 审计并继续 CLI/perItem 类别。G1-03 新增 `resolveAntigravityRoot`（与 resolveDshRoot 同构优先级 + Windows 大小写不敏感键），替换全部 5 处硬编码根（含横扫发现的 `verifyBrainOrphanBatchSummary`），扫描/探针/brain/jetbox 跟随 `ANTIGRAVITY_HOME`。G1-04 projectless 措辞更新为 0.22.0 opt-in 现状。G1-05 托管 lean 连接 opt-in `projectless_workspaces`，完整性关键本地全量读取（`listLocalAgents`、工作区活跃列表）统一路由同一 opted-in 连接，消除「观察可见、复核/清理不可见」不对称；忠实宿主 compat 替身回归（未 opt-in 收 remove 降级、opt-in 收完整 upsert；projectless 共享保护与归档可清理）；跨主机 hosts.client 上游边界如实注明。G1-06 resync/重连快照两处 onError 包裹（对齐 G1-12）。模板同步（release/release-selftest/check-log-sanitize/local-daemon-connection G1-14 严格限长）；`requirements.paseo` 抬升 `>=0.22.0`，compatibility 测试同步。先红后绿：旧代码 32 条红基线留证 artifacts/optimize-check-97/fix-100a-asc/red-baseline.txt；REQUIREMENTS 新增场景与 22 条绑定。
