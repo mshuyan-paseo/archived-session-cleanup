@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.11（2026-12-21）
 
 - 派单 120-A（0.22.2 自检根治，仅推 dev 不发版）：`G1-ASC-01` 批量 `deleteNativeBatch` 返回后凡 `outcome !== undefined`（已物理完成删除/缺失/不支持）绝不受取消或预算门控中断，必须完成 Paseo 记录清理、settle 与审计（`service.ts` + `reconciler.ts` 双点同修，仅未结算回退项受门控）；`G1-ASC-02` `live-list.ts` 为 `inflight` 绑定发起时刻序列号并防旧 `seqBefore` 晚归倒灌缓存，修复并发 `dsh`/`claude` 清理绕过共享保护；`G1-ASC-03` 新增 `server/env.ts` 统一 Windows 大小写不敏感环境变量读写与合并，修复 `provider-launch.ts`、`command-resolution.ts`、`opencode.ts`、`claude.ts`、`storage.ts`、`run-command.ts`；`G1-ASC-04` `reconciler.ts` 批量收集期与执行期计数分离，慢快照不再饿死首个硬删目标；`G1-ASC-05` SDK 三包（plugin/client/protocol）精确升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；`G1-ASC-06` `cleanup-screen.tsx` 卸载递增 `loadGeneration` 并检查 `alive.current` 消除错位错误 Toast；`G1-MASTER-04` 同步清理已退役 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 死分支。
 
