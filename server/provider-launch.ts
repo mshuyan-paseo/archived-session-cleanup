@@ -59,6 +59,7 @@ import path from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 
 import { isExecutableFile, resolveCommand } from "./command-resolution";
+import { mergePlatformEnv } from "./env";
 
 /** Fail-closed resolution failure; the caller must mark the deletion failed. */
 export class ProviderLaunchResolutionError extends Error {
@@ -230,13 +231,9 @@ function mergeEnvOverlay(
 function buildExecutionEnv(
   baseEnv: NodeJS.ProcessEnv,
   overlay: Record<string, string>,
+  platform: NodeJS.Platform,
 ): NodeJS.ProcessEnv {
-  const merged: NodeJS.ProcessEnv = { ...baseEnv, ...overlay };
-  for (const key of PARENT_SESSION_ENV_VARS) delete merged[key];
-  for (const [key, value] of Object.entries(merged)) {
-    if (value === undefined) delete merged[key];
-  }
-  return merged;
+  return mergePlatformEnv(baseEnv, overlay, PARENT_SESSION_ENV_VARS, platform);
 }
 
 function argvMentionsProgram(argv: readonly string[], program: string): boolean {
@@ -305,7 +302,7 @@ export function createProviderLaunchResolver(
         commands.push({ providerId, command: normalizeCommand(entry.command, providerId) });
       }
     }
-    const env = buildExecutionEnv(baseEnv, overlay);
+    const env = buildExecutionEnv(baseEnv, overlay, platform);
 
     const replaces = commands.filter(
       (candidate): candidate is { providerId: string; command: { mode: "replace"; argv: string[] } } =>

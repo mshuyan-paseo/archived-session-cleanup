@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { resolveCommand } from "../command-resolution";
+import { readEnvValue } from "../env";
 import { assertSafeId } from "../safe-id";
 import { unwrapNativeSessionId } from "./extract";
 import { openReadOnlySqlite } from "./sqlite";
@@ -107,7 +108,10 @@ function probeKey(dependencies: AdapterDependencies): string {
   const command = dependencies.launchResolver
     ? "config:opencode"
     : resolveCommand("opencode", dependencies.env);
-  return `${command}|${dependencies.env?.PATH ?? process.env.PATH ?? ""}`;
+  const pathValue = dependencies.env
+    ? readEnvValue(dependencies.env, "PATH") ?? ""
+    : readEnvValue(process.env, "PATH") ?? "";
+  return `${command}|${pathValue}`;
 }
 
 async function openCodeSupportsStandalone(
@@ -152,7 +156,7 @@ async function pathExists(target: string): Promise<boolean> {
  */
 export function resolveOpenCodeDataRoot(dependencies: AdapterDependencies): string {
   const findXdg = (source: NodeJS.ProcessEnv): string | undefined => {
-    const value = source.XDG_DATA_HOME;
+    const value = readEnvValue(source, "XDG_DATA_HOME");
     return typeof value === "string" && value.trim() ? value.trim() : undefined;
   };
   const { home, env } = dependencies;
@@ -178,7 +182,8 @@ export async function resolveOpenCodeDbCandidates(dependencies: AdapterDependenc
   const env = dependencies.env ?? process.env;
   const dataRoot = resolveOpenCodeDataRoot(dependencies);
   const candidates: string[] = [];
-  const override = typeof env.OPENCODE_DB === "string" ? env.OPENCODE_DB.trim() : "";
+  const rawOverride = readEnvValue(env, "OPENCODE_DB");
+  const override = typeof rawOverride === "string" ? rawOverride.trim() : "";
   if (override && override !== ":memory:") candidates.push(override);
   candidates.push(path.join(dataRoot, "opencode.db"));
   let entries: string[] = [];

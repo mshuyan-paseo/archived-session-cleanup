@@ -1,7 +1,6 @@
 import {
   assertResolutionReady,
   grammarOwnerValidator,
-  readLocalCredentialText,
   resolveLocalDaemonCandidates,
   resolveOwnerIpcAddress as sharedResolveOwnerIpcAddress,
 } from "../local-daemon-connection";
@@ -10,16 +9,17 @@ import {
  * Local daemon discovery for the plugin's single managed gateway connection.
  *
  * Address resolution (owner-IPC-first ordering, multi-listen comma-split,
- * wildcard mapping, local-only filtering, readiness classification) and the
- * credential read live in the shared `server/local-daemon-connection.ts` module
- * (sync-gates template, byte-identical across the five connector plugins). This
- * file is the archived-session-cleanup adapter: it keeps the public contract the
+ * wildcard mapping, local-only filtering, readiness classification) lives in the
+ * shared `server/local-daemon-connection.ts` module (sync-gates template,
+ * byte-identical across the five connector plugins). This file is the
+ * archived-session-cleanup adapter: it keeps the public contract the
  * gateway/transport consume while delegating all parsing to the shared module.
  *
  * Only LOCAL daemon endpoints are ever accepted: loopback TCP, Windows named
  * pipes and absolute Unix sockets. Non-local remote targets are strictly refused.
- * The owner IPC track (#13415) is pre-admitted by the daemon: no local-credential
- * read and no hello credential. The legacy track tolerates a missing credential.
+ * The owner IPC track (#13415) is pre-admitted by the daemon; Paseo 0.22.0+
+ * daemons no longer write a local credential file, so the plugin sends an
+ * auth-free hello on both tracks.
  */
 
 /**
@@ -71,14 +71,4 @@ export function resolveLocalDaemonEndpoint(home: string): LocalDaemonEndpoint {
 /** Legacy string form kept for callers/tests: the dial address of the resolution. */
 export function resolveLocalDaemonAddress(home: string): string {
   return resolveLocalDaemonEndpoint(home).address;
-}
-
-/**
- * The legacy-track credential read (43-char base64url token). Missing/invalid
- * files return null. The guarded read itself lives in the shared module's single
- * credential function; owner IPC never calls this.
- */
-export function readLocalCredentialToken(home: string): string | null {
-  const token = readLocalCredentialText(home, "local-credential");
-  return token && /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
 }

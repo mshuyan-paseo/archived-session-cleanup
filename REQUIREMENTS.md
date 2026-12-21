@@ -17,6 +17,10 @@
   4. 真实浏览器设置页内勾选→批量删除确认框「取消」保留数据→「确认」删除并写审计、列表刷新；重进页面接管的运行中清理任务被取消后，剩余未处理项保持选中并给出「继续清理剩余 N 项」横幅，继续仅重提剩余项（R26 82-B1 根治：OperationSnapshot.agentIds 采纳）。
   5. 体检硬删真实批量路径执行期实时复检（派单 100-A G1-01）：收集期结束后、brain 批量执行期间注入新共享者认领 zero-step 目标 → 该目标在 CLI 分片前被拒（skipped + 共享拒绝文案 + 审计），原生数据保留，仅仍安全目标进入批量 CLI；brain 项在批执行前逐项复检剔除新共享者；CLI 失败逐项回退与 jetbox/perItem 路径紧邻删除前同样复检；分片全部被共享时跳过 CLI 调用。
   6. 清理批量 Antigravity CLI 失败回退删除前实时复检（派单 102-A F1-01）：批量 CLI 失败进入逐项安全回退的瞬间，新活跃共享者认领同一原生 ID → 回退拒绝（provider_shared），原生数据与 Paseo 记录保留；目标在批量窗口内被解归档 → not_archived 拒绝；回退期全量重读失败 → provider_failed fail-closed；复检与分片前复检使用同一新鲜读取机制（逐目标 refresh + 门控 reader，seq 变化强制重拉，静止期缓存命中零额外 RPC）；批量失败但无新共享者时回退仍正常删除（不过度拒绝）。
+  7. 批量 `deleteNativeBatch` 返回后（`G1-ASC-01`），凡 `outcome !== undefined`（已物理完成删除/确认缺失/不支持）的目标不受取消信号或预算到期中断，必须完成 Paseo 记录清理、settle 与审计；仅 `outcome === undefined`（需新发起逐项回退删除的项）受取消/预算门控，且用 `continue` 避免跳过同分片后续已结算项。
+  8. 并发 `inflight` 守卫（`G1-ASC-02`）：`createLiveListReader` 仅在观测健康且 `inflight.seq === guard.getMutationSeq()` 时合并复用在途请求，并防止更旧 `seqBefore` 的晚归请求倒灌缓存。
+  9. Windows 环境变量大小写统一（`G1-ASC-03`）：`server/env.ts` 在 `win32` 下按小写键合并 `overlay` 与剔除 `PARENT_SESSION_ENV_VARS`，并大小写不敏感读取 `PATH`/`APPDATA`/`XDG_DATA_HOME`/`OPENCODE_DB`/`CLAUDE_CONFIG_DIR`/`PASEO_HOME`/`COMSPEC`/`SystemRoot`。
+  10. 卸载防错位 Toast（`G1-ASC-06`）：`cleanup-screen.tsx` 卸载时递增 `loadGeneration` 并于 `try`/`catch`/`finally` 检查 `alive.current`。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
@@ -38,6 +42,18 @@
   - `server/service-batch-fallback-guard.test.ts` :: `F1-01 control: batch failure without a new sharer still falls back and deletes`
   - `server/service-batch-fallback-guard.test.ts` :: `F1-01: a live-list re-read failure during the fallback fails closed and keeps native data`
   - `server/service-batch-fallback-guard.test.ts` :: `F1-01: a target unarchived DURING the batch-CLI failure window is refused by the fallback`
+  - `server/service-batch-fallback-guard.test.ts` :: `G1-ASC-01: abort arriving during deleteNativeBatch still finishes Paseo delete + settle + audit for settled targets, and skips unsettled fallback`
+  - `server/service-batch-fallback-guard.test.ts` :: `G1-ASC-01: budget expiry during deleteNativeBatch still settles already-deleted targets and skips unsettled fallback`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-01: abort arriving during reconciler deleteNativeBatch still settles and audits already-deleted zero-step targets`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-01: budget exhaustion during reconciler deleteNativeBatch still settles already-deleted items and skips unsettled fallback`
+  - `server/live-list.test.ts` :: `G1-ASC-02: mid-flight mutationSeq bump prevents concurrent read() from reusing stale inflight`
+  - `server/live-list.test.ts` :: `G1-ASC-02: late-resolving older fetch (smaller seqBefore) cannot overwrite newer cache`
+  - `server/live-list.test.ts` :: `G1-ASC-02: mid-flight unhealthy observation prevents reusing stale inflight`
+  - `server/service.test.ts` :: `G1-ASC-02: concurrent dsh cleanup refuses target when sharer lands during in-flight full list`
+  - `server/env-windows.test.ts` :: `resolveCommand finds executables using Windows mixed-case Path`
+  - `server/env-windows.test.ts` :: `createProviderLaunchResolver merges overlay PATH case-insensitively and strips mixed-case parent session vars on win32`
+  - `server/env-windows.test.ts` :: `opencode version probe differentiates Windows mixed-case Path values`
+  - `client/cleanup-screen.test.tsx` :: `G1-ASC-06: unmount while list() is in flight suppresses late error toast`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -124,6 +140,7 @@
   4. ANTIGRAVITY_HOME 覆盖根 parity（派单 100-A G1-03）：注入 env 权威 → 注入 home 沙箱不逃逸真实 env → 真实 process.env → homedir 默认；扫描/brain/jetbox/批量预探针全部跟随覆盖根，默认根 fixture 行为不变（与 dsh/claude/opencode 的 *_HOME 镜像同构）。
   5. projectless 一致性（派单 100-A G1-05，宿主 0.22.0 COMPAT 门控）：托管 lean 连接 opt-in projectless_workspaces；完整性关键的全量活跃列表与工作区状态读取统一路由同一 opted-in 连接（createPaseoApi(leanClient)），context.paseo 保留给 hooks/config/hosts/单目标 refresh；未 opt-in 客户端收 remove 降级/过滤、opt-in 收完整 upsert（替身忠实宿主 compat 源码）；projectless 活跃会话进入共享保护（layer-2 残留排除、layer-3 硬删拒绝、清理 provider_shared），归档 projectless 会话可观察并可清理；跨主机 hosts.client 远端读取为宿主控制的上游边界（如实注明，不自建绕行）。
   6. 宿主底线 >=0.22.0（派单 100-A）：0.22.0/0.22.1/1.0.0 可用，0.21.6 及以下拒绝。
+  7. 慢快照不饿死首个批量硬删目标（`G1-ASC-04`）：`reconciler.ts` 将 `hardDeletesStarted` 递增从前置收集循环移至实际发起删除执行边界，确保首个 `brain_orphan` 或 `zero_step` 目标永不饿死。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
@@ -144,6 +161,9 @@
   - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
   - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
   - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.0 requirement`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single brain_orphan still executes the first target`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single zero_step target still executes the first target`
+  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with 1 brain_orphan + 1 zero_step executes the first and budget-skips the second`
 
 ## 非目标与显式取舍
 
@@ -160,4 +180,5 @@
 - `2026-12-20`：派单 89-A 根治 R3-G1-03/04（R3 复查）。R3-G1-03：shared/sanitize.ts 新增 sanitizeDisplayError/sanitizeDisplayText，cleanup.ts/reconciler.ts/operation-manager.ts/gateway.ts 的结果错误与警告及客户端 RPC catch toast 统一经共享脱敏漏斗（REQ-04 新增验收场景 4 与 3 条绑定），含凭据 CLI stderr 不再原样进 UI。R3-G1-04：归档修复批改为逐目标经 liveList.read() 序列门控读取（REQ-02 新增验收场景 3 与 1 条绑定），根治批中新建运行中孙代漏看窄窗口。先红后绿：旧代码 5 条展示脱敏 + 1 条孙代阻断红，修复后全绿，孙代回归 20 连跑 0 失败；既有 prefetch 调用计数断言按新门控契约同步。依据 artifacts/goal-zero/r3-audit-G1.md 与 dispatch-89a-r3-fix-g1.md。
 - `2026-12-20`：派单 93 根治 R4-A-01（R4 复查 A 路立项）。Antigravity 批量 `paseo_failed` 出口（service.ts:471）改经 sanitizeDisplayError；settle()/result() 出口边界结构守卫统一脱敏任何非空 CleanupResult.error；capText 截断标记计入上限使所有漏斗输出严格 ≤maxLen（契约收紧，含审计/日志/展示三面）。REQ-04 新增验收场景 5 与 4 条绑定。先红后绿：旧代码 3 条红（批量出口明文凭据、前缀路径 575>500、cap 512≠500），修复后全绿。依据 artifacts/goal-zero/r4-audit-A.md 与 dispatch-93-asc-r4-a-01.md。
 - `2026-12-20`：派单 100-A 全量先红后绿根治（audit-98-g1 §2 六项 + 模板/底线同步）。G1-01 体检硬删真实批量路径执行期实时复检（brain 批前逐项、CLI 分片前逐项、perItem/回退紧邻删除前；最坏时序对抗：brain 执行期注入共享者，旧代码误删红 → 修后拒绝绿，10 连跑 0 失败）；G1-02 brain 批 fail-closed 逐项 failed + 继续后续类别；G1-03 resolveAntigravityRoot 镜像 ANTIGRAVITY_HOME（含横扫发现的 verifyBrainOrphanBatchSummary 第 5 处根）；G1-04 projectless 措辞更新为 0.22.0 opt-in 现状；G1-05 lean 连接 opt-in + 本地完整性读取统一路由（listLocalAgents/工作区状态），忠实宿主 compat 替身回归；G1-06 resync/重连快照 onError 包裹。底线抬升 >=0.22.0（compatibility 测试同步）。REQ-01 场景 5、REQ-02 场景 4、REQ-03 场景 3、REQ-06 场景 4/5/6 与 22 条新绑定。先红后绿：旧代码 32 条红基线留证 artifacts/optimize-check-97/fix-100a-asc/red-baseline.txt。依据 artifacts/optimize-check-97/audit-98-g1.md 与 dispatch-100a-asc.md。
+- `2026-12-21`：派单 120-A（0.22.2 全量自检根治，仅推 dev 不发版）：先红后绿修复 `G1-ASC-01`（批量硬删后置结算不受 abort/budget 中断，双点同修）、`G1-ASC-02`（`live-list.ts` 并发 `inflight` 序列守卫与防晚归倒灌）、`G1-ASC-03`（新增 `server/env.ts` 修复 Windows 环境变量大小写敏感）、`G1-ASC-04`（`reconciler.ts` 慢快照不饿死首目标）、`G1-ASC-06`（卸载后防错位 Toast）；`G1-ASC-05` SDK 三包升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；同步清理 `G1-MASTER-04` 旧 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 死分支。红基线留证 `artifacts/self-check-0222/fix-120-a/red-baseline.log`。
 - `2026-12-21`：派单 102-A F1-01（audit-101-f1 §2.4 建议修复）根治清理批量 Antigravity CLI 失败回退的陈旧快照共享复核：回退分支不再复用分片期 `candidate.allRecords`，改为紧邻 `cleanupArchivedAgent` 前重跑 `recheckLiveBeforeDelete`（逐目标 refresh + 门控 reader 全量重读，失败 fail-closed），与 reconciler `deleteAndAudit` 的 G1-01 ③ 回退复检对称；同步移除 `agCandidates`/`verified` 不再消费的分片快照字段，杜绝陈旧快照残留。最坏时序对抗回归（真实 antigravityAdapter 批量路径 + 沙箱磁盘 + 真实 node:sqlite 夹具，CLI 仅在 runProviderCommand 边界拦截，批量 CLI 失败执行期注入共享者/解归档/读取失败）：旧代码 4 条红（误删/缺新鲜重读），修复后全绿，对照用例证明不过度拒绝；既有 service/cleanup 套件断言零削弱。REQ-01 新增验收场景 6 与 5 条绑定。红基线留证 artifacts/optimize-check-97/fix-102a-asc-ag/red-baseline.txt。依据 audit-101-f1.md 与 dispatch-102a-asc-ag-tail.md。

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import type { ArchivedAgentRecord } from "../cleanup";
+import { readEnvValue } from "../env";
 import { assertSafeId } from "../safe-id";
 import { unwrapNativeSessionId } from "./extract";
 import type {
@@ -58,7 +59,7 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
     const sessionId = assertSafeId(persistence.sessionId, "Claude session");
     const env = dependencies.env ?? process.env;
     const configDir =
-      env.CLAUDE_CONFIG_DIR ?? path.join(dependencies.home ?? homedir(), ".claude");
+      readEnvValue(env, "CLAUDE_CONFIG_DIR") ?? path.join(dependencies.home ?? homedir(), ".claude");
     const projectsRoot = path.join(configDir, "projects");
 
     let matches: readonly string[];

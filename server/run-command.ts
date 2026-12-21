@@ -4,6 +4,8 @@ import { StringDecoder } from "node:string_decoder";
 
 import { spawnProcess, terminateProcess } from "@getpaseo/plugin/server";
 
+import { readEnvValue } from "./env";
+
 export interface CommandResult {
   stdout: string;
   stderr: string;
@@ -62,8 +64,10 @@ export function buildInvocation(
     return { file: command, args, windowsVerbatimArguments: false };
   }
   const commandLine = [command, ...args].map(quoteForCmd).join(" ");
+  const comspec = readEnvValue(env, "COMSPEC", platform);
+  const systemRoot = readEnvValue(env, "SystemRoot", platform);
   return {
-    file: env.ComSpec || env.COMSPEC || path.win32.join(env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
+    file: comspec || path.win32.join(systemRoot || "C:\\Windows", "System32", "cmd.exe"),
     args: ["/d", "/s", "/v:off", "/c", `"${commandLine}"`],
     windowsVerbatimArguments: true,
   };

@@ -2,7 +2,6 @@ import path from "node:path";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import {
-  readLocalCredentialToken,
   resolveLocalDaemonAddress,
   resolveLocalDaemonEndpoint,
   resolveOwnerIpcAddress,
@@ -38,13 +37,11 @@ vi.mock("node:fs", async (importOriginal) => {
 
 const home = path.resolve("synthetic-paseo-home");
 const pidFile = path.join(home, "paseo.pid");
-const credFile = path.join(home, "local-credential");
 
 beforeEach(() => {
   vi.resetAllMocks();
   harness.files.clear();
   harness.files.set(pidFile, JSON.stringify({ listen: "127.0.0.1:7777" }));
-  harness.files.set(credFile, "x".repeat(43));
 });
 
 describe("resolveLocalDaemonAddress", () => {
@@ -195,22 +192,5 @@ describe("resolveLocalDaemonEndpoint (#13415 dual-track)", () => {
     for (const raw of ["\\\\other\\pipe\\x", "pipe://..", "pipe://a/b", "relative.sock", "/tmp/../x", "127.0.0.1:6767", ""]) {
       expect(resolveOwnerIpcAddress(raw)).toBeNull();
     }
-  });
-});
-
-describe("readLocalCredentialToken", () => {
-  test("returns a well-formed 43-char token", () => {
-    expect(readLocalCredentialToken(home)).toBe("x".repeat(43));
-  });
-
-  test("returns null when the credential is missing or malformed", () => {
-    harness.files.delete(credFile);
-    expect(readLocalCredentialToken(home)).toBeNull();
-
-    harness.files.set(credFile, "too-short");
-    expect(readLocalCredentialToken(home)).toBeNull();
-
-    harness.files.set(credFile, `${"x".repeat(42)}!`);
-    expect(readLocalCredentialToken(home)).toBeNull();
   });
 });

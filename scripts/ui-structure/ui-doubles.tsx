@@ -162,6 +162,8 @@ export const StreamedText = "StreamedText";
 export const Shortcut = "Shortcut";
 export const ExternalLink = "ExternalLink";
 export const SidebarRow = "SidebarRow";
+// Added by @getpaseo/plugin 0.22.2: sidebar footer icon action (opaque marker like SidebarRow/SidebarSeparator).
+export const SidebarFooterIcon = "SidebarFooterIcon";
 export const SidebarSeparator = "SidebarSeparator";
 export const WorkspaceRowBadge = "WorkspaceRowBadge";
 export const ComposerPill = "ComposerPill";

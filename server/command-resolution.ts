@@ -1,6 +1,8 @@
 import { statSync } from "node:fs";
 import path from "node:path";
 
+import { readEnvValue } from "./env";
+
 /**
  * CL-F13: an executable candidate must be a REGULAR FILE — a same-named
  * directory (or any special file) can never be spawned and must not satisfy
@@ -25,9 +27,11 @@ export function resolveCommand(
     return command;
   }
 
+  const pathValue = readEnvValue(env, "PATH", platform) ?? "";
+  const appDataValue = readEnvValue(env, "APPDATA", platform);
   const directories = [
-    ...(env.PATH ?? "").split(platformPath.delimiter).filter(Boolean),
-    ...(env.APPDATA ? [platformPath.join(env.APPDATA, "npm")] : []),
+    ...pathValue.split(platformPath.delimiter).filter(Boolean),
+    ...(appDataValue ? [platformPath.join(appDataValue, "npm")] : []),
   ];
   const extensions = platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
 

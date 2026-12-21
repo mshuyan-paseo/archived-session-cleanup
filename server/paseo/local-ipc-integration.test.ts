@@ -185,14 +185,13 @@ describe("B: legacy loopback without ownerEndpoint and without local-credential"
     }
   }, 20_000);
 
-  test("a valid legacy credential is still sent on the loopback track", async () => {
+  test("a stale credential file on disk is never read or sent on the loopback track either", async () => {
     const legacy = await startDaemon("tcp");
-    const token = "y".repeat(43);
-    const home = await makeHome({ listen: legacy.address }, token);
+    const home = await makeHome({ listen: legacy.address }, "y".repeat(43));
     const gateway = createPaseoGateway({ paseoHome: home });
     try {
       await gateway.deleteAgent(SAFE_ID);
-      expect(legacy.hellos[0]!.auth).toEqual({ kind: "localCredential", token });
+      expect(legacy.hellos[0]!.auth).toBeUndefined();
     } finally {
       await gateway.dispose();
     }

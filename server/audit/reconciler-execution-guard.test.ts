@@ -453,3 +453,134 @@ describe("G1-02: a fail-closed brain batch refusal settles per-item and continue
     await expect(stat(path.join(agyBase(), "brain", b1))).resolves.toBeDefined();
   });
 });
+
+describe("G1-ASC-01: reconciler batch post-delete settle is never aborted", () => {
+  test("G1-ASC-01: abort arriving during reconciler deleteNativeBatch still settles and audits already-deleted zero-step targets", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    const controller = new AbortController();
+    const batchSpy = vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockImplementationOnce(async () => {
+      await deleteFromStore([z1]);
+      controller.abort();
+      // z1 physically deleted; z2 unsettled (must NOT start a new fallback delete after abort).
+      return new Map<string, "deleted" | "missing" | "unsupported">([[z1, "deleted"]]);
+    });
+    const calls = stubCli();
+
+    try {
+      const report = await runConsistencyRepair(
+        { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [z1, z2] },
+        { ...deps, signal: controller.signal, liveListGuard: guard },
+      );
+
+      expect(batchSpy).toHaveBeenCalledTimes(1);
+      const byId = new Map(report.results.map((result) => [result.targetId, result]));
+      expect(byId.get(z1)).toMatchObject({ status: "repaired" });
+      expect(appendAudit).toHaveBeenCalledWith(expect.objectContaining({ targetId: z1, status: "deleted" }));
+      expect(byId.get(z2)).toBeUndefined();
+      expect(calls).toHaveLength(0);
+      await expect(stat(path.join(agyBase(), "conversations", `${z2}.db`))).resolves.toBeDefined();
+    } finally {
+      batchSpy.mockRestore();
+    }
+  });
+
+  test("G1-ASC-01: budget exhaustion during reconciler deleteNativeBatch still settles already-deleted items and skips unsettled fallback", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    let clock = 0;
+    const batchSpy = vi.spyOn(antigravityAdapter, "deleteNativeBatch").mockImplementationOnce(async () => {
+      await deleteFromStore([z1]);
+      clock = 25_000;
+      return new Map<string, "deleted" | "missing" | "unsupported">([[z1, "deleted"]]);
+    });
+    const calls = stubCli();
+
+    try {
+      const report = await runConsistencyRepair(
+        { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [z1, z2] },
+        { ...deps, now: () => new Date(clock), repairBudgetMs: 20_000, liveListGuard: guard },
+      );
+
+      const byId = new Map(report.results.map((result) => [result.targetId, result]));
+      expect(byId.get(z1)).toMatchObject({ status: "repaired" });
+      expect(appendAudit).toHaveBeenCalledWith(expect.objectContaining({ targetId: z1, status: "deleted" }));
+      expect(byId.get(z2)).toMatchObject({ status: "skipped", error: expect.stringContaining("budget exhausted") });
+      expect(calls).toHaveLength(0);
+      await expect(stat(path.join(agyBase(), "conversations", `${z2}.db`))).resolves.toBeDefined();
+    } finally {
+      batchSpy.mockRestore();
+    }
+  });
+});
+
+describe("G1-ASC-04: slow scan never starves the first batch hard-delete target", () => {
+  test("G1-ASC-04: slow snapshot with a single brain_orphan still executes the first target", async () => {
+    const b1 = uuid(1);
+    await makeSummaryDb([]);
+    const dir = await makeBrainDir(b1);
+    let clock = 0;
+    (gateway.listLocalAgents as Mock).mockImplementationOnce(async () => {
+      clock = 25_000; // snapshot alone consumes the entire 20s sync budget
+      return [];
+    });
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [b1] },
+      { ...deps, now: () => new Date(clock), repairBudgetMs: 20_000, liveListGuard: guard },
+    );
+
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: b1, status: "repaired" });
+    await expect(stat(dir)).rejects.toThrow();
+  });
+
+  test("G1-ASC-04: slow snapshot with a single zero_step target still executes the first target", async () => {
+    const z1 = uuid(1);
+    await makeSummaryDb([[z1, 0]]);
+    await makeConversationFile(z1);
+    const calls = stubCli();
+    let clock = 0;
+    (gateway.listLocalAgents as Mock).mockImplementationOnce(async () => {
+      clock = 25_000;
+      return [];
+    });
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [z1] },
+      { ...deps, now: () => new Date(clock), repairBudgetMs: 20_000, liveListGuard: guard },
+    );
+
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ targetId: z1, status: "repaired" });
+    expect(calls).toHaveLength(1);
+  });
+
+  test("G1-ASC-04: slow snapshot with 1 brain_orphan + 1 zero_step executes the first and budget-skips the second", async () => {
+    const [b1, z1] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0]]);
+    await makeConversationFile(z1);
+    const dir = await makeBrainDir(b1);
+    const calls = stubCli();
+    let clock = 0;
+    (gateway.listLocalAgents as Mock).mockImplementationOnce(async () => {
+      clock = 25_000;
+      return [];
+    });
+
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [b1, z1] },
+      { ...deps, now: () => new Date(clock), repairBudgetMs: 20_000, liveListGuard: guard },
+    );
+
+    const byId = new Map(report.results.map((result) => [result.targetId, result]));
+    expect(byId.get(b1)).toMatchObject({ status: "repaired" });
+    expect(byId.get(z1)).toMatchObject({ status: "skipped", error: expect.stringContaining("budget exhausted") });
+    await expect(stat(dir)).rejects.toThrow();
+    expect(calls).toHaveLength(0);
+  });
+});

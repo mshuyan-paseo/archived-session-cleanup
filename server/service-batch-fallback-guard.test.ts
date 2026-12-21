@@ -370,3 +370,83 @@ describe("Dispatch 102-A F1-01: batch-CLI failure fallback re-verifies live befo
     expect(liveAgents.some((agent) => agent.id === "ag-0")).toBe(true);
   });
 });
+
+describe("G1-ASC-01: batch post-delete settle is never aborted or budget-skipped", () => {
+  test("G1-ASC-01: abort arriving during deleteNativeBatch still finishes Paseo delete + settle + audit for settled targets, and skips unsettled fallback", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    liveAgents = [agRecord("ag-0", z1), agRecord("ag-1", z2)];
+    const controller = new AbortController();
+    // Simulate real batch execution physically deleting z1, aborting mid-flight,
+    // and leaving z2 unsettled (would require a new per-item fallback delete).
+    batchSpy.mockImplementationOnce(async () => {
+      await deleteFromStore([z1]);
+      controller.abort();
+      return new Map<string, "deleted" | "missing" | "unsupported">([[z1, "deleted"]]);
+    });
+
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      env: { ANTIGRAVITY_HOME: root },
+      signal: controller.signal,
+      onResult: (result) => {
+        settled.push(result);
+      },
+    });
+
+    // z1 was already physically deleted: MUST delete Paseo record, settle and audit.
+    expect(gateway.deleteAgent).toHaveBeenCalledWith("ag-0");
+    expect(outcome.results.find((r) => r.agentId === "ag-0")).toMatchObject({
+      status: "deleted",
+      providerDeleted: true,
+      paseoDeleted: true,
+      nativeSessionId: z1,
+    });
+    expect(settled.find((r) => r.agentId === "ag-0")).toMatchObject({ status: "deleted", nativeSessionId: z1 });
+    expect(outcome.remainingIds).not.toContain("ag-0");
+    // z2 was NOT deleted by the batch: abort MUST skip its fallback and report it remaining.
+    expect(outcome.remainingIds).toContain("ag-1");
+    expect(outcome.results.find((r) => r.agentId === "ag-1")).toBeUndefined();
+    expect(gateway.deleteAgent).not.toHaveBeenCalledWith("ag-1");
+    await expect(stat(path.join(root, "conversations", `${z2}.db`))).resolves.toBeDefined();
+  });
+
+  test("G1-ASC-01: budget expiry during deleteNativeBatch still settles already-deleted targets and skips unsettled fallback", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    liveAgents = [
+      agRecord("ag-0", z1),
+      agRecord("ag-1", z2),
+      agRecord("non-existent-head", uuid(9), { archivedAt: null }),
+    ];
+    let clock = 0;
+    batchSpy.mockImplementationOnce(async () => {
+      await deleteFromStore([z1]);
+      clock = 25_000; // synchronous budget expired during the batch CLI call (processed > 0)
+      return new Map<string, "deleted" | "missing" | "unsupported">([[z1, "deleted"]]);
+    });
+
+    const outcome = await cleanupArchivedSessions(["non-existent-head", "ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      env: { ANTIGRAVITY_HOME: root },
+      now: () => clock,
+      budgetMs: 20_000,
+      onResult: (result) => {
+        settled.push(result);
+      },
+    });
+
+    expect(gateway.deleteAgent).toHaveBeenCalledWith("ag-0");
+    expect(outcome.results.find((r) => r.agentId === "ag-0")).toMatchObject({ status: "deleted", nativeSessionId: z1 });
+    expect(settled.find((r) => r.agentId === "ag-0")).toMatchObject({ status: "deleted", nativeSessionId: z1 });
+    expect(outcome.remainingIds).not.toContain("ag-0");
+    expect(outcome.remainingIds).toContain("ag-1");
+    expect(gateway.deleteAgent).not.toHaveBeenCalledWith("ag-1");
+  });
+});

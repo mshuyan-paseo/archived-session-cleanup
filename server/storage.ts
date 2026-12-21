@@ -1,6 +1,8 @@
 import { homedir } from "node:os";
 import path from "node:path";
 
+import { readEnvValue } from "./env";
+
 /**
  * Paseo home resolution — the ONLY storage helper left in this module.
  *
@@ -18,5 +20,5 @@ import path from "node:path";
  */
 
 export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.PASEO_HOME?.trim() || path.join(homedir(), ".paseo");
+  return readEnvValue(env, "PASEO_HOME")?.trim() || path.join(homedir(), ".paseo");
 }

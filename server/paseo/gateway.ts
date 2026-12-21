@@ -33,15 +33,13 @@
  *    (the host only grants it archiveWarnings), which is exactly why the
  *    integrity-critical local reads above must use the opted-in connection.
  *    Since v0.6.3 (#13415) the managed connection prefers the
- *    daemon's private `ownerEndpoint` IPC (owner pre-admission: no
- *    local-credential read, no hello credential) and re-resolves `paseo.pid`
- *    on every connect/reconnect attempt via a custom public transportFactory,
- *    so a Windows daemon restart's new random pipe name is always picked up;
- *    a stale ownerEndpoint falls back once to the validated local listen.
- *    Since the 0.22.0 pin migration (dispatch 34-S5) the legacy-track
- *    credential is the SDK's STATIC `legacyLocalCredential` string, read once
- *    per client creation; a failed connect releases the client so the next
- *    attempt re-reads paseo.pid and the credential file.
+ *    daemon's private `ownerEndpoint` IPC (owner pre-admission: no hello
+ *    credential) and re-resolves `paseo.pid` on every connect/reconnect attempt
+ *    via a custom public transportFactory, so a Windows daemon restart's new
+ *    random pipe name is always picked up; a stale ownerEndpoint falls back
+ *    once to the validated local listen. Paseo 0.22.0+ daemons no longer write a
+ *    local credential file, so the plugin never reads one and connects with an
+ *    auth-free hello on both tracks.
  *    `DaemonClientCore` exposes the same public surface as
  *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
  *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
@@ -84,7 +82,7 @@ import { sanitizeDisplayError, sanitizeErrorForLog } from "../../shared/sanitize
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { resolvePaseoHome } from "../storage";
-import { readLocalCredentialToken, resolveLocalDaemonEndpoint } from "./local-daemon";
+import { resolveLocalDaemonEndpoint } from "./local-daemon";
 import {
   createLocalDaemonTransportFactory,
   type LocalDaemonTransportFactory,
@@ -197,17 +195,6 @@ export interface GatewayObservationCallbacks {
 export interface GatewayClientConfig {
   clientId: string;
   clientType: "cli";
-  /**
-   * Legacy-track STATIC credential (#13415, 0.22.0 SDK contract): read ONCE at
-   * client creation and only while the resolution is the loopback TCP track —
-   * owner IPC is pre-admitted, so the credential file is never read and the
-   * hello carries no auth on that track. A missing/invalid file yields no field
-   * (tolerant read), never an exception. 0.22.0 daemons no longer write the
-   * file, so the passwordless TCP hello simply omits auth (`unprotected`
-   * admission). A rotated credential is picked up by client recreation after a
-   * failed connect, not per retry (static-string limitation).
-   */
-  legacyLocalCredential?: string;
   connectTimeoutMs: number;
   reconnect: { enabled: boolean };
   suppressSendErrors: boolean;
@@ -311,18 +298,12 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     if (!connectPromise) {
       if (!client) {
         const endpoint = resolveLocalDaemonEndpoint(paseoHome);
-        // 0.22.0 SDK contract: the legacy credential is a STATIC string read
-        // once per client creation. Owner IPC is pre-admitted — never read or
-        // attach a credential on that track. On the TCP track a missing/invalid
-        // file (0.22.0 daemons no longer write it) simply omits the field and
-        // the passwordless hello is admitted as `unprotected`.
-        const legacyLocalCredential = endpoint.isOwnerIpc
-          ? undefined
-          : readLocalCredentialToken(paseoHome) ?? undefined;
+        // Paseo 0.22.0+ daemons no longer write a local credential file, and
+        // owner IPC is pre-admitted. Connect with an auth-free hello on both
+        // tracks without touching any credential path on disk.
         client = clientFactory(endpoint.address, {
           clientId: "archived-session-cleanup-gateway",
           clientType: "cli",
-          ...(legacyLocalCredential ? { legacyLocalCredential } : {}),
           connectTimeoutMs: 5_000,
           reconnect: { enabled: true },
           suppressSendErrors: true,
@@ -340,9 +321,8 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         .catch((error) => {
           // Connect failed: release the stale instance so the NEXT attempt
           // re-runs resolveLocalDaemonEndpoint / clientFactory and picks up an
-          // updated paseo.pid / local-credential (daemon restart may change
-          // the port, the random owner pipe name or the credential). Never
-          // stay stuck on a failed instance.
+          // updated paseo.pid (daemon restart may change the port or the random
+          // owner pipe name). Never stay stuck on a failed instance.
           if (client === instance) client = null;
           void instance.close().catch(() => {});
           throw error;

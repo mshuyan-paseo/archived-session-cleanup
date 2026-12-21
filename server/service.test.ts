@@ -982,11 +982,17 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
       gateway,
       signal: controller.signal,
     });
-    // The abort lands during the batch phase; the inner settle loop stops, so
-    // every never-filled slot is reported in remainingIds (input order).
+    // G1-ASC-01: abort landed during deleteNativeBatch, after ag-0 was already
+    // physically deleted; ag-0 MUST finish Paseo deletion and settle, while the
+    // unsettled ag-1 / ag-2 stay in remainingIds (input order) without starting
+    // new fallback deletes.
     expect(outcome.truncated).toBe(true);
-    expect(outcome.remainingIds).toEqual(["ag-0", "ag-1", "ag-2"]);
-    expect(outcome.results).toEqual([]);
+    expect(outcome.results.map((r) => r.agentId)).toEqual(["ag-0"]);
+    expect(outcome.results[0]).toMatchObject({ status: "deleted", providerDeleted: true, paseoDeleted: true });
+    expect(gateway.deleteAgent).toHaveBeenCalledWith("ag-0");
+    expect(gateway.deleteAgent).not.toHaveBeenCalledWith("ag-1");
+    expect(gateway.deleteAgent).not.toHaveBeenCalledWith("ag-2");
+    expect(outcome.remainingIds).toEqual(["ag-1", "ag-2"]);
   });
 
   test("Fix-ASC-Polish §1: 同步预算截断批量切片时未执行 agCandidates 不丢 remainingIds", async () => {
@@ -1288,5 +1294,67 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     expect(batch).not.toHaveBeenCalled();
     expect(gw.deleteAgent).not.toHaveBeenCalled();
     expect(outcome.results[0]!.status).toBe("not_archived");
+  });
+
+  test("G1-ASC-02: concurrent dsh cleanup refuses target when sharer lands during in-flight full list", async () => {
+    records = [fileRecord("dsh-1", "dsh", UUIDS[0]!), fileRecord("dsh-2", "dsh", UUIDS[1]!)];
+    let seq = 1;
+    const guard = { getMutationSeq: () => seq, isHealthy: () => true };
+    const refreshesById = new Map<string, number>();
+    let listCalls = 0;
+    const list = vi.fn(async () => {
+      listCalls += 1;
+      // Call 1: batch-head snapshot; Call 2: dsh-1 dispatch recheck (populates seq=1 cache).
+      if (listCalls === 3) {
+        // Task 1 (dsh-1 spawn recheck, seq=2) stays in flight long enough for
+        // Task 2 (dsh-2 spawn recheck, seq=3) to enter reader.read() concurrently.
+        const staleSnapshot = records.filter((r) => r.id !== "live-sharer");
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return staleSnapshot;
+      }
+      return [...records];
+    });
+    const gw = {
+      listAgents: list,
+      listLocalAgents: list,
+      refreshAgent: vi.fn(async (_paseo: unknown, id: string) => {
+        const count = (refreshesById.get(id) ?? 0) + 1;
+        refreshesById.set(id, count);
+        if (id === "dsh-1" && count === 2) {
+          // Task 1 spawn recheck: force a fresh fetch (call 3, seq=2) that stalls.
+          seq = 2;
+        }
+        if (id === "dsh-2" && count === 2) {
+          // Wait until Task 1's seq=2 fetch is confirmed in flight.
+          for (let i = 0; i < 40 && listCalls < 3; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+          // A live sharer claims dsh-2's native session while call 3 is in flight.
+          records.push(record("live-sharer", {
+            provider: "dsh",
+            persistence: { provider: "dsh", sessionId: UUIDS[1]! },
+            archivedAt: null,
+          }));
+          seq = 3;
+        }
+        return records.find((r) => r.id === id) ?? null;
+      }),
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const del = vi.fn(async () => "deleted" as const);
+    const outcome = await cleanupArchivedSessions(["dsh-1", "dsh-2"], {
+      paseo: refPaseo,
+      gateway: gw,
+      liveListGuard: guard,
+      deleteProviderSession: del,
+    });
+    expect(list).toHaveBeenCalledTimes(4);
+    const byId = new Map(outcome.results.map((result) => [result.agentId, result]));
+    expect(byId.get("dsh-2")?.status).toBe("provider_shared");
+    expect(del).not.toHaveBeenCalledWith(expect.objectContaining({ id: "dsh-2" }));
   });
 });

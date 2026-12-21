@@ -52,6 +52,7 @@ const harness = vi.hoisted(() => {
     }>;
     listCalls: number;
     listOptions: { filter?: Record<string, unknown> } | null;
+    listOverride: null | (() => Promise<{ items: Array<{ agentId: string; provider: string; title: string | null; cwd: string; archivedAt: string }> }>);
     emitUpdate: ((message: unknown) => void) | null;
     emitSnapshot: ((snapshot: unknown) => void) | null;
     auditWarnings: string[];
@@ -62,6 +63,7 @@ const harness = vi.hoisted(() => {
     items: [],
     listCalls: 0,
     listOptions: null,
+    listOverride: null as null | (() => Promise<{ items: typeof state.items }>),
     emitUpdate: null,
     emitSnapshot: null,
     auditWarnings: [],
@@ -71,6 +73,7 @@ const harness = vi.hoisted(() => {
   };
   const listRpc = async () => {
     state.listCalls += 1;
+    if (state.listOverride) return state.listOverride();
     return { items: state.items };
   };
   const toastShow = vi.fn();
@@ -270,6 +273,7 @@ beforeEach(() => {
   harness.state.items = [];
   harness.state.listCalls = 0;
   harness.state.listOptions = null;
+  harness.state.listOverride = null;
   harness.state.emitUpdate = null;
   harness.state.emitSnapshot = null;
   harness.state.auditWarnings = [];
@@ -1191,5 +1195,23 @@ test("G1-14: unmount before the agent-list RPC resolves releases the late subscr
   } finally {
     harness.paseo.agents.list = originalList;
     releaseSpy.mockRestore();
+  }
+});
+
+test("G1-ASC-06: unmount while list() is in flight suppresses late error toast", async () => {
+  let rejectList!: (error: Error) => void;
+  harness.state.listOverride = () =>
+    new Promise((_, reject) => {
+      rejectList = reject;
+    });
+  try {
+    const renderer = await renderScreen();
+    await act(async () => renderer.unmount());
+    await act(async () => {
+      rejectList(new Error("late unmount error"));
+    });
+    expect(harness.toastError).not.toHaveBeenCalled();
+  } finally {
+    harness.state.listOverride = null;
   }
 });

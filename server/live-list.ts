@@ -51,8 +51,9 @@ export function createLiveListReader(
   guard?: LiveListGuard,
   now: () => number = () => Date.now(),
 ): LiveListReader {
-  let cache: { agents: PaseoAgentRecord[]; seq: number; fetchedAt: number } | null = null;
-  let inflight: Promise<PaseoAgentRecord[]> | null = null;
+  let cache: { agents: PaseoAgentRecord[]; seq: number; fetchId: number; fetchedAt: number } | null = null;
+  let inflight: { promise: Promise<PaseoAgentRecord[]>; seq: number } | null = null;
+  let nextFetchId = 0;
 
   const reusable = (): boolean =>
     guard !== undefined &&
@@ -61,28 +62,47 @@ export function createLiveListReader(
     guard.getMutationSeq() === cache.seq &&
     now() - cache.fetchedAt < (guard.maxAgeMs ?? DEFAULT_LIVE_LIST_MAX_AGE_MS);
 
-  async function fetchFresh(): Promise<PaseoAgentRecord[]> {
-    // Capture the sequence BEFORE the fetch: a mutation landing during the
-    // fetch bumps the live sequence past the cached one, so the NEXT read
-    // refetches instead of trusting a list that predates the mutation.
-    const seqBefore = guard?.getMutationSeq() ?? 0;
+  async function fetchFresh(seqBefore: number, fetchId: number): Promise<PaseoAgentRecord[]> {
     // G1-05: the local full list rides the opted-in managed connection so
     // projectless sharers are visible to every pre-delete re-check.
     const agents = await gateway.listLocalAgents();
-    cache = { agents: [...agents], seq: seqBefore, fetchedAt: now() };
-    return cache.agents;
+    // G1-ASC-02: never let a late-resolving older fetch (smaller seqBefore or
+    // earlier fetchId at the same seq) overwrite a newer cache snapshot.
+    if (
+      guard !== undefined &&
+      (cache === null ||
+        seqBefore > cache.seq ||
+        (seqBefore === cache.seq && fetchId > cache.fetchId))
+    ) {
+      cache = { agents: [...agents], seq: seqBefore, fetchId, fetchedAt: now() };
+    }
+    return [...agents];
   }
 
   return {
     read() {
       if (reusable()) return Promise.resolve(cache!.agents);
-      // In-flight merge: concurrent callers share one paginated fetch.
-      if (!inflight) {
-        inflight = fetchFresh().finally(() => {
-          inflight = null;
-        });
+      const canMerge = guard !== undefined && guard.isHealthy();
+      const seqNow = guard?.getMutationSeq() ?? 0;
+      // G1-ASC-02: merge concurrent callers ONLY while observation is healthy
+      // and the mutation sequence matches the in-flight request's start seq.
+      if (canMerge && inflight !== null && inflight.seq === seqNow) {
+        return inflight.promise;
       }
-      return inflight;
+      const fetchId = ++nextFetchId;
+      const entry: { seq: number; promise: Promise<PaseoAgentRecord[]> } = {
+        seq: seqNow,
+        promise: undefined as unknown as Promise<PaseoAgentRecord[]>,
+      };
+      entry.promise = fetchFresh(seqNow, fetchId).finally(() => {
+        if (inflight === entry) inflight = null;
+      });
+      if (canMerge) {
+        inflight = entry;
+      } else {
+        inflight = null;
+      }
+      return entry.promise;
     },
     forget(agentId) {
       if (cache) {

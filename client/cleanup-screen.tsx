@@ -161,17 +161,17 @@ export function ArchivedCleanupScreen({
     if (showLoading) setLoading(true);
     try {
       const response = await list({});
-      if (generation !== loadGeneration.current) return;
+      if (!alive.current || generation !== loadGeneration.current) return;
       setItems(response.items);
       setSelected((current) => {
         const available = new Set(response.items.map((item) => item.agentId));
         return new Set([...current].filter((id) => available.has(id)));
       });
     } catch (error) {
-      if (generation !== loadGeneration.current) return;
+      if (!alive.current || generation !== loadGeneration.current) return;
       toast.error(sanitizeErrorForLog(error));
     } finally {
-      if (generation === loadGeneration.current && showLoading) setLoading(false);
+      if (alive.current && generation === loadGeneration.current && showLoading) setLoading(false);
     }
   }, [list, toast]);
 
@@ -278,6 +278,7 @@ export function ArchivedCleanupScreen({
     })();
     return () => {
       alive.current = false;
+      loadGeneration.current += 1;
       if (pollTimer.current) {
         clearTimeout(pollTimer.current);
         pollTimer.current = null;

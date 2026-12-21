@@ -954,6 +954,19 @@ export async function runConsistencyRepair(
         const brainIds: string[] = [];
         const brainItems: EphemeralOrphanItem[] = [];
         const perItem: Array<{ item: EphemeralOrphanItem; adapter: ProviderLifecycleAdapter }> = [];
+        // G1-ASC-04: count queued targets separately during collection so a
+        // slow scan never flips hardDeletesStarted > 0 before the first real
+        // delete attempt runs (first target never starved).
+        let hardDeletesQueued = 0;
+        const collectionGate = (): string | null => {
+          if (hardDeletesStarted + hardDeletesQueued >= hardDeleteBatchLimit) {
+            return `Repair batch limit of ${hardDeleteBatchLimit} targets reached; rerun the repair to continue`;
+          }
+          if (hardDeletesStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
+            return REPAIR_BUDGET_EXHAUSTED;
+          }
+          return null;
+        };
         for (const item of report.ephemeralOrphans) {
           if (signal?.aborted) break;
           const action = `删除临时空壳孤儿（${item.reason}）`;
@@ -970,7 +983,7 @@ export async function runConsistencyRepair(
             pushWithProgress(category, item.nativeSessionId, action, "skipped", "Provider deletion unsupported");
             continue;
           }
-          const gate = hardDeleteGate();
+          const gate = collectionGate();
           if (gate) {
             pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
             continue;
@@ -985,7 +998,7 @@ export async function runConsistencyRepair(
             await auditItem(item, guard.status, guard.error);
             continue;
           }
-          hardDeletesStarted += 1;
+          hardDeletesQueued += 1;
           // Fix-ASC-Polish §2: the directly-imported deleteBrainOrphanBatch hits
           // the REAL disk, so it is only used when the resolved adapter IS the
           // real antigravityAdapter. A mock getAdapter routes brain orphans to
@@ -1028,6 +1041,7 @@ export async function runConsistencyRepair(
               safeBrainItems.push(item);
             }
             if (safeBrainItems.length > 0 && !signal?.aborted) {
+              hardDeletesStarted += safeBrainItems.length;
               const brainById = new Map(safeBrainItems.map((item) => [item.nativeSessionId, item]));
               const settledBrainIds = new Set<string>();
               // G1-02: a fail-closed batch refusal (locked/unreadable store, a
@@ -1102,6 +1116,7 @@ export async function runConsistencyRepair(
             safeItems.push(item);
           }
           if (safeTargets.length === 0 || signal?.aborted) continue;
+          hardDeletesStarted += safeTargets.length;
           let outcomes = new Map<string, "deleted" | "missing" | "unsupported">();
           try {
             outcomes = await batchAdapter!.deleteNativeBatch!(safeTargets, adapterDeps);
@@ -1109,14 +1124,24 @@ export async function runConsistencyRepair(
             outcomes = new Map();
           }
           for (const item of safeItems) {
-            if (signal?.aborted) break;
             const outcome = outcomes.get(item.nativeSessionId);
-            if (outcome === undefined) {
-              const adapter = getAdapter(item.provider);
-              if (adapter) await deleteAndAudit(item, adapter);
-            } else {
+            if (outcome !== undefined) {
+              // G1-ASC-01: targets already settled by deleteNativeBatch MUST
+              // finish settle + audit even if abort or budget expiry landed
+              // during the batch CLI call.
               await settleNativeOutcome(item, outcome);
+              continue;
             }
+            // Only unsettled items that would start a new fallback delete are
+            // gated by abort / budget. Use `continue` so later settled items
+            // in the same slice still finish.
+            if (signal?.aborted) continue;
+            if (budgetExhausted()) {
+              skipBudget([item]);
+              continue;
+            }
+            const adapter = getAdapter(item.provider);
+            if (adapter) await deleteAndAudit(item, adapter);
           }
         }
         // jetbox + non-antigravity confirmed targets: proven per-item path.
@@ -1127,6 +1152,7 @@ export async function runConsistencyRepair(
             break;
           }
           const { item, adapter } = perItem[index]!;
+          hardDeletesStarted += 1;
           await deleteAndAudit(item, adapter);
         }
       } else {

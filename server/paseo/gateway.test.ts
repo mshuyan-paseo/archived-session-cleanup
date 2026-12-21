@@ -61,7 +61,6 @@ let home: string;
 beforeEach(async () => {
   home = await mkdtemp(path.join(tmpdir(), "paseo-gateway-test-"));
   await writeFile(path.join(home, "paseo.pid"), JSON.stringify({ listen: "127.0.0.1:7777" }), "utf8");
-  await writeFile(path.join(home, "local-credential"), "x".repeat(43), "utf8");
 });
 
 afterEach(async () => {
@@ -288,7 +287,7 @@ describe("managed local connection", () => {
       reconnect: { enabled: true },
       suppressSendErrors: true,
     });
-    expect(config.legacyLocalCredential).toBe("x".repeat(43));
+    expect("legacyLocalCredential" in config).toBe(false);
     expect(daemon.connect).toHaveBeenCalledTimes(1);
     expect(daemon.deleteAgent).toHaveBeenCalledWith("agent-1");
     await gateway.dispose();

@@ -459,70 +459,78 @@ export async function cleanupArchivedSessions(
     } catch {
       batchMap = new Map();
     }
+    let batchSettled = 0;
     for (const candidate of verified) {
-      // Fix-ASC-Polish §1: the per-candidate settle/fallback loop honors the
-      // same cancellation / budget gate; unprocessed candidates stay null.
-      if (dependencies.signal?.aborted) break;
-      if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
       const nativeId = extractNativeSessionId(candidate.record);
       const outcome = nativeId !== null ? batchMap.get(nativeId) : undefined;
-      if (outcome === "deleted" || outcome === "missing") {
-        // Native delete confirmed: bounded-concurrency Paseo delete + audit.
-        spawn(async () => {
-          try {
-            await deletePaseo(candidate.record.id);
-            await settle(candidate.index, {
-              agentId: candidate.record.id,
-              status: "deleted",
-              providerDeleted: true,
-              paseoDeleted: true,
-              error: null,
-              provider: candidate.record.provider,
-              nativeSessionId: nativeId,
-            });
-          } catch (error) {
-            await settle(candidate.index, {
-              agentId: candidate.record.id,
-              status: "paseo_failed",
-              providerDeleted: true,
-              paseoDeleted: false,
-              // Dispatch 93 (R4-A-01): the batch paseo_failed exit converges on the shared
-              // display funnel (same contract as the per-item path in cleanup.ts).
-              error: sanitizeDisplayError(error, "Failed to delete Paseo session data"),
-              provider: candidate.record.provider,
-              nativeSessionId: nativeId,
-            });
-          }
-        });
-      } else if (outcome === "unsupported") {
-        await settle(candidate.index, {
-          agentId: candidate.record.id,
-          status: "provider_unsupported",
-          providerDeleted: false,
-          paseoDeleted: false,
-          error: `Provider '${candidate.record.provider}' session deletion is not supported`,
-          provider: candidate.record.provider,
-          nativeSessionId: nativeId,
-        });
-      } else {
-        // Batch could not settle this target: per-item safe fallback.
-        // Dispatch 102-A F1-01: the shard-time re-check above is stale by now —
-        // the batch CLI (plus the adapter's internal per-item fallback) ran for
-        // seconds, and a sharer claiming this native session or an unarchive
-        // landing in that window must still fail closed. Re-run the SAME live
-        // re-check (per-target refresh + gated reader) immediately before the
-        // fallback delete, symmetric with the reconciler's deleteAndAudit
-        // (G1-01 ③); a failed re-read refuses and keeps the native data.
-        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
-        if (!fresh.ok) {
-          await settle(candidate.index, fresh.result);
-          continue;
+      if (outcome !== undefined) {
+        // G1-ASC-01: targets already settled by deleteNativeBatch (physically
+        // deleted, confirmed missing, or unsupported) MUST finish Paseo record
+        // deletion, settle and audit regardless of abort or budget exhaustion.
+        batchSettled += 1;
+        if (outcome === "deleted" || outcome === "missing") {
+          // Native delete confirmed: bounded-concurrency Paseo delete + audit.
+          spawn(async () => {
+            try {
+              await deletePaseo(candidate.record.id);
+              await settle(candidate.index, {
+                agentId: candidate.record.id,
+                status: "deleted",
+                providerDeleted: true,
+                paseoDeleted: true,
+                error: null,
+                provider: candidate.record.provider,
+                nativeSessionId: nativeId,
+              });
+            } catch (error) {
+              await settle(candidate.index, {
+                agentId: candidate.record.id,
+                status: "paseo_failed",
+                providerDeleted: true,
+                paseoDeleted: false,
+                // Dispatch 93 (R4-A-01): the batch paseo_failed exit converges on the shared
+                // display funnel (same contract as the per-item path in cleanup.ts).
+                error: sanitizeDisplayError(error, "Failed to delete Paseo session data"),
+                provider: candidate.record.provider,
+                nativeSessionId: nativeId,
+              });
+            }
+          });
+        } else {
+          await settle(candidate.index, {
+            agentId: candidate.record.id,
+            status: "provider_unsupported",
+            providerDeleted: false,
+            paseoDeleted: false,
+            error: `Provider '${candidate.record.provider}' session deletion is not supported`,
+            provider: candidate.record.provider,
+            nativeSessionId: nativeId,
+          });
         }
-        await settle(
-          candidate.index,
-          await cleanupArchivedAgent({ record: fresh.record, allRecords: fresh.allRecords, dependencies: itemDeps }),
-        );
+        continue;
       }
+      // G1-ASC-01: only unsettled targets that would start a new per-item
+      // fallback delete are gated by abort / budget. Use `continue` (not
+      // `break`) so later already-settled targets in this slice still finish.
+      if (dependencies.signal?.aborted) continue;
+      if ((processed > 0 || start > 0 || batchSettled > 0) && now() - startedAt >= budgetMs) continue;
+      // Batch could not settle this target: per-item safe fallback.
+      // Dispatch 102-A F1-01: the shard-time re-check above is stale by now —
+      // the batch CLI (plus the adapter's internal per-item fallback) ran for
+      // seconds, and a sharer claiming this native session or an unarchive
+      // landing in that window must still fail closed. Re-run the SAME live
+      // re-check (per-target refresh + gated reader) immediately before the
+      // fallback delete, symmetric with the reconciler's deleteAndAudit
+      // (G1-01 ③); a failed re-read refuses and keeps the native data.
+      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
+      if (!fresh.ok) {
+        await settle(candidate.index, fresh.result);
+        continue;
+      }
+      await settle(
+        candidate.index,
+        await cleanupArchivedAgent({ record: fresh.record, allRecords: fresh.allRecords, dependencies: itemDeps }),
+      );
     }
   }
 

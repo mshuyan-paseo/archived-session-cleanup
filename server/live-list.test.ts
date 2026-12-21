@@ -194,4 +194,69 @@ describe("forget() and in-flight merging", () => {
     expect(listAgents).toHaveBeenCalledTimes(2);
     expect(second.map((r) => r.id)).toEqual(["a", "b"]);
   });
+
+  test("G1-ASC-02: mid-flight mutationSeq bump prevents concurrent read() from reusing stale inflight", async () => {
+    const gate1 = deferred<PaseoAgentRecord[]>();
+    const gate2 = deferred<PaseoAgentRecord[]>();
+    const listAgents = vi
+      .fn<() => Promise<PaseoAgentRecord[]>>()
+      .mockImplementationOnce(() => gate1.promise)
+      .mockImplementationOnce(() => gate2.promise);
+    const { guard, state } = makeGuard({ seq: 1 });
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard);
+
+    const readA = reader.read(); // seq=1
+    state.seq = 2; // mutation lands while readA is in flight
+    const readB = reader.read(); // MUST start a fresh fetch, not reuse readA
+    expect(listAgents).toHaveBeenCalledTimes(2);
+
+    gate1.resolve([record("a")]);
+    gate2.resolve([record("a"), record("sharer")]);
+    expect((await readA).map((r) => r.id)).toEqual(["a"]);
+    expect((await readB).map((r) => r.id)).toEqual(["a", "sharer"]);
+  });
+
+  test("G1-ASC-02: late-resolving older fetch (smaller seqBefore) cannot overwrite newer cache", async () => {
+    const gateOld = deferred<PaseoAgentRecord[]>();
+    const gateNew = deferred<PaseoAgentRecord[]>();
+    const listAgents = vi
+      .fn<() => Promise<PaseoAgentRecord[]>>()
+      .mockImplementationOnce(() => gateOld.promise)
+      .mockImplementationOnce(() => gateNew.promise);
+    const { guard, state } = makeGuard({ seq: 1 });
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard);
+
+    const readOld = reader.read(); // seq=1
+    state.seq = 2;
+    const readNew = reader.read(); // seq=2
+    gateNew.resolve([record("a"), record("sharer")]);
+    await readNew;
+    gateOld.resolve([record("a")]);
+    await readOld;
+
+    const cached = await reader.read();
+    expect(listAgents).toHaveBeenCalledTimes(2);
+    expect(cached.map((r) => r.id)).toEqual(["a", "sharer"]);
+  });
+
+  test("G1-ASC-02: mid-flight unhealthy observation prevents reusing stale inflight", async () => {
+    const gate1 = deferred<PaseoAgentRecord[]>();
+    const gate2 = deferred<PaseoAgentRecord[]>();
+    const listAgents = vi
+      .fn<() => Promise<PaseoAgentRecord[]>>()
+      .mockImplementationOnce(() => gate1.promise)
+      .mockImplementationOnce(() => gate2.promise);
+    const { guard, state } = makeGuard({ seq: 1, healthy: true });
+    const reader = createLiveListReader({ listLocalAgents: listAgents } as unknown as PaseoGateway, guard);
+
+    const readA = reader.read();
+    state.healthy = false;
+    const readB = reader.read();
+    expect(listAgents).toHaveBeenCalledTimes(2);
+
+    gate1.resolve([record("a")]);
+    gate2.resolve([record("a"), record("fresh")]);
+    expect((await readA).map((r) => r.id)).toEqual(["a"]);
+    expect((await readB).map((r) => r.id)).toEqual(["a", "fresh"]);
+  });
 });
