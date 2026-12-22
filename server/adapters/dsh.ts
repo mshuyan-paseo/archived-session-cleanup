@@ -6,6 +6,7 @@ import * as zlib from "node:zlib";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
+import { redactHomePath } from "../../shared/sanitize";
 import { extractNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
@@ -407,7 +408,12 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
       if (sqliteBackend) {
         throw new Error(
-          `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
+          // ASC-A2 (dispatch 140-B): this refusal text reaches the cleanup result
+          // error / UI; redact the private home prefix at the construction point.
+          redactHomePath(
+            `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
+            dependencies.home ?? homedir(),
+          ),
         );
       }
       // Both on-disk spellings stay in scope (unchanged safe candidate set).
@@ -448,7 +454,12 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       return {
         items: [],
         warnings: [
-          `dsh: SQLite session backend detected at ${sqliteBackend}; the JSONL ephemeral-shell scan is withheld and native deletion is refused until the backend is adapted (fail-closed)`,
+          // ASC-A2 (dispatch 140-B): the warning is rendered verbatim in the audit
+          // panel; redact the private home prefix before it leaves the adapter.
+          redactHomePath(
+            `dsh: SQLite session backend detected at ${sqliteBackend}; the JSONL ephemeral-shell scan is withheld and native deletion is refused until the backend is adapted (fail-closed)`,
+            context.home ?? homedir(),
+          ),
         ],
       };
     }

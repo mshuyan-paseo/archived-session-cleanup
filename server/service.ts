@@ -19,9 +19,11 @@
  * expensive work:
  *  - Antigravity archived sessions are pre-filtered (refresh + sharing) and
  *    deleted through ONE batched `agy conversations clean --yes <id...>` per
- *    <=25 slice (`antigravityAdapter.deleteNativeBatch`, with its internal
- *    read-only verification + per-item fallback); only native-confirmed records
- *    then delete their Paseo record with bounded concurrency.
+ *    <=25 slice (`antigravityAdapter.deleteNativeBatch`, with read-only pre/post
+ *    verification; any target it cannot confirm-gone stays UNSETTLED and returns
+ *    to the caller's live re-check — M2, dispatch 137-A, no internal physical
+ *    delete); only native-confirmed records then delete their Paseo record with
+ *    bounded concurrency.
  *  - File-based providers (dsh with a batch `dshSessions` index, claude with a
  *    batch `claudeProjects` index) and records without persistence run with
  *    bounded concurrency `CLEANUP_CONCURRENCY = 4`.
@@ -409,9 +411,10 @@ export async function cleanupArchivedSessions(
 
   // Antigravity batched CLI delete for the confirmed candidates (already
   // dispatched within budget/signal). Each <=25 slice issues ONE batch call;
-  // the adapter verifies on disk and auto-falls back per item internally.
-  // Targets the batch cannot settle fall back to the per-item safe path here,
-  // with a FRESH live re-check immediately before the fallback delete
+  // the adapter pre/post-verifies on disk and leaves any unconfirmed target
+  // UNSETTLED (M2, dispatch 137-A — it never physically deletes in an internal
+  // fallback). Targets the batch cannot settle fall back to the per-item safe
+  // path here, with a FRESH live re-check immediately before the fallback delete
   // (dispatch 102-A F1-01, symmetric with the reconciler's deleteAndAudit).
   for (let start = 0; start < agCandidates.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
     // Fix-ASC-Polish §1: cancellation / synchronous budget also gate the batch
@@ -516,8 +519,8 @@ export async function cleanupArchivedSessions(
       if ((processed > 0 || start > 0 || batchSettled > 0) && now() - startedAt >= budgetMs) continue;
       // Batch could not settle this target: per-item safe fallback.
       // Dispatch 102-A F1-01: the shard-time re-check above is stale by now —
-      // the batch CLI (plus the adapter's internal per-item fallback) ran for
-      // seconds, and a sharer claiming this native session or an unarchive
+      // the batch CLI ran for seconds, and a sharer claiming this native
+      // session or an unarchive
       // landing in that window must still fail closed. Re-run the SAME live
       // re-check (per-target refresh + gated reader) immediately before the
       // fallback delete, symmetric with the reconciler's deleteAndAudit

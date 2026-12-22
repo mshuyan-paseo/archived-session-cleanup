@@ -14,7 +14,8 @@
  *
  * These tests drive the REAL batch path: the real `antigravityAdapter` with
  * its real `deleteNativeBatch` (pre-probe + batch CLI + post-probe + internal
- * per-item fallback with the original lock backoff) on a sandbox disk with a
+ * ; any target it cannot confirm-gone stays UNSETTLED — M2, dispatch 137-A, no
+ * internal physical delete) on a sandbox disk with a
  * real `node:sqlite` fixture store; the CLI is intercepted ONLY at the shared
  * `runProviderCommand` boundary (never a real spawn). The worst-case injection
  * lands INSIDE the batch CLI call itself — after the shard re-check captured
@@ -45,7 +46,7 @@ import { cleanupArchivedSessions } from "./service";
 
 // Intercept the CLI at the shared util boundary (never a real spawn). Every
 // other util export (sleep / lock-error classification) stays REAL so the
-// adapter's internal lock backoff and failure semantics run untouched.
+// adapter's lock-error classification and failure semantics run untouched.
 const cliMocks = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock("./adapters/util", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./adapters/util")>();
@@ -185,7 +186,7 @@ beforeEach(async () => {
   });
 
   // The REAL deleteNativeBatch runs end to end (pre-probe, batch CLI,
-  // post-probe, internal per-item fallback with the original lock backoff).
+  // post-probe; unconfirmed targets stay UNSETTLED — M2, dispatch 137-A).
   // The wrapper only models the transient lock window ENDING once the batch
   // phase completes — the service-level fallback then faces a working CLI.
   const realBatch = antigravityAdapter.deleteNativeBatch!.bind(antigravityAdapter);
@@ -226,7 +227,7 @@ describe("Dispatch 102-A F1-01: batch-CLI failure fallback re-verifies live befo
     });
 
     // The real batch path ran: ONE batch CLI call carrying both ids, which
-    // failed under the lock together with the adapter's internal fallback.
+    // failed under the lock; the adapter leaves both targets UNSETTLED (M2).
     expect(batchSpy).toHaveBeenCalledTimes(1);
     expect(cliCalls[0]!.slice(3)).toEqual([z1, z2]);
     const byId = new Map(outcome.results.map((result) => [result.agentId, result]));
@@ -272,8 +273,8 @@ describe("Dispatch 102-A F1-01: batch-CLI failure fallback re-verifies live befo
       liveListGuard: guard,
     });
 
-    // Single target: the internal lock backoff (~1.3s) stays UNDER the 2s
-    // reader TTL, so only the mutation-seq bump can force the fresh re-read.
+    // Single target: the batch fails fast (no internal backoff since M2), so
+    // only the mutation-seq bump can force the fresh re-read within the TTL.
     // Reads: batch-head (1) + first reader fetch (2) + fallback refetch (3).
     expect(gateway.listLocalAgents).toHaveBeenCalledTimes(3);
     expect(outcome.results[0]).toMatchObject({

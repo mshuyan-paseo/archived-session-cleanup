@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-22`（派单 137-A：M2 adapter 内部回退单源复检根治、S8 brain 根链接防逃逸、S1 verify:ui 有界收尾、O6 陈旧凭据注释清理、O7 窄屏真实浏览器覆盖、C1 底线抬升 >=0.22.2）
+- 最后更新：`2026-12-22`（派单 140-B：ASC-A2 主目录路径脱敏边界收口 + ASC-A1 M2 旧回退叙述横扫；上一轮 137-A：M2 单源复检根治、S8 brain 根链接防逃逸、S1 有界收尾、O6 注释清理、O7 窄屏覆盖、C1 底线抬升）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -114,6 +114,7 @@
   3. 所有 server/client 错误日志出口经共享脱敏限长核心（shared/sanitize.ts）；原始 Error 对象/未脱敏消息不得进入任何 console/log 调用（审计轨迹契约不变）。
   4. 所有用户可见的错误文本出口（清理/修复结果行错误、操作快照错误、提示条、体检/网关警告）经同一共享脱敏限长核心（sanitizeDisplayError/sanitizeDisplayText）；含邮箱/Bearer/api_key/URL 内嵌凭据的 provider CLI stderr 绝不原样呈现给用户，保留可读诊断摘要（与 residuals 结果行 G1-05 口径一致；错误文本的实际渲染由 REQ-01/REQ-06 的真实浏览器用例覆盖）。
   5. 出口边界结构守卫（派单 93 / R4-A-01）：任何离开 `server/service.ts` `settle()` 或 `server/cleanup.ts` `result()` 的 `CleanupResult.error` 非空即经 `sanitizeDisplayText` 脱敏且**严格 ≤500 字（截断标记计入上限）**，与构造点无关（覆盖 Antigravity 批量 `paseo_failed`、前缀拼接拒绝路径与未来新增构造点）；静态拒绝文案不被误伤；漏斗双重应用幂等。
+  6. **主目录路径脱敏边界收口（ASC-A2，派单 140-B）**：诊断文本绝不暴露私有主目录路径（OS 用户名）。① 适配器扫描警告与 dsh SQLite 后端拒绝错误在构造点经 `redactHomePath`（shared/sanitize.ts 纯函数、注入 home、舰队 redactHomePaths parity：全前缀匹配、正反斜杠、Windows 大小写不敏感、其他用户 `X:\Users\<name>`/`/home/<name>`/`/Users/<name>` 段）脱敏后再呈现给用户（实际渲染由 REQ-01/REQ-06 的真实浏览器用例覆盖）；② `pending-native-cleanup-store` 日志嵌入的队列/备份/legacy 路径经 home 脱敏（原始 filePath 仍用于全部 fs 操作与路径比较，Windows 临时目录位于主目录下不破坏依赖路径文本的逻辑）；③ 全部 7 个 RPC 经 `server/rpc-sanitize.ts` `handleSanitized` 注册边界统一包装：抛错脱敏 message 但保留 Error 实例/name/code 与固定中文文案（取消类不降级），成功返回仅脱敏诊断字段（error/detail/lastError/message/warnings），功能字段（agentId/cwd/title/nativeSessionId/targetId 等用于操作或回传的路径与 id）原样保留；先脱敏后限长 500。契约级泄漏测试对每个 RPC 抛错/返回注入私有路径标记，功能字段外出现标记即失败；结构锁断言 index.server.ts 无裸 `server.handle(`、7 个 RPC 全经 `handleSanitized`，未来新增未包装 RPC 自动变红。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
@@ -127,6 +128,12 @@
   - `server/error-log-sanitization.test.ts` :: `pre-delete refresh refusal prefix path is redacted and strictly capped at the result exit`
   - `server/error-log-sanitization.test.ts` :: `static refusal strings pass the exit guards unchanged`
   - `server/error-log-sanitization.test.ts` :: `display funnel is idempotent and capText counts the marker within the cap`
+  - `server/asc-a2-leak.test.ts` :: `a corrupt queue isolation log never carries the home username`
+  - `server/asc-a2-leak.test.ts` :: `an unreadable queue log never carries the home username`
+  - `server/asc-a2-leak.test.ts` :: `the SQLite-backend scan warning never carries the home username`
+  - `server/rpc-sanitize.test.ts` :: `a thrown marker error is sanitized and keeps its code; the handler is marked`
+  - `server/rpc-sanitize.test.ts` :: `a returned marker in diagnostic fields is redacted; functional fields survive`
+  - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all seven RPCs`
 
 ### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
 - 状态：`active`
@@ -191,6 +198,7 @@
 
 ## 需求变更记录
 
+- `2026-12-22`（派单 140-B，基线 dev `78d893b` / v0.7.11，仅推 dev 不发版、不改版本号、不打 tag）：① **ASC-A2 主目录路径脱敏边界收口（先红后绿）**——`shared/sanitize.ts` 新增纯函数 `redactHomePath`（客户端安全、注入 home、舰队 parity）；`server/adapters/antigravity.ts` 两处扫描警告、`server/adapters/dsh.ts` SQLite 后端扫描警告与 deleteNative 拒绝错误在构造点脱敏主目录；`server/state/pending-native-cleanup-store.ts` 日志路径嵌入经 `logPath` 脱敏（原始 filePath 不变）；新增 `server/rpc-sanitize.ts` `handleSanitized` 注册边界统一包装全部 7 个 RPC（抛错保留实例/name/code/固定文案、返回仅脱敏诊断字段保留功能字段、先脱敏后限长），`index.server.ts` 7 处 `server.handle` 全改经包装。新增 `server/asc-a2-leak.test.ts` 3 条（旧代码红：标记用户名原样出现）与 `server/rpc-sanitize.test.ts` 12 条（脱敏核心单测 + 抛错/返回边界 + 功能字段保留 + 未包装新 RPC 自动红的结构锁）。② **ASC-A1 M2 旧回退叙述横扫（仅叙述，运行逻辑零改动）**——清理 OVERVIEW.md:19、`server/service.ts` 三处注释、`server/service-batch-fallback-guard.test.ts` 五处说明里「adapter 内部逐条回退/内部锁退避」的现时态旧描述，改为 M2 后真实行为（未确认消失一律未结算、交回单源权威 live 复检）；M2 历史根因叙述与正确的现时态注释保留。REQ-04 新增验收 6 与 6 条绑定；OVERVIEW Unreleased 同步。出口表与检查依据见 fix-140b 报告。证据 `artifacts/self-check-133/fix-140b/`（不入 Git）。
 - `2026-12-20`：建档。REQ-01/02 纳入 G1-07（并发/批量删除前复核）与 G1-13（深层孙代刷新）；REQ-03 纳入 G1-12（onError 边缘防御）；REQ-04 纳入 G1-05/G1-16（残留队列与 URL 凭据脱敏）。依据派单 51-A 与 artifacts/goal-zero/r1-audit-G1.md、report-51a.md（commit 14c1c4c）。
 - `2026-12-20`：派单 65-A 根治 R2-G1-03（守卫刷新全部后代含已归档，批中复活者重新核验并阻断；REQ-02 场景 1 与绑定更新）、R2-G1-04（全部 server/client 错误日志出口收敛 shared/sanitize.ts，sanitizeAuditError 委托同一核心；REQ-04 场景 3 与绑定新增）、R2-G1-05/06（OVERVIEW 现时态守卫范围与 SDK 0.22.0 同步）。新增 archive-guard R2-G1-03 ×2 与 server/error-log-sanitization.test.ts。依据 artifacts/goal-zero/r2-audit-G1.md、r2-ledger.md。
 - `2026-12-20`：R26 派单 82-B1 补齐真实浏览器 E2E（REQ-01/REQ-06 新增 verify:ui 绑定与验收场景）；根治接管后取消丢失剩余项提示（OperationSnapshot.agentIds 契约扩展 + 客户端采纳，先红后绿：新 vitest 回归在旧客户端上红「清理已取消，已处理 1 项」缺剩余提示，修复后全绿；浏览器用例同覆盖）。依据 artifacts/goal-zero/r26-test-audit/report.md §二 G2 与 dispatch-82b1-r26-ui-e2e-batch1.md。

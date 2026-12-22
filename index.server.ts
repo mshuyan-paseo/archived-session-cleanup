@@ -25,6 +25,7 @@ import { createCrossHostReclaimer } from "./server/state/cross-host-reclaim";
 import { createPendingNativeCleanupStore } from "./server/state/pending-native-cleanup-store";
 import { createSessionObserver } from "./server/state/session-observer";
 import { sanitizeErrorForLog } from "./shared/sanitize";
+import { handleSanitized } from "./server/rpc-sanitize";
 import {
   cleanupArchivedSessions as cleanupArchivedSessionsService,
   listArchivedSessions as listArchivedSessionsService,
@@ -200,11 +201,11 @@ export default function contribute(server: PluginServerContext) {
     }),
   });
 
-  server.handle(listArchivedSessions, async (_input, context) => ({
+  handleSanitized(server, listArchivedSessions, async (_input, context) => ({
     items: await listArchivedSessionsService(context.paseo, gateway),
   }));
 
-  server.handle(cleanupArchivedSessions, async ({ agentIds }, context) => {
+  handleSanitized(server, cleanupArchivedSessions, async ({ agentIds }, context) => {
     const { results, truncated, remainingIds } = await cleanupArchivedSessionsService(agentIds, {
       paseo: context.paseo,
       gateway,
@@ -227,13 +228,13 @@ export default function contribute(server: PluginServerContext) {
     return { results, truncated, remainingIds };
   });
 
-  server.handle(consistencyAuditRpc, async (_input, context) =>
+  handleSanitized(server, consistencyAuditRpc, async (_input, context) =>
     // G2-C: the dsh adapter resolves DSH_HOME from the daemon environment
     // (parity with dsh-orchestrator's resolveDshHome).
     runConsistencyAudit({ paseo: context.paseo, gateway, pendingStore, env: process.env }),
   );
 
-  server.handle(consistencyRepairRpc, async (input, context) =>
+  handleSanitized(server, consistencyRepairRpc, async (input, context) =>
     runConsistencyRepair(input, {
       paseo: context.paseo,
       gateway,
@@ -257,15 +258,15 @@ export default function contribute(server: PluginServerContext) {
   // runs in the plugin server's background task, not inside the host's 30s
   // RPC window; the client polls op.status and cooperatively cancels via
   // op.cancel.
-  server.handle(startOperationRpc, async (input, context) => ({
+  handleSanitized(server, startOperationRpc, async (input, context) => ({
     operation: operationManager.start(input, context.paseo),
   }));
 
-  server.handle(getOperationStatusRpc, async ({ operationId }) => ({
+  handleSanitized(server, getOperationStatusRpc, async ({ operationId }) => ({
     operation: operationManager.status(operationId),
   }));
 
-  server.handle(cancelOperationRpc, async ({ operationId }) => ({
+  handleSanitized(server, cancelOperationRpc, async ({ operationId }) => ({
     operation: operationManager.cancel(operationId),
   }));
 

@@ -52,6 +52,44 @@ export function errorToMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Escape a string for literal use inside a RegExp. */
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * ASC-A2 (dispatch 140-B): normalize a private home-directory prefix to `~`
+ * (fleet `local-daemon-connection.ts` redactHomePaths / dsh-orchestrator
+ * redactHomePath parity). PURE and client-safe: the home directory is an
+ * injectable parameter (server callers pass `os.homedir()` / the injected
+ * sandbox home), so this module keeps zero `node:` imports.
+ *
+ * Matching rules:
+ *  - the given home matches only as a FULL prefix (followed by a separator or
+ *    end-of-string, so `Alice` never partially matches `Alice2`);
+ *  - `\` and `/` separators are interchangeable;
+ *  - Windows-shaped homes (drive letter or UNC) match case-insensitively,
+ *    POSIX homes keep their case;
+ *  - other users' home segments are redacted too: `X:\Users\<name>`,
+ *    `/home/<name>`, `/Users/<name>`.
+ * Non-home text is untouched. Run BEFORE any length cap so a path fragment can
+ * never ride above the cap. Functional data (ids / paths used for operations)
+ * must NOT be passed through this — it is for diagnostic text only.
+ */
+export function redactHomePath(text: string, homeDir: string): string {
+  const home = homeDir.replace(/[\\/]+$/, "");
+  let out = text;
+  if (home) {
+    const winStyle = /^[A-Za-z]:[\\/]/.test(home) || home.startsWith("\\\\");
+    const pattern = home.split(/[\\/]/).map(escapeRegExp).join("[\\\\/]");
+    out = out.replace(new RegExp(pattern + "(?=[\\\\/]|$)", winStyle ? "gi" : "g"), "~");
+  }
+  return out
+    .replace(/[A-Za-z]:[\\/]Users[\\/][^\\/\s"'<>|]+(?=[\\/]|$)/gi, "~")
+    .replace(/\/home\/[^/\s"'<>|]+(?=\/|$)/g, "~")
+    .replace(/\/Users\/[^/\s"'<>|]+(?=\/|$)/g, "~");
+}
+
 /**
  * Sanitized, length-capped error text for a LOG call: message only (never a raw object/stack),
  * redacted before capping. Pass the RESULT to console/log — never the raw error itself.

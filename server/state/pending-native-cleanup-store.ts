@@ -34,10 +34,11 @@
  */
 
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import path from "node:path";
 
 import { sanitizeAuditError } from "../audit/audit-log";
-import { capText, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
+import { capText, redactHomePath, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export interface PendingNativeCleanupItem {
@@ -201,6 +202,16 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     this.log = options.logger ?? console;
   }
 
+  /**
+   * ASC-A2 (dispatch 140-B): queue/backup/legacy paths embed the private home
+   * directory (PASEO_HOME defaults under the OS home; on Windows the temp dir is
+   * under the home too). Redact the home prefix for LOG text only — the raw
+   * `filePath` stays intact for every filesystem operation and path comparison.
+   */
+  private logPath(p: string): string {
+    return redactHomePath(redactHomePath(p, this.paseoHome), homedir());
+  }
+
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queue.then(() => task());
     this.queue = result.then(
@@ -253,7 +264,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       this.itemsMap = new Map();
       this.lastPersistedSignature = null;
       this.log.warn(
-        `[archived-session-cleanup] Could not read pending cleanup queue ${this.filePath}; refusing to overwrite it until it becomes readable`,
+        `[archived-session-cleanup] Could not read pending cleanup queue ${this.logPath(this.filePath)}; refusing to overwrite it until it becomes readable`,
         sanitizeErrorForLog(error),
       );
       return;
@@ -298,17 +309,17 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       await rename(this.filePath, backupPath);
       this.persistBlocked = null;
       this.log.warn(
-        `[archived-session-cleanup] ${reason} ${this.filePath}; isolated to ${backupPath} and starting empty`,
+        `[archived-session-cleanup] ${reason} ${this.logPath(this.filePath)}; isolated to ${this.logPath(backupPath)} and starting empty`,
       );
     } catch (error) {
       if (errnoCode(error) === "ENOENT") {
         // Removed or moved by hand in the meantime: nothing left to protect.
-        this.unblock(`${reason} ${this.filePath} is already gone`);
+        this.unblock(`${reason} ${this.logPath(this.filePath)} is already gone`);
         return;
       }
       this.persistBlocked = "isolation-failed";
       this.log.warn(
-        `[archived-session-cleanup] ${reason} ${this.filePath}; could not isolate to ${backupPath}, refusing to overwrite the original`,
+        `[archived-session-cleanup] ${reason} ${this.logPath(this.filePath)}; could not isolate to ${this.logPath(backupPath)}, refusing to overwrite the original`,
         sanitizeErrorForLog(error),
       );
     }
@@ -339,11 +350,11 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     } catch (error) {
       if (errnoCode(error) === "ENOENT") {
         this.lastPersistedSignature = null;
-        this.unblock(`${this.filePath} was removed by hand`);
+        this.unblock(`${this.logPath(this.filePath)} was removed by hand`);
         return true;
       }
       this.log.warn(
-        `[archived-session-cleanup] Pending cleanup queue ${this.filePath} is still unreadable; refusing to overwrite it`,
+        `[archived-session-cleanup] Pending cleanup queue ${this.logPath(this.filePath)} is still unreadable; refusing to overwrite it`,
         sanitizeErrorForLog(error),
       );
       return false;
@@ -368,7 +379,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       this.itemsMap = merged;
       // Dirty check against what is on disk now; memory-only items force a write.
       this.lastPersistedSignature = JSON.stringify({ version: 1, items: [...diskMap.values()] });
-      this.unblock(`${this.filePath} is readable again; ${diskMap.size} queued item(s) merged`);
+      this.unblock(`${this.logPath(this.filePath)} is readable again; ${diskMap.size} queued item(s) merged`);
       return true;
     }
     await this.isolateCorruptFile("Corrupt pending cleanup queue");
@@ -390,7 +401,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
         parsed = JSON.parse(raw);
       } catch (error) {
         this.log.warn(
-          `[archived-session-cleanup] Could not parse legacy ledger ${legacyPath}; skipping migration`,
+          `[archived-session-cleanup] Could not parse legacy ledger ${this.logPath(legacyPath)}; skipping migration`,
           sanitizeErrorForLog(error),
         );
         continue;
