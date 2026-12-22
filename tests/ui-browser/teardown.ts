@@ -1,11 +1,12 @@
 // S1（派单 137-A，audit-136-z1 SW-01 同类跨仓横扫遗漏）：浏览器/服务器有界收尾助手。
 // 移植 session-workbench/tests/browser.mjs SW-01 模式：每步有限超时帽（默认 5s）+
-// SIGKILL 兜底（由调用方注入 onTimeout）+ try/catch 故障隔离。收尾诊断先把 home
-// 前缀归一为 ~ 再经共享脱敏漏斗限长，绝不回显原始主目录路径；本助手永不抛出，
-// 不吞主流程失败、不翻主退出码（主结果由调用方决定）。
+// SIGKILL 兜底（由调用方注入 onTimeout）+ try/catch 故障隔离。收尾诊断先经仓库
+// 共享脱敏漏斗（144-M：委托 private-text-redaction 遮罩全部绝对路径/凭据/邮箱，
+// 占位符〔路径已脱敏〕）再严格限长 200，绝不回显主目录或其它绝对路径；本助手永不
+// 抛出，不吞主流程失败、不翻主退出码（主结果由调用方决定）。
 import { homedir } from "node:os";
 
-import { capText, redactSecretText } from "../../shared/sanitize.ts";
+import { sanitizeErrorForLog } from "../../shared/sanitize.ts";
 
 export interface BoundedTeardown {
   closeWithTimeout: (
@@ -42,7 +43,7 @@ export function createBoundedTeardown(): BoundedTeardown {
         try { onTimeout(); } catch { /* best-effort：进程可能已退出 */ }
       }
       const detail = String(err instanceof Error ? err.message : err).split(homedir()).join("~");
-      notes.push(`${label}: ${capText(redactSecretText(detail), 200)}`);
+      notes.push(`${label}: ${sanitizeErrorForLog(detail, 200)}`);
     } finally {
       clearTimeout(timer);
     }

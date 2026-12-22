@@ -408,8 +408,8 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
       if (sqliteBackend) {
         throw new Error(
-          // ASC-A2 (dispatch 140-B): this refusal text reaches the cleanup result
-          // error / UI; redact the private home prefix at the construction point.
+          // ASC-A2 (dispatch 140-B, all-paths since 144-M): this refusal text reaches
+          // the cleanup result error / UI; redact every absolute path at the construction point.
           redactAbsolutePaths(
             `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
           ),
@@ -453,8 +453,8 @@ export const dshAdapter: ProviderLifecycleAdapter = {
       return {
         items: [],
         warnings: [
-          // ASC-A2 (dispatch 140-B): the warning is rendered verbatim in the audit
-          // panel; redact the private home prefix before it leaves the adapter.
+          // ASC-A2 (dispatch 140-B, all-paths since 144-M): the warning is rendered
+          // in the audit panel; redact every absolute path before it leaves the adapter.
           redactAbsolutePaths(
             `dsh: SQLite session backend detected at ${sqliteBackend}; the JSONL ephemeral-shell scan is withheld and native deletion is refused until the backend is adapted (fail-closed)`,
           ),
@@ -485,7 +485,9 @@ export const dshAdapter: ProviderLifecycleAdapter = {
           slugDir = link;
         } catch (error) {
           warnings.push(
-            `dsh ephemeral scan: sessions slug "${slug.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); its sessions were not scanned`,
+            redactAbsolutePaths(
+              `dsh ephemeral scan: sessions slug "${slug.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); its sessions were not scanned`,
+            ),
           );
           continue;
         }
@@ -519,7 +521,9 @@ export const dshAdapter: ProviderLifecycleAdapter = {
             sessionDir = link;
           } catch (error) {
             warnings.push(
-              `dsh ephemeral scan: session directory "${dirName}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); it was not scanned`,
+              redactAbsolutePaths(
+                `dsh ephemeral scan: session directory "${dirName}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); it was not scanned`,
+              ),
             );
             continue;
           }

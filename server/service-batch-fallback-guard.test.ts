@@ -13,9 +13,9 @@
  * fallback delete (G1-01 ③).
  *
  * These tests drive the REAL batch path: the real `antigravityAdapter` with
- * its real `deleteNativeBatch` (pre-probe + batch CLI + post-probe + internal
- * ; any target it cannot confirm-gone stays UNSETTLED — M2, dispatch 137-A, no
- * internal physical delete) on a sandbox disk with a
+ * its real `deleteNativeBatch` (pre-probe + batch CLI + post-probe; any target
+ * it cannot confirm-gone stays UNSETTLED — M2, dispatch 137-A, no internal
+ * physical delete) on a sandbox disk with a
  * real `node:sqlite` fixture store; the CLI is intercepted ONLY at the shared
  * `runProviderCommand` boundary (never a real spawn). The worst-case injection
  * lands INSIDE the batch CLI call itself — after the shard re-check captured

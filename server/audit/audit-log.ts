@@ -18,7 +18,7 @@
 import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { capText, redactSecretText } from "../../shared/sanitize";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export type DeletionAuditSource =
@@ -80,13 +80,15 @@ export function defaultAuditLogPath(paseoHome?: string): string {
  * secret-like subprocess text, and caps the length so a huge stderr dump cannot
  * bloat the trail. The structured id fields are NOT passed through here.
  *
- * Dispatch 65-A R2-G1-04: delegates to the single shared redaction core (shared/sanitize.ts),
- * which every error-log exit and the client also use, so the durable trail and logs share one
- * authoritative contract. Behavior is unchanged (same rule set, same 500-char cap).
+ * Dispatch 65-A R2-G1-04 / 144-M: delegates to the repo funnel (shared/sanitize.ts) which in
+ * turn delegates to the fleet's single shared redaction module (shared/private-text-redaction.ts):
+ * ALL absolute paths (apostrophe/space forms included), credentials and e-mail addresses are
+ * redacted before the strict 500-char cap. The durable trail, logs, RPC diagnostics and the
+ * client therefore share one authoritative rule set.
  */
 export function sanitizeAuditError(error: string | null): string | null {
   if (error == null) return null;
-  return capText(redactSecretText(String(error)), AUDIT_ERROR_MAX_LENGTH);
+  return sanitizeErrorForLog(String(error), AUDIT_ERROR_MAX_LENGTH);
 }
 
 /** Per-path serial queues so concurrent appends never interleave or race. */

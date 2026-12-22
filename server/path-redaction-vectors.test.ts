@@ -1,21 +1,29 @@
 /**
- * ASC-A2 supplement (dispatch 140-B / 139 §5): unified acceptance against the
- * 20 synthetic path-redaction vectors. The fixture is copied INTO the repo
- * (server/__fixtures__/path-redaction-vectors.json) — never referenced from
- * outside the repo at runtime.
+ * Unified path/credential/e-mail acceptance for archived-session-cleanup.
  *
- * For every vector we assert, across the display funnel (sanitizeDisplayText),
- * the log funnel (sanitizeErrorForLog) and the RPC diagnostic boundary
- * (redactDiagnosticFields):
- *  - mustNotContain: no listed fragment survives (incl. unquoted space paths,
- *    UNC / \\?\ prefixes, quoted whole segments, full-width hard boundaries);
- *  - mustContain: required readable detail / kept non-paths survive;
- *  - idempotency: a second redaction pass changes nothing;
- *  - long-prefix: a long CJK prefix pushes the path across the repo's 500-char
- *    truncation boundary and no fragment rides above the cap (redact BEFORE cap).
+ * Dispatch 140-B (ASC-A2 supplement) copied the fleet's 20 synthetic path samples
+ * into this repo. Dispatch 144-M synced the fleet fixture to its current 237
+ * vectors and made `shared/private-text-redaction.ts` the single authority for
+ * path, credential and e-mail redaction. This repo's funnels
+ * (`shared/sanitize.ts`) delegate to it with the repo's own placeholders:
+ *   path → `〔路径已脱敏〕` (home-class paths included), credential → `<REDACTED>`,
+ *   e-mail → `<EMAIL>`, strict 500 cap with `…[truncated]`.
  *
- * No sample-specific special-casing: the same pure redactAbsolutePaths rules
- * satisfy every vector.
+ * Coverage:
+ *  1. fixture integrity (237 unique vectors copied inside the repo);
+ *  2. shared-authority parity: `redactPrivateText(input, vector.options)` satisfies
+ *     every vector's mustNotContain / mustContain / idempotency verbatim;
+ *  3. repo pure `redactAbsolutePaths` over the path-only vectors;
+ *  4. repo display funnel (`sanitizeDisplayText`), log funnel (`sanitizeErrorForLog`)
+ *     and RPC diagnostic boundary (`redactDiagnosticFields`) over ALL 237 vectors,
+ *     with the fixture's expected placeholders mapped to this repo's placeholders
+ *     (`email-default-kept` is the one vector whose expectation changes because
+ *     this repo ALWAYS redacts e-mail addresses);
+ *  5. long prefixes pushing the input across the 500-char cap leave no fragment
+ *     (redact BEFORE cap), plus the literal anchor tests bound by REQUIREMENTS.
+ *
+ * No sample-specific special-casing beyond the documented placeholder mapping and
+ * the repo's stricter always-redact-e-mail policy.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
@@ -25,6 +33,7 @@ import {
   sanitizeDisplayText,
   sanitizeErrorForLog,
 } from "../shared/sanitize";
+import { redactPrivateText, type RedactPrivateTextOptions } from "../shared/private-text-redaction";
 import { redactDiagnosticFields } from "./rpc-sanitize";
 
 interface Vector {
@@ -32,39 +41,104 @@ interface Vector {
   input: string;
   mustNotContain: string[];
   mustContain: string[];
+  options?: RedactPrivateTextOptions;
 }
 const fixture = JSON.parse(
   readFileSync(new URL("./__fixtures__/path-redaction-vectors.json", import.meta.url), "utf8"),
 ) as { vectors: Vector[] };
 const vectors = fixture.vectors;
+const EXPECTED_VECTORS = 237;
+
+// This repo's placeholders differ from the shared defaults used in the fixture's
+// mustContain expectations. Only placeholder spellings are mapped; secret/path
+// fragments are never rewritten.
+const REPO_PLACEHOLDER_MAP: ReadonlyArray<readonly [string, string]> = [
+  ["[REDACTED]", "<REDACTED>"],
+  ["[邮箱已隐藏]", "<EMAIL>"],
+];
+
+function repoMustContain(vector: Vector): string[] {
+  if (vector.id === "email-default-kept") {
+    // Repo funnels always enable redactEmails (former redactSecretText contract).
+    return ["<EMAIL>", "ok"];
+  }
+  return vector.mustContain.map((fragment) =>
+    REPO_PLACEHOLDER_MAP.reduce((text, [from, to]) => text.split(from).join(to), fragment),
+  );
+}
+
+// Vectors that are EXCLUSIVELY credentials / e-mail / mixed sentinels (not pure
+// path samples) are out of scope for the path-only `redactAbsolutePaths`.
+const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-)/;
 
 // A long CJK prefix (not a secret-like ASCII run, no path start) so the path
 // straddles the 500-char display cap. Two offsets bracket the boundary.
 const PREFIXES = ["前置文本".repeat(120), "前置文本".repeat(124)];
 
-function expectNoFragments(text: string, vector: Vector): void {
+function expectNoFragments(text: string, vector: Vector, label = ""): void {
   for (const fragment of vector.mustNotContain) {
-    expect(text, `${vector.id}: fragment "${fragment}" must be redacted`).not.toContain(fragment);
+    expect(text, `${vector.id}${label}: fragment "${fragment}" must be redacted`).not.toContain(fragment);
   }
 }
-function expectKept(text: string, vector: Vector): void {
-  for (const fragment of vector.mustContain) {
-    expect(text, `${vector.id}: fragment "${fragment}" must survive`).toContain(fragment);
+function expectKept(text: string, expected: string[], vector: Vector, label = ""): void {
+  for (const fragment of expected) {
+    expect(text, `${vector.id}${label}: fragment "${fragment}" must survive`).toContain(fragment);
   }
 }
 
 describe("path-redaction vectors: fixture integrity", () => {
-  test("the copied fixture carries all 20 synthetic vectors", () => {
-    expect(vectors).toHaveLength(20);
+  test("the copied fixture carries all 237 shared vectors", () => {
+    expect(vectors).toHaveLength(EXPECTED_VECTORS);
+    expect(new Set(vectors.map((vector) => vector.id)).size).toBe(EXPECTED_VECTORS);
+    // The first 20 synthetic samples from dispatch 139/140-B are the stable prefix.
+    expect(vectors.slice(0, 20).map((vector) => vector.id)).toEqual([
+      "win-quoted",
+      "win-quoted-space-cjk",
+      "win-home-quoted-cjk",
+      "win-unquoted-space",
+      "win-unquoted-nonhome-space",
+      "win-forward-slash",
+      "win-cjk-guidance",
+      "win-two-paths",
+      "win-extended",
+      "unc-unquoted",
+      "unc-quoted-space",
+      "file-url",
+      "posix-home-space",
+      "posix-mac",
+      "posix-other",
+      "posix-quoted-space-cjk",
+      "keep-url",
+      "keep-mime",
+      "keep-command",
+      "keep-cjk",
+    ]);
   });
 });
 
-describe("path-redaction vectors: pure redactAbsolutePaths", () => {
+describe("path-redaction vectors: shared authority parity (redactPrivateText + vector options)", () => {
   for (const vector of vectors) {
-    test(`${vector.id}: mustNotContain / mustContain / idempotent`, () => {
+    test(`${vector.id}: shared redactPrivateText satisfies mustNotContain / mustContain / idempotent`, () => {
+      const options = vector.options ?? {};
+      const once = redactPrivateText(vector.input, options);
+      expectNoFragments(once, vector);
+      expectKept(once, vector.mustContain, vector);
+      expect(redactPrivateText(once, options)).toBe(once);
+    });
+  }
+});
+
+describe("path-redaction vectors: repo pure redactAbsolutePaths over path vectors", () => {
+  const pathVectors = vectors.filter((vector) => !NON_PATH_VECTOR.test(vector.id));
+  test("the path-only vector subset is non-trivial", () => {
+    expect(pathVectors.length).toBeGreaterThanOrEqual(40);
+    expect(pathVectors.length).toBeLessThan(EXPECTED_VECTORS);
+  });
+  for (const vector of pathVectors) {
+    test(`${vector.id}: redactAbsolutePaths redacts / keeps / idempotent`, () => {
       const once = redactAbsolutePaths(vector.input);
       expectNoFragments(once, vector);
-      expectKept(once, vector);
+      expectKept(once, vector.mustContain, vector);
       expect(redactAbsolutePaths(once)).toBe(once);
     });
   }
@@ -72,27 +146,30 @@ describe("path-redaction vectors: pure redactAbsolutePaths", () => {
 
 describe("path-redaction vectors: display funnel (UI) redact-then-cap", () => {
   for (const vector of vectors) {
-    test(`${vector.id}: display funnel keeps detail, redacts paths, idempotent`, () => {
+    const mustContain = repoMustContain(vector);
+    test(`${vector.id}: display funnel keeps detail, redacts, idempotent`, () => {
       const once = sanitizeDisplayText(vector.input);
       expectNoFragments(once, vector);
-      expectKept(once, vector);
+      expectKept(once, mustContain, vector);
       expect(sanitizeDisplayText(once)).toBe(once);
     });
-    test(`${vector.id}: long prefix across the 500 cap leaves no path fragment`, () => {
+    test(`${vector.id}: long prefix across the 500 cap leaves no forbidden fragment`, () => {
       for (const prefix of PREFIXES) {
         const capped = sanitizeDisplayText(prefix + vector.input);
-        expectNoFragments(capped, vector);
+        expectNoFragments(capped, vector, " (long prefix)");
         expect(capped.length).toBeLessThanOrEqual(500);
       }
     });
   }
 });
 
-describe("path-redaction vectors: log funnel (home-type and all paths)", () => {
+describe("path-redaction vectors: log funnel (all absolute paths + credentials + e-mail)", () => {
   for (const vector of vectors) {
-    test(`${vector.id}: log funnel redacts paths and stays idempotent`, () => {
+    const mustContain = repoMustContain(vector);
+    test(`${vector.id}: log funnel redacts, keeps detail and stays idempotent`, () => {
       const once = sanitizeErrorForLog(new Error(vector.input));
       expectNoFragments(once, vector);
+      expectKept(once, mustContain, vector);
       expect(sanitizeErrorForLog(new Error(once))).toBe(once);
     });
   }
@@ -100,14 +177,17 @@ describe("path-redaction vectors: log funnel (home-type and all paths)", () => {
 
 describe("path-redaction vectors: RPC diagnostic boundary", () => {
   for (const vector of vectors) {
-    test(`${vector.id}: RPC error/warning diagnostic fields redact paths`, () => {
+    const mustContain = repoMustContain(vector);
+    test(`${vector.id}: RPC error/warning diagnostic fields are redacted; functional id survives`, () => {
       const out = redactDiagnosticFields({
         error: vector.input,
         warnings: [vector.input],
         agentId: "ag-1",
       }) as { error: string; warnings: string[]; agentId: string };
-      expectNoFragments(out.error, vector);
-      expectNoFragments(out.warnings[0]!, vector);
+      expectNoFragments(out.error, vector, " (error)");
+      expectNoFragments(out.warnings[0]!, vector, " (warnings[0])");
+      expectKept(out.error, mustContain, vector, " (error)");
+      expectKept(out.warnings[0]!, mustContain, vector, " (warnings[0])");
       expect(out.agentId).toBe("ag-1");
     });
   }

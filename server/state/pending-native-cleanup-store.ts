@@ -37,7 +37,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import { sanitizeAuditError } from "../audit/audit-log";
-import { capText, redactAbsolutePaths, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
+import { redactAbsolutePaths, sanitizeErrorForLog } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export interface PendingNativeCleanupItem {
@@ -165,7 +165,10 @@ function buildItemMap(items: unknown[], log: { warn: (...args: unknown[]) => voi
   for (const rawItem of items) {
     const item = coerceItem(rawItem);
     if (item) map.set(item.agentId, item);
-    else log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", capText(redactSecretText(JSON.stringify(rawItem)), 500));
+    // ASC04 (dispatch 144-M): a parsed-but-invalid item can still carry a legitimate absolute
+    // `cwd` / credentials / e-mail. The warn exit uses the full shared funnel (all paths +
+    // credentials + e-mail, strict 500 cap) instead of the former credential-only filter.
+    else log.warn("[archived-session-cleanup] Skipping invalid pending cleanup item", sanitizeErrorForLog(JSON.stringify(rawItem), 500));
   }
   return map;
 }
@@ -202,10 +205,11 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   }
 
   /**
-   * ASC-A2 (dispatch 140-B): queue/backup/legacy paths embed the private home
-   * directory (PASEO_HOME defaults under the OS home; on Windows the temp dir is
-   * under the home too). Redact the home prefix for LOG text only — the raw
-   * `filePath` stays intact for every filesystem operation and path comparison.
+   * ASC-A2 (dispatch 140-B, extended by 144-M): queue/backup/legacy paths embed
+   * private absolute paths (PASEO_HOME defaults under the OS home; on Windows
+   * the temp dir is under the home too). Redact EVERY absolute path in LOG text
+   * through the shared scanner — the raw `filePath` stays intact for every
+   * filesystem operation and path comparison.
    */
   private logPath(p: string): string {
     return redactAbsolutePaths(p);

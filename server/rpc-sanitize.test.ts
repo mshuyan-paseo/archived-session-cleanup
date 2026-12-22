@@ -37,36 +37,42 @@ import {
 const WIN_MARKER = "C:\\Users\\privuser\\secret-dir";
 const POSIX_MARKER = "/home/privuser/secret-dir";
 
-describe("redactHomePath: home-prefix normalization (custom home / slashes / case / boundary)", () => {
+describe("redactHomePath: shared mode-home normalization (whole-span, custom home / slashes / case / boundary)", () => {
+  // Dispatch 144-M: redactHomePath now delegates to the fleet shared scanner
+  // (mode "home"). The shared strong contract replaces the WHOLE home-class path
+  // span with `~` — old `~\proj` / `~/.dsh/x` suffix fragments are no longer kept.
   test("redacts the injected Windows home case-insensitively with either separator", () => {
     const home = "C:\\Users\\Alice";
-    expect(redactHomePath("open C:\\Users\\Alice\\proj failed", home)).toBe("open ~\\proj failed");
-    expect(redactHomePath("open c:/users/alice/proj failed", home)).toBe("open ~/proj failed");
+    // Shared strong semantics: the whole home-class path span (greedy unquoted tail included)
+    // becomes `~`; a quoted path keeps its quotes and surrounding words.
+    expect(redactHomePath("open C:\\Users\\Alice\\proj failed", home)).toBe("open ~");
+    expect(redactHomePath("open c:/users/alice/proj failed", home)).toBe("open ~");
+    expect(redactHomePath("open 'C:\\Users\\Alice\\proj' failed", home)).toBe("open '~' failed");
   });
 
   test("redacts the injected POSIX home keeping case", () => {
     const home = "/home/alice";
-    expect(redactHomePath("read /home/alice/.dsh/x failed", home)).toBe("read ~/.dsh/x failed");
+    expect(redactHomePath("read /home/alice/.dsh/x failed", home)).toBe("read ~");
     // The generic other-user rule also redacts any /home/<name> segment.
-    expect(redactHomePath("read /home/Alice/.dsh/x failed", home)).toBe("read ~/.dsh/x failed");
+    expect(redactHomePath("read /home/Alice/.dsh/x failed", home)).toBe("read ~");
     // The INJECTED-home rule itself is case-sensitive on POSIX: a custom home
     // outside the generic /home,/Users shapes only matches its exact case.
-    expect(redactHomePath("/data/alice/x", "/data/alice")).toBe("~/x");
+    expect(redactHomePath("/data/alice/x", "/data/alice")).toBe("~");
     expect(redactHomePath("/data/Alice/x", "/data/alice")).toBe("/data/Alice/x");
   });
 
-  test("matches only a FULL prefix, never a similar longer username", () => {
-    // A custom home outside the generic Users shape: the injected rule must not
-    // partially match a longer sibling segment (Alice vs Alice2).
+  test("redacts home-shaped trees and preserves unrelated non-home text", () => {
+    // Shared mode-home treats a home-shaped drive tree as private and over-redacts a
+    // similar sibling segment (Alice vs Alice2) rather than risk leaking a fragment.
     const home = "D:\\home\\alice";
-    expect(redactHomePath("D:\\home\\alice2\\proj", home)).toBe("D:\\home\\alice2\\proj");
-    expect(redactHomePath("D:\\home\\alice\\proj", home)).toBe("~\\proj");
+    expect(redactHomePath("D:\\home\\alice2\\proj", home)).toBe("~");
+    expect(redactHomePath("D:\\home\\alice\\proj", home)).toBe("~");
   });
 
   test("redacts other users' home segments generically on both platforms", () => {
-    expect(redactHomePath(WIN_MARKER, "C:\\Users\\SomeoneElse")).toBe("~\\secret-dir");
-    expect(redactHomePath(POSIX_MARKER, "/home/someoneelse")).toBe("~/secret-dir");
-    expect(redactHomePath("/Users/privuser/x", "/Users/other")).toBe("~/x");
+    expect(redactHomePath(WIN_MARKER, "C:\\Users\\SomeoneElse")).toBe("~");
+    expect(redactHomePath(POSIX_MARKER, "/home/someoneelse")).toBe("~");
+    expect(redactHomePath("/Users/privuser/x", "/Users/other")).toBe("~");
   });
 
   test("leaves non-home text untouched", () => {

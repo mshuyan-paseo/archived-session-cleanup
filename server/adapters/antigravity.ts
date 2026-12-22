@@ -394,8 +394,8 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       return {
         items: [],
         warnings: [
-          // ASC-A2 (dispatch 140-B): the warning is rendered verbatim in the audit
-          // panel; redact the private home prefix before it leaves the adapter.
+          // ASC-A2 (dispatch 140-B, all-paths since 144-M): the warning is rendered
+          // in the audit panel; redact every absolute path before it leaves the adapter.
           redactAbsolutePaths(
             `antigravity conversation scan failed: cannot access ${dbPath}: ${errorMessage(error, "unknown error")}`,
           ),
@@ -453,7 +453,9 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
         realBrainDir = await resolveContainedBrainRoot(baseDir);
       } catch (error) {
         warnings.push(
-          `antigravity brain orphan scan refused: ${errorMessage(error, "unknown error")}`,
+          redactAbsolutePaths(
+            `antigravity brain orphan scan refused: ${errorMessage(error, "unknown error")}`,
+          ),
         );
       }
       if (realBrainDir !== null) {
@@ -491,7 +493,9 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           });
         } catch (error) {
           warnings.push(
-            `antigravity brain orphan scan: cannot verify ${id}: ${errorMessage(error, "unknown error")}`,
+            redactAbsolutePaths(
+              `antigravity brain orphan scan: cannot verify ${id}: ${errorMessage(error, "unknown error")}`,
+            ),
           );
         }
       }
@@ -525,7 +529,9 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           });
         } catch (error) {
           warnings.push(
-            `antigravity jetbox tmp scan: cannot verify ${entry.name}: ${errorMessage(error, "unknown error")}`,
+            redactAbsolutePaths(
+              `antigravity jetbox tmp scan: cannot verify ${entry.name}: ${errorMessage(error, "unknown error")}`,
+            ),
           );
         }
       }

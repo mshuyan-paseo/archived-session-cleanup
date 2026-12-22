@@ -67,8 +67,12 @@ describe("Dispatch 137-A S1: bounded teardown helper (SW-01 port)", () => {
     const homePath = join(homedir(), "asc-teardown-fixture");
     await t.closeWithTimeout("rm tempDir", async () => { throw new Error(`ENOTEMPTY: directory not empty, rm '${homePath}'`); });
     expect(t.notes).toHaveLength(1);
-    expect(t.notes[0]).toContain("~");
+    // Dispatch 144-M: the shared whole-path contract replaces the entire home
+    // path with the repo placeholder (no `~` + suffix fragment survives).
+    expect(t.notes[0]).toContain("〔路径已脱敏〕");
+    expect(t.notes[0]).toContain("ENOTEMPTY: directory not empty");
     expect(t.notes[0]).not.toContain(homedir());
+    expect(t.notes[0]).not.toContain("asc-teardown-fixture");
   });
 
   test("S1-W1 wiring: verify-ui.mjs uses the bounded SW-01 teardown and guards setup failures", () => {

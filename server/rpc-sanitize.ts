@@ -1,7 +1,7 @@
 /**
- * ASC-A2 (dispatch 140-B): the ONE RPC registration boundary that sanitizes
- * private home-directory paths and credential material before anything leaves
- * the plugin server for the host / client.
+ * ASC-A2 (dispatch 140-B, rules unified by 144-M): the ONE RPC registration
+ * boundary that sanitizes diagnostic text before anything leaves the plugin
+ * server for the host / client.
  *
  * Unified approach (dispatch 140-B 脱敏类立项统一做法):
  *  - throws are wrapped HERE at the registration boundary, not per handler;
@@ -14,8 +14,10 @@
  *  - redaction runs BEFORE the length cap (secret straddling the boundary can
  *    never leak a fragment).
  *
- * Server-only: os.homedir() is available here. The shared client-safe sanitize
- * core stays node-import-free; this module is the server-side home authority.
+ * Redaction rules live in the fleet shared module `shared/private-text-redaction.ts`
+ * (via the repo facade `shared/sanitize.ts`): every absolute path (apostrophe /
+ * space / colon forms included), credentials and e-mail addresses are masked with
+ * the repo placeholders; no repo-local path/credential regex remains.
  *
  * Every RPC in index.server.ts MUST be registered through `handleSanitized`.
  * The wrapped handler carries the `SANITIZED_RPC` symbol so the contract test
@@ -25,7 +27,7 @@
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 
-import { capText, redactPathsAndSecrets } from "../shared/sanitize";
+import { sanitizeDisplayText } from "../shared/sanitize";
 
 /** Marks a handler registered through the sanitizing boundary. */
 export const SANITIZED_RPC = Symbol("archived-session-cleanup.sanitized-rpc");
@@ -35,10 +37,8 @@ const DIAGNOSTIC_STRING_KEYS = new Set(["error", "detail", "lastError", "message
 /** Diagnostic string-array fields (e.g. audit/scan warnings rendered verbatim). */
 const DIAGNOSTIC_ARRAY_KEYS = new Set(["warnings"]);
 
-const DISPLAY_CAP = 500;
-
 function sanitizeDiagnosticText(text: string): string {
-  return capText(redactPathsAndSecrets(text), DISPLAY_CAP);
+  return sanitizeDisplayText(text);
 }
 
 /**
