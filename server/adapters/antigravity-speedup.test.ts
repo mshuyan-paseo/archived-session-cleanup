@@ -202,7 +202,7 @@ describe("deleteNativeBatch: regular / zero-step CLI batching", () => {
     expect(out.get(absent[1]!)).toBe("missing");
   });
 
-  test("a residual id the batch failed to remove auto-falls back to per-item deleteNative", async () => {
+  test("M2: a residual id the batch failed to remove is left unsettled for the caller's live-rechecked fallback", async () => {
     const ids = [uuid(1), uuid(2), uuid(3)];
     await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
     for (const id of ids) await makeConversationFile(id);
@@ -219,15 +219,18 @@ describe("deleteNativeBatch: regular / zero-step CLI batching", () => {
       env: {},
       runCommand,
     });
-    // 1 batch call + 2 per-item fallback calls (the residual ids).
-    expect(calls).toHaveLength(3);
+    // Dispatch 137-A M2: ONLY the batch call runs. The adapter never physically
+    // deletes in an internal fallback — residual ids stay UNSETTLED so the
+    // caller's single-source live re-check runs immediately before the fallback
+    // delete (a late sharer during the batch window must be refused).
+    expect(calls).toHaveLength(1);
     expect(idsOfArgs(calls[0]!)).toEqual(ids);
-    expect(idsOfArgs(calls[1]!)).toEqual([ids[1]!]);
-    expect(idsOfArgs(calls[2]!)).toEqual([ids[2]!]);
-    for (const id of ids) expect(out.get(id)).toBe("deleted");
+    expect(out.get(ids[0]!)).toBe("deleted");
+    expect(out.get(ids[1]!)).toBeUndefined();
+    expect(out.get(ids[2]!)).toBeUndefined();
   });
 
-  test("a batch CLI error / lock conflict falls back to per-item deleteNative", async () => {
+  test("M2: a batch CLI error / lock conflict leaves every target unsettled for the caller's live-rechecked fallback", async () => {
     const ids = [uuid(1), uuid(2), uuid(3)];
     await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
     for (const id of ids) await makeConversationFile(id);
@@ -244,9 +247,11 @@ describe("deleteNativeBatch: regular / zero-step CLI batching", () => {
       env: {},
       runCommand,
     });
-    expect(calls).toHaveLength(4); // 1 failed batch + 3 per-item
+    // Dispatch 137-A M2: the failed batch settles nothing; no per-item CLI call
+    // happens inside the adapter. The caller re-checks live, then deletes.
+    expect(calls).toHaveLength(1);
     expect(idsOfArgs(calls[0]!)).toEqual(ids);
-    for (const id of ids) expect(out.get(id)).toBe("deleted");
+    for (const id of ids) expect(out.get(id)).toBeUndefined();
   });
 
   test("slices into batches of at most ANTIGRAVITY_CLI_BATCH_SIZE (25)", async () => {

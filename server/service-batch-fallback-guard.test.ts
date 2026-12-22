@@ -450,3 +450,115 @@ describe("G1-ASC-01: batch post-delete settle is never aborted or budget-skipped
     expect(gateway.deleteAgent).not.toHaveBeenCalledWith("ag-1");
   });
 });
+
+/**
+ * Dispatch 137-A M2 (audit-136-z1 必修): the adapter-INTERNAL per-item fallback
+ * bypassed the live shared re-check. F1-01 above modeled the internal fallback
+ * ALSO failing (lock held throughout), so the unsettle → service re-check path
+ * was exercised. The worst case left open: the batch CLI fails on a transient
+ * lock, the lock window ENDS during the adapter's internal lock backoff, and a
+ * late sharer claims the same native id meanwhile — the old internal fallback
+ * then physically deletes and settles "deleted", and the service finishes the
+ * Paseo record deletion WITHOUT any re-check (G1-ASC-01 settled path).
+ *
+ * Fix contract: the adapter internal fallback never physically deletes / settles;
+ * it leaves the targets UNSETTLED so the caller's single-source authoritative
+ * re-check (service recheckLiveBeforeDelete / reconciler deleteAndAudit) runs
+ * immediately before the per-item fallback delete. These tests drive the REAL
+ * adapter + REAL service batch path; the CLI mock fails ONLY the first (batch)
+ * call and succeeds afterwards — the exact worst-case lock-release timing.
+ */
+describe("Dispatch 137-A M2: batch failure with lock release before fallback — internal fallback must not bypass the live re-check", () => {
+  test("M2 worst case: late sharer claims z1 while the lock releases → fallback refuses provider_shared, native data intact", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    liveAgents = [agRecord("ag-0", z1), agRecord("ag-1", z2)];
+    let cliCallCount = 0;
+    cliMocks.run.mockImplementation(async (_deps: unknown, _ids: unknown, _program: unknown, args: string[]) => {
+      cliCalls.push(args);
+      cliCallCount += 1;
+      if (cliCallCount === 1) {
+        // The injection lands INSIDE the batch CLI failure window — after the
+        // shard re-check captured its snapshot, before any fallback delete.
+        liveAgents.push(sharer("late-sharer", z1));
+        guardState.seq += 1;
+        throw new Error("database is locked by another process");
+      }
+      // The lock window has ENDED: any per-item CLI call now succeeds. The old
+      // adapter-internal fallback physically deletes here without a re-check.
+      const ids = args.slice(3);
+      await deleteFromStore(ids);
+      return { stdout: `Cleaned ${ids.length}`, stderr: "" };
+    });
+
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      env: { ANTIGRAVITY_HOME: root },
+      liveListGuard: guard,
+      onResult: (result) => {
+        settled.push(result);
+      },
+    });
+
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    expect(cliCalls[0]!.slice(3)).toEqual([z1, z2]);
+    const byId = new Map(outcome.results.map((result) => [result.agentId, result]));
+    expect(byId.get("ag-0")).toMatchObject({
+      status: "provider_shared",
+      providerDeleted: false,
+      paseoDeleted: false,
+      error: "Provider session is shared by another Paseo record",
+      nativeSessionId: z1,
+    });
+    expect(byId.get("ag-1")).toMatchObject({ status: "deleted", providerDeleted: true, paseoDeleted: true });
+    // No per-item CLI call ever targeted the claimed id — no physical delete attempt.
+    expect(cliCalls.some((call) => call.length === 4 && call[3] === z1)).toBe(false);
+    // Native data + Paseo record of the claimed target survive; the sharer stays live.
+    await expect(stat(path.join(root, "conversations", `${z1}.db`))).resolves.toBeDefined();
+    expect(await summaryRowExists(z1)).toBe(true);
+    expect(liveAgents.some((agent) => agent.id === "ag-0")).toBe(true);
+    expect(liveAgents.some((agent) => agent.id === "late-sharer")).toBe(true);
+    // The still-safe target is fully cleaned by the caller's re-checked fallback.
+    await expect(stat(path.join(root, "conversations", `${z2}.db`))).rejects.toThrow();
+    expect(await summaryRowExists(z2)).toBe(false);
+    expect(liveAgents.some((agent) => agent.id === "ag-1")).toBe(false);
+    expect(settled.find((result) => result.agentId === "ag-0")).toMatchObject({
+      status: "provider_shared",
+      nativeSessionId: z1,
+    });
+  });
+
+  test("M2 control: batch fails and lock releases with NO sharer → caller fallback still deletes both", async () => {
+    const [z1, z2] = [uuid(1), uuid(2)];
+    await makeSummaryDb([[z1, 0], [z2, 0]]);
+    await makeConversationFile(z1);
+    await makeConversationFile(z2);
+    liveAgents = [agRecord("ag-0", z1), agRecord("ag-1", z2)];
+    let cliCallCount = 0;
+    cliMocks.run.mockImplementation(async (_deps: unknown, _ids: unknown, _program: unknown, args: string[]) => {
+      cliCalls.push(args);
+      cliCallCount += 1;
+      if (cliCallCount === 1) throw new Error("database is locked by another process");
+      const ids = args.slice(3);
+      await deleteFromStore(ids);
+      return { stdout: `Cleaned ${ids.length}`, stderr: "" };
+    });
+
+    const outcome = await cleanupArchivedSessions(["ag-0", "ag-1"], {
+      paseo,
+      gateway,
+      env: { ANTIGRAVITY_HOME: root },
+      liveListGuard: guard,
+    });
+
+    expect(outcome.results.map((result) => result.status)).toEqual(["deleted", "deleted"]);
+    await expect(stat(path.join(root, "conversations", `${z1}.db`))).rejects.toThrow();
+    await expect(stat(path.join(root, "conversations", `${z2}.db`))).rejects.toThrow();
+    expect(await summaryRowExists(z1)).toBe(false);
+    expect(await summaryRowExists(z2)).toBe(false);
+    expect(liveAgents).toEqual([]);
+  });
+});

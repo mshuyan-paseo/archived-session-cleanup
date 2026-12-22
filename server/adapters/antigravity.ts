@@ -101,6 +101,38 @@ function isFileMissing(error: unknown): boolean {
   return code === "ENOENT" || code === "ENOTDIR";
 }
 
+/**
+ * S8 (dispatch 137-A, audit-136-z1): resolve the brain root fail-closed.
+ * <root>/brain must be a regular directory (never a symlink/junction) whose
+ * realpath stays strictly inside the data root's realpath. Returns null when
+ * the brain root is absent; throws on any link/out-of-root shape so neither
+ * the orphan scan nor the confirmed manual repair can follow an escaping root
+ * and rm -rf an external directory. Error text carries no filesystem paths.
+ */
+async function resolveContainedBrainRoot(baseDir: string): Promise<string | null> {
+  const brainDir = path.join(baseDir, "brain");
+  let info;
+  try {
+    info = await lstat(brainDir);
+  } catch (error) {
+    if (isFileMissing(error)) return null;
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(
+      "Refusing Antigravity brain root: brain is not a regular directory (symlink/junction escape guard)",
+    );
+  }
+  const realBaseDir = await realpath(baseDir);
+  const realBrainDir = await realpath(brainDir);
+  if (!realBrainDir.startsWith(realBaseDir + path.sep)) {
+    throw new Error(
+      "Refusing Antigravity brain root: brain resolves outside the data root (symlink/junction escape guard)",
+    );
+  }
+  return realBrainDir;
+}
+
 /** True when the path exists; ENOENT/ENOTDIR is false, any other error throws. */
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -260,9 +292,14 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
    *  - issues ONE batch CLI call for the existing ids;
    *  - post-verifies every id with ONE read-only query (store + disk); only
    *    confirmed-gone ids are "deleted";
-   *  - auto-falls back to per-item deleteNative (with the lock backoff) on any
+   *  - leaves every target the batch could not confirm-gone UNSETTLED on any
    *    batch error, residual, or unverifiable result — never a false "deleted".
-   * Targets the batch cannot settle are omitted so the caller can fall back.
+   * M2 (dispatch 137-A, audit-136-z1): the adapter NEVER physically deletes in
+   * an internal fallback. Unsettled targets return to the caller's single-source
+   * authoritative live re-check (service.ts recheckLiveBeforeDelete /
+   * reconciler.ts deleteAndAudit → verifyLiveBeforeHardDelete), which runs
+   * IMMEDIATELY before the per-item deleteNative (with the lock backoff). A
+   * sharer claiming a native id during the batch window is refused there.
    */
   async deleteNativeBatch(
     targets: NativeTarget[],
@@ -331,7 +368,11 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
           out.set(entry.id, "deleted");
           continue;
         }
-        await settleAntigravityBatchItem(out, entry.target, dependencies, perItem);
+        // M2 (dispatch 137-A): do NOT delete + settle here. The batch CLI failed,
+        // left a residual, or is unverifiable: leave the target UNSETTLED so the
+        // caller's live re-check runs immediately before the fallback delete.
+        // The old internal per-item fallback bypassed that re-check and could
+        // physically delete a native session a late sharer had just claimed.
       }
     }
     return out;
@@ -400,12 +441,23 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       }
       const brainDir = path.join(baseDir, "brain");
       let brainEntries: Dirent[] = [];
+      let realBrainDir: string | null = null;
+      // S8: lstat the brain root BEFORE following it — a symlink/junction at
+      // <root>/brain must never redirect enumeration outside the data root.
       try {
-        brainEntries = await readdir(brainDir, { withFileTypes: true });
+        realBrainDir = await resolveContainedBrainRoot(baseDir);
       } catch (error) {
-        if (!isFileMissing(error)) throw error;
+        warnings.push(
+          `antigravity brain orphan scan refused: ${errorMessage(error, "unknown error")}`,
+        );
       }
-      const realBrainDir = brainEntries.length > 0 ? await realpath(brainDir) : null;
+      if (realBrainDir !== null) {
+        try {
+          brainEntries = await readdir(brainDir, { withFileTypes: true });
+        } catch (error) {
+          if (!isFileMissing(error)) throw error;
+        }
+      }
       for (const entry of brainEntries) {
         const id = entry.name;
         // Dirent.isDirectory() is false for symlinks; lstat re-checks below.
@@ -520,7 +572,14 @@ async function deleteBrainOrphan(
       `Refusing Antigravity brain orphan delete: ${id} is not a regular directory`,
     );
   }
-  const realBrainDir = await realpath(brainDir);
+  // S8: the brain root itself must be a regular directory strictly inside the
+  // data root; a symlink/junction at <root>/brain must never let the rm escape.
+  const realBrainDir = await resolveContainedBrainRoot(baseDir);
+  if (realBrainDir === null) {
+    throw new Error(
+      `Refusing Antigravity brain orphan delete: brain root is missing for ${id} (fail-closed)`,
+    );
+  }
   const realDir = await realpath(dirPath);
   if (!realDir.startsWith(realBrainDir + path.sep)) {
     throw new Error(

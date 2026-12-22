@@ -15,8 +15,9 @@ import { readEnvValue } from "./env";
  * `projects/workspaces.json` projection is gone — no code path reads it.
  *
  * `resolvePaseoHome` remains because the plugin's OWN durable state (pending
- * cleanup queue, deletion audit log) and the local daemon credential/address
- * files still live under the Paseo home directory.
+ * cleanup queue, deletion audit log) and the local daemon endpoint discovery
+ * files (config.json / paseo.pid, 0.22+ owner IPC / loopback) still live under
+ * the Paseo home directory.
  */
 
 export function resolvePaseoHome(env: NodeJS.ProcessEnv = process.env): string {

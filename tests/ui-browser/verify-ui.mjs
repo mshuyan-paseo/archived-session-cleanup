@@ -1,7 +1,7 @@
 /**
  * verify:ui — real-browser DOM render + real-click E2E gate (dispatch 82-B1, R26 G2).
  *
- * Runs the REAL plugin client inside the faithful Paseo 0.22.1 PageLayout shell
+ * Runs the REAL plugin client inside the faithful Paseo 0.22.2 PageLayout shell
  * (tests/ui-browser/browser-host.jsx) in headless Chromium/Edge via playwright-core.
  * Every scenario asserts real layout pixels (getBoundingClientRect / scrollHeight /
  * clientHeight) and drives real mouse clicks; the RPC double models the server
@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launchHeadlessChromium } from './launch-chromium.mjs';
+import { createBoundedTeardown } from './teardown.ts';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const hostFile = join(repoRoot, 'tests', 'ui-browser', 'browser-host.jsx');
@@ -34,20 +35,50 @@ const bundle = await build({
   }],
 });
 const html = `<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:0;height:100%}body{font:14px system-ui;color:#1a1a1e;background:#fff}#root{height:100vh}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
-const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
-await new Promise((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise));
-const browser = await launchHeadlessChromium();
-const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
-page.setDefaultTimeout(15000);
+// S1 (dispatch 137-A, SW-01 port): handles are created inside a guarded setup so
+// a setup failure (e.g. browser launch) still cleans up — no leaked server handle
+// keeping the node --test worker alive. Teardown is bounded and fault-isolated.
+let server;
+let browser;
+let page;
 const pageErrors = [];
 const consoleErrors = [];
-page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message));
-page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
-await page.goto(`http://127.0.0.1:${server.address().port}`);
+const runBoundedTeardown = async () => {
+  const teardown = createBoundedTeardown();
+  const killBrowser = () => browser?.process()?.kill('SIGKILL');
+  if (page) await teardown.closeWithTimeout('page.close', () => page.close());
+  if (browser) {
+    await teardown.closeWithTimeout('browser.close', async () => {
+      try {
+        await browser.close();
+      } catch (err) {
+        try { killBrowser(); } catch { /* process may already be gone */ }
+        throw err;
+      }
+    }, { onTimeout: killBrowser });
+  }
+  if (server) {
+    server.closeAllConnections?.();
+    await teardown.closeWithTimeout('server.close', () => new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))));
+  }
+  teardown.report('[verify:ui]');
+};
+try {
+  server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
+  await new Promise((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise));
+  browser = await launchHeadlessChromium();
+  page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
+  page.setDefaultTimeout(15000);
+  page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message));
+  page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+} catch (setupError) {
+  await runBoundedTeardown();
+  throw setupError;
+}
 
 after(async () => {
-  await browser.close();
-  await new Promise((resolvePromise) => server.close(resolvePromise));
+  await runBoundedTeardown();
 });
 
 const fx = (fn, arg) => page.evaluate(fn, arg);
@@ -252,4 +283,49 @@ test('unmount during a running task stops polling without late setState errors',
   await page.waitForTimeout(1300);
   assert.deepEqual(pageErrors, [], 'no page error after unmount');
   assert.deepEqual(consoleErrors, [], 'no late setState / console error after unmount');
+});
+
+test('390×844 移动窄屏：真实布局无横向溢出且完整点击流可用', async () => {
+  // O7 (dispatch 137-A): the real host sets layout.compact on phones / narrow
+  // windows; mount the REAL screen with compact:true at a phone viewport and
+  // assert real geometry (no horizontal overflow, nothing clipped) plus a real
+  // select → inline-confirm → cancel click flow.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await resetAndMount({ count: 3, prefix: 'm' }, { compact: true });
+  await page.waitForSelector('[data-testid="archived-session-m1"]');
+  const layout = await fx(() => {
+    const shell = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+    const content = document.querySelector('[data-testid="archived-session-content"]');
+    const row = document.querySelector('[data-testid="archived-session-m1"]');
+    const rContent = content.getBoundingClientRect();
+    const rRow = row.getBoundingClientRect();
+    return {
+      docScrollWidth: document.documentElement.scrollWidth,
+      shellScrollWidth: shell?.scrollWidth ?? 0,
+      shellClientWidth: shell?.clientWidth ?? 0,
+      contentRight: rContent.right,
+      contentHeight: rContent.height,
+      rowRight: rRow.right,
+      rowHeight: rRow.height,
+    };
+  });
+  assert.ok(layout.docScrollWidth <= 390, `document overflows horizontally: ${JSON.stringify(layout)}`);
+  assert.ok(layout.shellScrollWidth <= layout.shellClientWidth + 1, `host scroll shell overflows: ${JSON.stringify(layout)}`);
+  assert.ok(layout.contentHeight > 0 && layout.contentRight <= 391, `plugin content clipped: ${JSON.stringify(layout)}`);
+  assert.ok(layout.rowHeight > 0 && layout.rowRight <= 391, `session row clipped: ${JSON.stringify(layout)}`);
+  // Real click flow at the narrow viewport: select → inline confirm → cancel.
+  await page.getByRole('checkbox', { name: '选择 归档会话 m1 以清理' }).click();
+  await page.getByRole('button', { name: '永久删除 归档会话 m1' }).click();
+  await rowByLabel('确认永久删除').waitFor({ state: 'visible' });
+  const confirmRect = await fx(() => {
+    const row = document.querySelector('[data-row-label="确认永久删除"]');
+    const r = row.getBoundingClientRect();
+    return { right: r.right, height: r.height };
+  });
+  assert.ok(confirmRect.height > 0 && confirmRect.right <= 391, `inline confirm clipped: ${JSON.stringify(confirmRect)}`);
+  await actionButton('保留此会话', '取消').click();
+  await rowByLabel('确认永久删除').waitFor({ state: 'detached' });
+  assert.equal(await fx(() => window.fixture.items.length), 3, 'cancel keeps all data');
+  assert.deepEqual(pageErrors, [], 'no page error at the mobile viewport');
+  await page.setViewportSize({ width: 1200, height: 900 });
 });

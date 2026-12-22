@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-21`
+- 最后更新：`2026-12-22`（派单 137-A：M2 adapter 内部回退单源复检根治、S8 brain 根链接防逃逸、S1 verify:ui 有界收尾、O6 陈旧凭据注释清理、O7 窄屏真实浏览器覆盖、C1 底线抬升 >=0.22.2）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -21,6 +21,8 @@
   8. 并发 `inflight` 守卫（`G1-ASC-02`）：`createLiveListReader` 仅在观测健康且 `inflight.seq === guard.getMutationSeq()` 时合并复用在途请求，并防止更旧 `seqBefore` 的晚归请求倒灌缓存。
   9. Windows 环境变量大小写统一（`G1-ASC-03`）：`server/env.ts` 在 `win32` 下按小写键合并 `overlay` 与剔除 `PARENT_SESSION_ENV_VARS`，并大小写不敏感读取 `PATH`/`APPDATA`/`XDG_DATA_HOME`/`OPENCODE_DB`/`CLAUDE_CONFIG_DIR`/`PASEO_HOME`/`COMSPEC`/`SystemRoot`。
   10. 卸载防错位 Toast（`G1-ASC-06`）：`cleanup-screen.tsx` 卸载时递增 `loadGeneration` 并于 `try`/`catch`/`finally` 检查 `alive.current`。
+  11. 派单 137-A M2（audit-136-z1 必修，adapter 内部回退绕过 live 复检根治）：`antigravityAdapter.deleteNativeBatch` 在批量 CLI 失败/残留/不可验证时**绝不**在 adapter 内部逐项物理删除并结算 `deleted`——未确认消失的目标一律保持未结算，交回调用方单源权威复检（`service.ts` `recheckLiveBeforeDelete` / `reconciler.ts` `deleteAndAudit` → `verifyLiveBeforeHardDelete`）紧邻逐项 `deleteNative`（含锁退避）前执行。最坏时序对抗：批量 CLI 瞬时锁失败、锁窗在回退前结束（逐项 CLI 可成功）、晚到共享者在批量失败窗口内认领同一原生 ID → 回退拒绝 `provider_shared`，原生数据与 Paseo 记录完好，且绝无针对被认领 ID 的逐项 CLI 调用；无共享者时调用方回退仍正常删除（不过度拒绝）。
+  12. 派单 137-A S1/O7（verify:ui 门禁稳健与移动覆盖）：verify:ui 收尾移植 SW-01 有界模式（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，不吞主失败、不翻退出码），顶层 setup 抛错同样清理 server/浏览器句柄不泄漏；新增 `390×844` 手机视口真实浏览器用例（真实宿主窄屏 `layout.compact:true` 契约）：document/宿主滚动壳体零横向溢出、内容/行/内联确认框无裁切、真实勾选→内联确认→取消点击流保数据。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
@@ -54,6 +56,16 @@
   - `server/env-windows.test.ts` :: `createProviderLaunchResolver merges overlay PATH case-insensitively and strips mixed-case parent session vars on win32`
   - `server/env-windows.test.ts` :: `opencode version probe differentiates Windows mixed-case Path values`
   - `client/cleanup-screen.test.tsx` :: `G1-ASC-06: unmount while list() is in flight suppresses late error toast`
+  - `server/service-batch-fallback-guard.test.ts` :: `M2 worst case: late sharer claims z1 while the lock releases`
+  - `server/service-batch-fallback-guard.test.ts` :: `M2 control: batch fails and lock releases with NO sharer`
+  - `server/adapters/antigravity-speedup.test.ts` :: `M2: a residual id the batch failed to remove is left unsettled`
+  - `server/adapters/antigravity-speedup.test.ts` :: `M2: a batch CLI error / lock conflict leaves every target unsettled`
+  - `tests/teardown-bounded.test.ts` :: `S1-U1: a never-settling close is rejected by the timeout cap`
+  - `tests/teardown-bounded.test.ts` :: `S1-U1b: the default timeout cap is 5s`
+  - `tests/teardown-bounded.test.ts` :: `S1-U2: a rejecting close is isolated`
+  - `tests/teardown-bounded.test.ts` :: `S1-U4: teardown diagnostics are home-redacted and capped`
+  - `tests/teardown-bounded.test.ts` :: `S1-W1 wiring: verify-ui.mjs uses the bounded SW-01 teardown`
+  - `tests/ui-browser/verify-ui.mjs` :: `390×844 移动窄屏`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -139,8 +151,9 @@
   3. 真实浏览器忠实 PageLayout 壳体内：体检→干跑预览断言数据零变更→硬删除确认框真实点击「取消」保留目标→「确认删除」执行并写审计、自动复检计数归零；205 条长列表在宿主滚动容器内可滚动触底、确认按钮像素可见（getBoundingClientRect）；设置屏内部 0 嵌套 ScrollView（宿主负责滚动）。
   4. ANTIGRAVITY_HOME 覆盖根 parity（派单 100-A G1-03）：注入 env 权威 → 注入 home 沙箱不逃逸真实 env → 真实 process.env → homedir 默认；扫描/brain/jetbox/批量预探针全部跟随覆盖根，默认根 fixture 行为不变（与 dsh/claude/opencode 的 *_HOME 镜像同构）。
   5. projectless 一致性（派单 100-A G1-05，宿主 0.22.0 COMPAT 门控）：托管 lean 连接 opt-in projectless_workspaces；完整性关键的全量活跃列表与工作区状态读取统一路由同一 opted-in 连接（createPaseoApi(leanClient)），context.paseo 保留给 hooks/config/hosts/单目标 refresh；未 opt-in 客户端收 remove 降级/过滤、opt-in 收完整 upsert（替身忠实宿主 compat 源码）；projectless 活跃会话进入共享保护（layer-2 残留排除、layer-3 硬删拒绝、清理 provider_shared），归档 projectless 会话可观察并可清理；跨主机 hosts.client 远端读取为宿主控制的上游边界（如实注明，不自建绕行）。
-  6. 宿主底线 >=0.22.0（派单 100-A）：0.22.0/0.22.1/1.0.0 可用，0.21.6 及以下拒绝。
+  6. 宿主底线 >=0.22.2（派单 137-A C1 抬升，原 100-A >=0.22.0）：0.22.2/0.23.0/1.0.0 可用，0.22.1 及以下拒绝（compatibility 测试随清单同步）。
   7. 慢快照不饿死首个批量硬删目标（`G1-ASC-04`）：`reconciler.ts` 将 `hardDeletesStarted` 递增从前置收集循环移至实际发起删除执行边界，确保首个 `brain_orphan` 或 `zero_step` 目标永不饿死。
+  8. 派单 137-A S8（brain 根符号链接/junction 防逃逸，audit-136-z1）：scan/delete 前 `lstat(<root>/brain)` 拒绝任何符号链接/junction，且 `realBrainDir` 必须严格包含于 `realpath(baseDir)` 内；指向数据根外部的链接根 → 扫描拒报 brain_orphan 并带 escape guard 警告、确认式手动修复 fail-closed 拒绝且外部用户数据完好；指向数据根内部的链接亦一律拒绝（fail-closed）；正常真实 brain 根扫描/删除行为不变。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
@@ -160,10 +173,14 @@
   - `server/paseo/gateway-projectless.test.ts` :: `an archived PROJECTLESS session is observable and cleanable`
   - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
   - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
-  - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.0 requirement`
+  - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.2 requirement`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single brain_orphan still executes the first target`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single zero_step target still executes the first target`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with 1 brain_orphan + 1 zero_step executes the first and budget-skips the second`
+  - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U1: scan refuses a junction/symlink brain root pointing outside`
+  - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U2: confirmed manual repair refuses a junction/symlink brain root`
+  - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U3: even a junction pointing INSIDE the data root is refused fail-closed`
+  - `server/adapters/antigravity-brain-escape.test.ts` :: `S8 control: a regular brain root still scans and deletes its stale orphan`
 
 ## 非目标与显式取舍
 
@@ -182,3 +199,4 @@
 - `2026-12-20`：派单 100-A 全量先红后绿根治（audit-98-g1 §2 六项 + 模板/底线同步）。G1-01 体检硬删真实批量路径执行期实时复检（brain 批前逐项、CLI 分片前逐项、perItem/回退紧邻删除前；最坏时序对抗：brain 执行期注入共享者，旧代码误删红 → 修后拒绝绿，10 连跑 0 失败）；G1-02 brain 批 fail-closed 逐项 failed + 继续后续类别；G1-03 resolveAntigravityRoot 镜像 ANTIGRAVITY_HOME（含横扫发现的 verifyBrainOrphanBatchSummary 第 5 处根）；G1-04 projectless 措辞更新为 0.22.0 opt-in 现状；G1-05 lean 连接 opt-in + 本地完整性读取统一路由（listLocalAgents/工作区状态），忠实宿主 compat 替身回归；G1-06 resync/重连快照 onError 包裹。底线抬升 >=0.22.0（compatibility 测试同步）。REQ-01 场景 5、REQ-02 场景 4、REQ-03 场景 3、REQ-06 场景 4/5/6 与 22 条新绑定。先红后绿：旧代码 32 条红基线留证 artifacts/optimize-check-97/fix-100a-asc/red-baseline.txt。依据 artifacts/optimize-check-97/audit-98-g1.md 与 dispatch-100a-asc.md。
 - `2026-12-21`：派单 120-A（0.22.2 全量自检根治，仅推 dev 不发版）：先红后绿修复 `G1-ASC-01`（批量硬删后置结算不受 abort/budget 中断，双点同修）、`G1-ASC-02`（`live-list.ts` 并发 `inflight` 序列守卫与防晚归倒灌）、`G1-ASC-03`（新增 `server/env.ts` 修复 Windows 环境变量大小写敏感）、`G1-ASC-04`（`reconciler.ts` 慢快照不饿死首目标）、`G1-ASC-06`（卸载后防错位 Toast）；`G1-ASC-05` SDK 三包升至 `0.22.2`（`requirements.paseo` 保持 `>=0.22.0`）；同步清理 `G1-MASTER-04` 旧 `readLocalCredentialText`/`legacyLocalCredential`/`sockPath` 死分支。红基线留证 `artifacts/self-check-0222/fix-120-a/red-baseline.log`。
 - `2026-12-21`：派单 102-A F1-01（audit-101-f1 §2.4 建议修复）根治清理批量 Antigravity CLI 失败回退的陈旧快照共享复核：回退分支不再复用分片期 `candidate.allRecords`，改为紧邻 `cleanupArchivedAgent` 前重跑 `recheckLiveBeforeDelete`（逐目标 refresh + 门控 reader 全量重读，失败 fail-closed），与 reconciler `deleteAndAudit` 的 G1-01 ③ 回退复检对称；同步移除 `agCandidates`/`verified` 不再消费的分片快照字段，杜绝陈旧快照残留。最坏时序对抗回归（真实 antigravityAdapter 批量路径 + 沙箱磁盘 + 真实 node:sqlite 夹具，CLI 仅在 runProviderCommand 边界拦截，批量 CLI 失败执行期注入共享者/解归档/读取失败）：旧代码 4 条红（误删/缺新鲜重读），修复后全绿，对照用例证明不过度拒绝；既有 service/cleanup 套件断言零削弱。REQ-01 新增验收场景 6 与 5 条绑定。红基线留证 artifacts/optimize-check-97/fix-102a-asc-ag/red-baseline.txt。依据 audit-101-f1.md 与 dispatch-102a-asc-ag-tail.md。
+- `2026-12-22`：派单 137-A（R46 集中根治，audit-136-z1 立项，基线 dev `83920e07` / v0.7.11，仅推 dev 不发版）：① M2 必修——`antigravityAdapter.deleteNativeBatch` 内部逐项回退不再物理删除并结算 `deleted`，未确认消失目标一律未结算交回 service/reconciler 单源权威 live 复检（102-A F1-01 仅覆盖内部回退也失败的路径，本轮补齐「锁窗在回退前结束 + 晚到共享者」最坏时序）；适配器级两条旧契约测试按 REQ-01 场景 11 更新为「未结算交回复检」（安全断言不削弱，端到端删除能力由 service 层对照用例证明）。② S8——新增 `resolveContainedBrainRoot`：scan/delete 前 lstat(brain) 拒符号链接/junction + realBrainDir 严格包含于 realpath(baseDir)，真实 junction/symlink 夹具先红后绿（旧代码扫描误报并 rm -rf 外部目录红 → 修后 fail-closed 拒绝、外部数据完好绿）。③ S1——verify:ui 移植 SW-01 有界收尾 + setup 失败守卫（新增 tests/ui-browser/teardown.ts 与 tests/teardown-bounded.test.ts）。④ O6——storage.ts/gateway.ts 三处 pre-0.22 凭据叙事注释更新为 0.22+ owner IPC endpoint 现时态。⑤ O7——verify:ui 新增 390×844 compact 真实浏览器几何与点击流用例。⑥ C1——`requirements.paseo` >=0.22.2（母版 137-M 对齐，sync-gates --apply），compatibility 测试与 REQ-06 场景 6 同步。先红后绿：旧代码 M2 最坏时序 1 红 + S8 三红 + S1 import 红 + 覆盖探针红，落盘 artifacts/self-check-133/fix-137a/red-baseline-asc.log（不入 Git）；修复后全门禁绿 + verify:ui 7/7。REQ-01 增补场景 11/12 与 10 条绑定、REQ-06 增补场景 8 与 4 条绑定。

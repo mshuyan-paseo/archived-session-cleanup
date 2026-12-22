@@ -171,7 +171,7 @@ const MAX_PAGES = 1000;
 
 /**
  * P2-D / R16 B1-1: observation init failures (daemon temporarily unreachable at
- * startup, credential not yet written) retry with bounded exponential backoff
+ * startup, owner IPC endpoint not yet published) retry with bounded exponential backoff
  * FOREVER instead of dying permanently until the next plugin reload. Only the
  * delay is capped (60s); the attempt count is unlimited, mirroring
  * paseo-island-reporter's capped-backoff reconnect precedent. A successful setup
@@ -654,7 +654,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     };
 
     // R16 B1-1: bounded exponential backoff with UNLIMITED retries. A transient
-    // startup failure (daemon not yet listening, credential not yet written)
+    // startup failure (daemon not yet listening, owner IPC endpoint not yet published)
     // recovers automatically instead of leaving observation dead until the next
     // plugin reload. Mirrors paseo-island-reporter's capped-backoff reconnect.
     const runAttempt = async (): Promise<void> => {
