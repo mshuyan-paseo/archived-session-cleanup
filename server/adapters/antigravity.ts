@@ -6,7 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
-import { redactHomePath } from "../../shared/sanitize";
+import { redactAbsolutePaths } from "../../shared/sanitize";
 import { extractNativeSessionId } from "./extract";
 import { allRows, openReadOnlySqlite } from "./sqlite";
 import type {
@@ -396,9 +396,8 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
         warnings: [
           // ASC-A2 (dispatch 140-B): the warning is rendered verbatim in the audit
           // panel; redact the private home prefix before it leaves the adapter.
-          redactHomePath(
+          redactAbsolutePaths(
             `antigravity conversation scan failed: cannot access ${dbPath}: ${errorMessage(error, "unknown error")}`,
-            context.home ?? homedir(),
           ),
         ],
       };
@@ -537,9 +536,8 @@ export const antigravityAdapter: ProviderLifecycleAdapter = {
       return {
         items: [],
         warnings: [
-          redactHomePath(
+          redactAbsolutePaths(
             `antigravity conversation scan failed: ${errorMessage(error, "unknown error")}`,
-            context.home ?? homedir(),
           ),
         ],
       };

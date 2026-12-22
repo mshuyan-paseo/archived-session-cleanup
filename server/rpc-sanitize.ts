@@ -22,12 +22,10 @@
  * can prove every registration is wrapped — a future bare `server.handle`
  * registration turns that test red automatically.
  */
-import { homedir } from "node:os";
-
 import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 
-import { capText, redactHomePath, redactSecretText } from "../shared/sanitize";
+import { capText, redactPathsAndSecrets } from "../shared/sanitize";
 
 /** Marks a handler registered through the sanitizing boundary. */
 export const SANITIZED_RPC = Symbol("archived-session-cleanup.sanitized-rpc");
@@ -39,8 +37,8 @@ const DIAGNOSTIC_ARRAY_KEYS = new Set(["warnings"]);
 
 const DISPLAY_CAP = 500;
 
-function sanitizeDiagnosticText(text: string, home: string): string {
-  return capText(redactHomePath(redactSecretText(text), home), DISPLAY_CAP);
+function sanitizeDiagnosticText(text: string): string {
+  return capText(redactPathsAndSecrets(text), DISPLAY_CAP);
 }
 
 /**
@@ -49,12 +47,11 @@ function sanitizeDiagnosticText(text: string, home: string): string {
  * Non-Error throws become a sanitized Error.
  */
 export function sanitizeThrownError(err: unknown): unknown {
-  const home = homedir();
   if (err instanceof Error) {
-    err.message = sanitizeDiagnosticText(err.message, home);
+    err.message = sanitizeDiagnosticText(err.message);
     return err;
   }
-  return new Error(sanitizeDiagnosticText(String(err), home));
+  return new Error(sanitizeDiagnosticText(String(err)));
 }
 
 /**
@@ -62,21 +59,21 @@ export function sanitizeThrownError(err: unknown): unknown {
  * Functional fields (any key not in the diagnostic sets) are preserved exactly,
  * including ids / cwd / title / operation paths the caller uses for operations.
  */
-export function redactDiagnosticFields(value: unknown, home: string): unknown {
+export function redactDiagnosticFields(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return value.map((item) => redactDiagnosticFields(item, home));
+    return value.map((item) => redactDiagnosticFields(item));
   }
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
       if (DIAGNOSTIC_STRING_KEYS.has(key) && typeof item === "string") {
-        out[key] = sanitizeDiagnosticText(item, home);
+        out[key] = sanitizeDiagnosticText(item);
       } else if (DIAGNOSTIC_ARRAY_KEYS.has(key) && Array.isArray(item)) {
         out[key] = item.map((entry) =>
-          typeof entry === "string" ? sanitizeDiagnosticText(entry, home) : redactDiagnosticFields(entry, home),
+          typeof entry === "string" ? sanitizeDiagnosticText(entry) : redactDiagnosticFields(entry),
         );
       } else {
-        out[key] = redactDiagnosticFields(item, home);
+        out[key] = redactDiagnosticFields(item);
       }
     }
     return out;
@@ -94,7 +91,6 @@ export function handleSanitized<C extends PluginRpcContract>(
   contract: C,
   handler: (input: RpcInput<C>, context: PluginHandlerContext) => RpcOutput<C> | Promise<RpcOutput<C>>,
 ): void {
-  const home = homedir();
   const wrapped = async (input: unknown, context: PluginHandlerContext): Promise<unknown> => {
     let result: unknown;
     try {
@@ -102,7 +98,7 @@ export function handleSanitized<C extends PluginRpcContract>(
     } catch (err) {
       throw sanitizeThrownError(err);
     }
-    return redactDiagnosticFields(result, home);
+    return redactDiagnosticFields(result);
   };
   Object.defineProperty(wrapped, SANITIZED_RPC, { value: true, enumerable: false });
   // The loose registration signature accepts the unknown-typed wrapper; the

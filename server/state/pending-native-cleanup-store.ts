@@ -34,11 +34,10 @@
  */
 
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import path from "node:path";
 
 import { sanitizeAuditError } from "../audit/audit-log";
-import { capText, redactHomePath, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
+import { capText, redactAbsolutePaths, redactSecretText, sanitizeErrorForLog } from "../../shared/sanitize";
 import { resolvePaseoHome } from "../storage";
 
 export interface PendingNativeCleanupItem {
@@ -209,7 +208,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
    * `filePath` stays intact for every filesystem operation and path comparison.
    */
   private logPath(p: string): string {
-    return redactHomePath(redactHomePath(p, this.paseoHome), homedir());
+    return redactAbsolutePaths(p);
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {

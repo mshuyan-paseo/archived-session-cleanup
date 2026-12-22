@@ -91,11 +91,66 @@ export function redactHomePath(text: string, homeDir: string): string {
 }
 
 /**
+ * ASC-A2 supplement (dispatch 140-B / 139 §5): redact ALL absolute paths from
+ * diagnostic text — not only home paths. Pure and client-safe (pattern-based,
+ * zero `node:` imports), so it converges the display / log / RPC-return funnels.
+ *
+ * Coverage (accepted against path-redaction-vectors.json, 20 synthetic samples):
+ *  - quoted absolute paths: the WHOLE quoted segment is masked (spaces / CJK
+ *    inside included), single or double quotes;
+ *  - Windows drive paths (back or forward slash), UNC `\\srv\share`, extended
+ *    `\\?\C:\...`, and `file:///` URLs;
+ *  - POSIX absolute paths (`/home/...`, `/Users/...`, `/opt/...`, `/srv/...`);
+ *  - unquoted paths containing spaces are consumed greedily up to a HARD
+ *    boundary (full-width CJK punctuation, quotes, control chars) — when the
+ *    boundary is unclear we over-mask rather than leave a fragment;
+ *  - normal URLs (`https://...`), MIME types (`audio/mpeg`), slash words
+ *    (`and/or`, `n/a`) and commands are NOT paths and stay intact (negative
+ *    lookbehind guards the path-start position).
+ *
+ * The placeholder carries a Chinese note so a processed English warning keeps
+ * its readable detail plus a Chinese explanation of the redaction. Functional
+ * data (ids / paths used for operations) must NOT be passed through this.
+ * Idempotent: the placeholder contains no path start, so a second pass is a
+ * no-op. Run BEFORE the length cap so no path fragment can ride above the cap.
+ */
+const PATH_PLACEHOLDER = "〔路径已脱敏〕";
+// Hard boundaries that end an unquoted path tail: control chars, quotes, angle
+// brackets / pipe, and full-width CJK punctuation (incl. the placeholder's own
+// brackets so a second pass never re-consumes it).
+const PATH_TAIL = "[^\\u0000-\\u001f'\"<>|，。；：！？、（）【】《》「」『』…—·〔〕]*";
+const ABS_START = /(?:[A-Za-z]:[\\/])|(?:\\\\)|(?:^\/)|(?:file:\/\/)/;
+
+export function redactAbsolutePaths(text: string): string {
+  let out = text;
+  // 1. file:// URLs (encoded spaces, no literal whitespace).
+  out = out.replace(/file:\/\/[^\s'"<>|]+/gi, PATH_PLACEHOLDER);
+  // 2. Quoted spans whose content is an absolute path: mask the whole segment.
+  out = out.replace(/(['"])((?:(?!\1)[\s\S])*)\1/g, (match, _quote, content: string) =>
+    ABS_START.test(content) ? PATH_PLACEHOLDER : match,
+  );
+  // 3. UNC / extended-length prefixes (before the drive rule so `\\?\C:` is whole).
+  out = out.replace(new RegExp("\\\\\\\\(?:\\?\\\\)?" + PATH_TAIL, "g"), PATH_PLACEHOLDER);
+  // 4. Windows drive paths; the drive letter must not be part of a larger word
+  //    (so `https:` is never read as a drive).
+  out = out.replace(new RegExp("(?<![A-Za-z0-9_])[A-Za-z]:[\\\\/]" + PATH_TAIL, "g"), PATH_PLACEHOLDER);
+  // 5. POSIX absolute paths; the leading `/` must sit at a path-start position
+  //    (not after a word char / colon / slash, so URLs and `audio/mpeg` survive).
+  out = out.replace(new RegExp("(?<![A-Za-z0-9_:/])/" + PATH_TAIL, "g"), PATH_PLACEHOLDER);
+  return out;
+}
+
+/** Composed diagnostic redaction: absolute paths first, then credential material. */
+export function redactPathsAndSecrets(text: string): string {
+  return redactSecretText(redactAbsolutePaths(text));
+}
+
+/**
  * Sanitized, length-capped error text for a LOG call: message only (never a raw object/stack),
  * redacted before capping. Pass the RESULT to console/log — never the raw error itself.
  */
 export function sanitizeErrorForLog(error: unknown, maxLen = 500): string {
-  return capText(redactSecretText(errorToMessage(error)), maxLen);
+  return capText(redactPathsAndSecrets(errorToMessage(error)), maxLen);
 }
 
 /**
@@ -108,7 +163,7 @@ export function sanitizeErrorForLog(error: unknown, maxLen = 500): string {
  */
 export function sanitizeDisplayError(error: unknown, fallback: string): string {
   const message = error instanceof Error && error.message.trim() ? error.message : fallback;
-  return capText(redactSecretText(message), 500);
+  return capText(redactPathsAndSecrets(message), 500);
 }
 
 /**
@@ -116,5 +171,5 @@ export function sanitizeDisplayError(error: unknown, fallback: string): string {
  * warning or a batch item error) before it reaches a user-visible warning/result surface.
  */
 export function sanitizeDisplayText(text: string): string {
-  return capText(redactSecretText(text), 500);
+  return capText(redactPathsAndSecrets(text), 500);
 }

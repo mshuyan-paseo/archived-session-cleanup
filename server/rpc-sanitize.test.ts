@@ -122,7 +122,7 @@ describe("redactDiagnosticFields: diagnostic redacted, FUNCTIONAL fields preserv
       warnings: [`warn ${POSIX_MARKER}`, "clean warning"],
       nested: { message: `nested ${WIN_MARKER}`, targetId: "t-1" },
     };
-    const out = redactDiagnosticFields(value, "C:\\Users\\RealUser") as Record<string, unknown>;
+    const out = redactDiagnosticFields(value) as Record<string, unknown>;
     expect(out.cwd).toBe(WIN_MARKER);
     expect(out.title).toBe(value.title);
     expect(out.agentId).toBe("ag-1");

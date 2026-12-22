@@ -6,7 +6,7 @@ import * as zlib from "node:zlib";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
-import { redactHomePath } from "../../shared/sanitize";
+import { redactAbsolutePaths } from "../../shared/sanitize";
 import { extractNativeSessionId } from "./extract";
 import type {
   AdapterDependencies,
@@ -410,9 +410,8 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         throw new Error(
           // ASC-A2 (dispatch 140-B): this refusal text reaches the cleanup result
           // error / UI; redact the private home prefix at the construction point.
-          redactHomePath(
+          redactAbsolutePaths(
             `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
-            dependencies.home ?? homedir(),
           ),
         );
       }
@@ -456,9 +455,8 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         warnings: [
           // ASC-A2 (dispatch 140-B): the warning is rendered verbatim in the audit
           // panel; redact the private home prefix before it leaves the adapter.
-          redactHomePath(
+          redactAbsolutePaths(
             `dsh: SQLite session backend detected at ${sqliteBackend}; the JSONL ephemeral-shell scan is withheld and native deletion is refused until the backend is adapted (fail-closed)`,
-            context.home ?? homedir(),
           ),
         ],
       };
