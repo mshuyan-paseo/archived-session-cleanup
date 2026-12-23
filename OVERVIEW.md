@@ -32,7 +32,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.12（2026-12-23）
 
 - 派单 152-A（SDK 精确对齐 Paseo 0.22.3，仅推 dev 不发版、不改版本号/tag）：`@getpaseo/plugin`、`@getpaseo/client`、`@getpaseo/protocol` 由精确 `0.22.2` 升至精确 `0.22.3`（锁文件随升，连带锁定的 relay 同为 0.22.3）；`requirements.paseo` 保持 `>=0.22.2`（无新接口依赖，0.22.2→0.22.3 的 plugin/client/protocol/relay 包除各自 package.json 外逐字节相同）。现时态 OVERVIEW SDK 叙述同步为 0.22.3，端口/宿主语义与历史记录保留；未改业务代码、版本号或母版脚本。
 - 派单 149（共享脱敏母版定稿同步，仅推 dev 不发版、不改版本号/tag）：经 `sync-gates --apply --repos archived-session-cleanup` 同步 `shared/private-text-redaction.ts`，定稿母版 SHA-256 `58e29410020bb707c3520ad3de4133b705f53e6b9eb8b01a5d458bf0d485d653`；新增导出 `isSensitiveKeyName`、中文凭据标签（密码/口令/密钥/令牌）与 `credential`/`credentials` 敏感词尾规则；只同步共享产物，无本仓业务代码改动。 全量门禁通过（typecheck/build:check/npm test/check-requirements/check-docs/check-log-sanitize/sync-gates --check）。
