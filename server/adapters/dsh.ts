@@ -16,7 +16,7 @@ import type {
   NativeTarget,
   ProviderLifecycleAdapter,
 } from "./types";
-import { errorMessage, isMissingSessionError } from "./util";
+import { errorMessage } from "./util";
 
 /**
  * DSH keeps native sessions under `<home>/.dsh`. Transcripts live in
@@ -427,7 +427,10 @@ export const dshAdapter: ProviderLifecycleAdapter = {
         )) || removed;
       return removed ? "deleted" : "missing";
     } catch (error) {
-      if (isMissingSessionError(error)) return "missing";
+      // 228-B / ASC-1 sweep: DSH never delegates deletion to a provider CLI here;
+      // every step is a local filesystem operation. A thrown error is a FAILURE
+      // that keeps the Paseo record and stays retryable — never re-type it from
+      // free error text as "missing" (which would strand surviving residue).
       throw error;
     }
   },

@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-24`（派单 224-B 阶段一+阶段二（阶段二仅推 `origin dev`，版本保持 `0.7.12`）：阶段二精准同步 224-M 定稿母版（SHA-256 `615c3d…`）与 475 条共享向量，`warning-throttle` 零窗口 `intervalMs:0` 边界微调并补断言，三仓完整门禁与全量测试通过；阶段一：ASC-01 取消闸门提成 `server/cancellation-gate.ts` 共用实现，reconciler 每处只读复核 await 后启动删除/归档均经闸门，取消后不启动新副作用、不写 repaired/deleted，已启动操作照常收尾审计；ASC-02 残留代际指纹 schema 兼容旧数据空 `provider`/`detectedAt`，补真实迁移条目经 RPC/快照合同解析与不误删回归；ASC-03 复活出队持久化失败按会话+代次节流，首条立即、每 60 秒最多一条带被抑制次数，成功/换代重置，LRU 键有界。前次 220-A 阶段二：同步 220-M 共享脱敏母版与 444 条向量及五出口回归；220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
+- 最后更新：`2026-12-24`（派单 228-B 阶段二（普通提交并推送 `origin dev`，版本保持 `0.7.12`、SDK `0.22.4`，不改 main/tag/不发版/不重载插件）：仅三仓 `sync-gates --apply` 同步 228-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`，PEM 私钥整块/未闭合 fail-closed）、`server/local-daemon-connection.ts`（SHA-256 `c779a7e2…`，ASC-2 SDK 诊断 logger 默认 `mode:"all"` 隐藏全部非主目录绝对路径，直接 `redactAndCapLog` 旧契约保留）与 487 条向量（SHA-256 `a494b1f3…`，475 保留 + 12 条 `d228m-*`）；新增 `server/fix228b-stage2-redaction.test.ts` 覆盖 display/display-error/log/直接 redactAndCapLog 的 PEM 整块单占位 `<REDACTED>`、截断 fail-closed 与 SDK logger 对 `/etc`、`/opt`、`C:\\ProgramData`、自定义盘符 `D:\\CorpSecrets`、UNC 共享路径的隐藏（家庭路径 `~`）及 SDK 内 PEM 整块遮蔽；`path-redaction-vectors.test.ts` 计数/标题更新 487、`NON_PATH_VECTOR` 增列 `d228m-`（PEM 为凭据非纯路径，仍由共享权威及显示/日志/RPC 全量覆盖）；本轮按派单只跑定向测试/类型与静态门禁，全量 `npm test` 留待 229 重写后发版前必跑）；前次 派单 228-B 阶段一（仅改工作树，不提交/不推送/不改版本号/main/tag/母版与向量夹具，版本保持 `0.7.12`、SDK `0.22.4`）：ASC-1 OpenCode CLI 重试报 `session not found` 不再早退 `missing` 跳过残留清理，改与 CLI 成功路径统一走只读 DB 行验证（仍存在/不可验证即抛错）→ 清理全部 session-keyed storage（part 目录先删、message 索引最后以支持失败重试续清）→ 全部清净才返回 `missing`/`deleted`；清理再失败继续抛错保留 Paseo 记录与残留队列可重试；同步加固 registry 与 DSH 不做自由文本错误到 missing 的二次改写；新增两轮重试真实回归，旧代码 5 红 → 修后 6 全绿）；前次 派单 224-B 阶段一+阶段二（阶段二仅推 `origin dev`，版本保持 `0.7.12`）：阶段二精准同步 224-M 定稿母版（SHA-256 `615c3d…`）与 475 条共享向量，`warning-throttle` 零窗口 `intervalMs:0` 边界微调并补断言，三仓完整门禁与全量测试通过；阶段一：ASC-01 取消闸门提成 `server/cancellation-gate.ts` 共用实现，reconciler 每处只读复核 await 后启动删除/归档均经闸门，取消后不启动新副作用、不写 repaired/deleted，已启动操作照常收尾审计；ASC-02 残留代际指纹 schema 兼容旧数据空 `provider`/`detectedAt`，补真实迁移条目经 RPC/快照合同解析与不误删回归；ASC-03 复活出队持久化失败按会话+代次节流，首条立即、每 60 秒最多一条带被抑制次数，成功/换代重置，LRU 键有界。前次 220-A 阶段二：同步 220-M 共享脱敏母版与 444 条向量及五出口回归；220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -151,7 +151,7 @@
   - `server/rpc-sanitize.test.ts` :: `a thrown marker error is sanitized and keeps its code; the handler is marked`
   - `server/rpc-sanitize.test.ts` :: `a returned marker in diagnostic fields is redacted; functional fields survive`
   - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all seven RPCs`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
   - `server/path-redaction-vectors.test.ts` :: `win-unquoted-space: an unquoted space path is fully redacted in the display funnel`
   - `server/path-redaction-vectors.test.ts` :: `unc-quoted-space: a quoted UNC segment with spaces is fully redacted`
   - `server/path-redaction-vectors.test.ts` :: `win-home-quoted-cjk: a long prefix across the 500 cap leaves no path fragment`
@@ -251,7 +251,7 @@
 - 自动化验证：
   - `server/fix218a-redaction.test.ts` :: `display, display-error, log, audit and RPC diagnostic funnels`
   - `server/fix218a-redaction.test.ts` :: `asset multipliers and semver package coordinates stay readable`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `audit snapshot A vs current queue entry B: deletion is refused with re-preview prompt and B stays queued intact`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `preview fingerprint A vs current generation B: confirmation is refused, B is untouched; confirming B's own fingerprint succeeds`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `generation changes while the pre-delete live guard awaits: post-await recheck refuses before deleteNative`
@@ -292,7 +292,7 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `server/fix218a-redaction.test.ts` :: `220-M display, display-error, log, audit and RPC diagnostic funnels mask quoted-@, domain-literal, Chinese-suffix and .mov exactly`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
 
 ### REQ-10：派单 224-B 阶段一+阶段二 一致性修复取消闸门、旧残留指纹合同、复活出队告警节流与 224-M 母版同步
 - 状态：`active`
@@ -322,6 +322,41 @@
   - `server/state/fix224b-asc-warning-throttle.test.ts` :: `the throttle key table is bounded: the oldest session is evicted while recent sessions stay throttled`
   - `server/state/fix224b-asc-warning-throttle.test.ts` :: `intervalMs: 0 never suppresses a repeated failure, even within the same millisecond`
 
+### REQ-11：派单 228-B 阶段一 ASC-1 OpenCode 重试报 not found 仍必须验证 DB 行并清理全部 storage 残留
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 228-B 阶段一，依据 `artifacts/self-check-204/final-zero-227-z2.md` ASC-1 必修缺陷终审立项）。**阶段一仅改工作树**：不提交、不推送、不改版本号/main/tag、不发版、不安装或重载插件、不改 `scripts/` 与共享脱敏母版/向量夹具/local-daemon-connection 副本（保持 `0.7.12` / `0.22.4`）；ASC-2 留待阶段二。
+- 原始需求：OpenCode 适配器不得在 CLI 报 session not found 时直接返回 `missing` 跳过原生残留清理。CLI 成功与 CLI 报不存在统一走「只读验证 DB 行确已不存在（仍存在则抛错，绝不报 missing）→ 执行 `cleanupOpenCodeSessionStorage` 清理全部 session-keyed storage 残留 → 全部清净后才返回 `deleted`/`missing`」；清理再次失败继续抛错以保留 Paseo 记录与残留队列可重试。仅当 DB 确实不存在且无 storage 残留时才允许返回 `missing`；仅保留 CLI 可执行文件缺失且 `openCodeDbAbsent` 证明全部候选 DB 与 storage 均无残留的快速 `missing`。
+- 验收场景与真实宿主契约：
+  1. **统一闭环**：`server/adapters/opencode.ts` `deleteNative` 捕获 `isMissingSessionError(error)` 时只记 `cliOutcome="missing"` 并继续执行 `verifyOpenCodeSessionRowGone(dependencies, sessionId, cliOutcome)` 与 `cleanupOpenCodeSessionStorage`；CLI 成功为 `deleted`，CLI not found 且全部清净返回 `missing`；`verifyOpenCodeSessionRowGone` 对所有现有候选 DB（OPENCODE_DB override、标准 opencode.db、opencode-<channel>.db）只读 `SELECT id FROM session WHERE id = ?`，missing 声称下仍有行则抛错文案含 `still present`/`refusing to report missing` 且从不含缺失类短语以免被二次分类；无法打开/查询/缺 node:sqlite 仍抛 `unverified`；storage 清理任何失败继续抛原始拒绝/IO 错误，Paseo 记录不删、残留队列保留可重试。
+  2. **全部 session-keyed storage 残留与可重试顺序**：清理 `storage/session_diff/<sid>.json`、`storage/session/<layout>/<sid>.json`、`message/<sid>/<msgId>.json` 对应的 `part/<msgId>/` 目录及 `message/<sid>/` 本体，其他会话/外部符号链接目标不动；228-B 起 part 目录先删、`message/<sid>/` 索引目录最后删，使任一部分删除失败时索引仍在，重试可重新枚举并续清全部 part，避免中途失败留下永久孤儿 part。
+  3. **真实两轮重试回归**：真实 SQLite DB 行 + 真实 `opencodeAdapter`/`deleteProviderSession`/`cleanupArchivedAgent`/目录/文件系统：首次 CLI 成功并真实删除 DB 行，但 `storage/message/<sid>` 为真实 junction/符号链接被拒绝 → `provider_failed`、Paseo 记录与外部载荷保留、session_diff 已删；第二次重试真实 CLI 报 `Session not found` → 仍执行只读验证与 storage 清理，同一障碍仍在 → 继续抛错 `provider_failed`、Paseo 记录不删；移除障碍后第三次重试返回 `missing`、全部残留清净后才删 Paseo 记录并 `deleted`。另覆盖：CLI not found 但 DB 行/损坏 DB 仍存在 → 抛 `still present`/`unverified` 且零清理零删记录；DB 已无行且清理成功 → 删除全部 session 残留（含 part）并保留其他会话残留后返回 `missing`；中途 part 障碍 → message 索引保留 → 清理后重试仍失败 → 移除障碍后第三轮清净返回 `missing`。
+  4. **其余 provider 适配器横扫**：Codex/Antigravity 仅调用 provider CLI 删除自身全部原生数据，无插件自管附属残留，CLI 明确 not found 时返回 `missing` 属最终成功；Claude 不调用 CLI，`missing` 由实际磁盘枚举（零匹配且无未验证符号链接）得出，subagent/衍生目录与 byproduct 先删、唯一 transcript 锚点最后删，任一副产物失败时锚点仍在、重试仍可定位续清；DSH 不调用 CLI，原先把 try 内任意文件系统错误按自由文本 `isMissingSessionError` 改写成 `missing` 的兜底已移除（改为原样抛错保留记录可重试）；registry facade 不再把适配器抛出的任意错误按自由文本改写成 `missing`（适配器是唯一分类者）。结论：除已修的 OpenCode 外无同类「重试报 not found 早退跳过自管附属残留清理」缺陷；DSH/registry 的文本重分类隐患一并加固。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `two failed retries keep the Paseo record and residue; only the clean third retry reports missing and deletes it`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found but the DB row survives: throws still-present, never returns missing, touches no storage and keeps the Paseo record`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found, DB row is really gone and storage cleanup succeeds: all session residue is removed before missing is returned`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found while the DB cannot be verified: fails closed as unverified, never missing`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `a mid-cleanup failure on part/<msgId> keeps message/<sid> as the retry index; the not-found retry still fails until the obstacle is cleared, then cleans every part before missing`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `deleteProviderSession propagates an adapter failure that merely mentions a missing-session phrase`
+
+### REQ-12：派单 228-B 阶段二 同步 228-M 母版（PEM 私钥整块脱敏、SDK 诊断日志隐藏非主目录路径）与 487 向量
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 228-B 阶段二；228-M 定稿母版与 `fix-228m/report-228m.md`，在本仓 228-B 阶段一已审核通过的工作树上普通提交推送 `origin dev`）。**不发版**：不改版本号/main/tag，不安装或重载插件，保持 `0.7.12` / `0.22.4`。
+- 原始需求：只对 `archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 执行 `node scripts/sync-gates.mjs --apply --repos ...` 同步 228-M 母版，不改其他仓；更新受影响向量计数与文档；本仓补 PEM 私钥整块遮蔽与 SDK 诊断日志隐藏非主目录绝对路径回归；不削弱旧断言；本轮按派单只跑 typecheck、build:check、check-requirements、check-docs、check-log-sanitize、sync check 与受影响定向测试，全量 `npm test` 留待派单 229 整体重写后、发版前必跑。
+- 验收场景与真实宿主契约：
+  1. **母版/连接模块/夹具精准同步**：`shared/private-text-redaction.ts` SHA-256 `13a1fb2628dffe8560e439c0331f41fac309b2d61801c3f612d5d7a80b76587e`、`server/local-daemon-connection.ts` SHA-256 `c779a7e20c00c7bd9b59f1c09259a84ff4f0a5e669f47e98c0c6619fff747cf8`、`server/__fixtures__/path-redaction-vectors.json` SHA-256 `a494b1f3b19b2a2e1f578bc606237b9482c13d98a497c1cb6b6255358661255a` 均与顶层模板逐字节一致；向量 487 条（既有 475 保留 + 12 条 `d228m-*`）；`sync-gates.mjs --check --repos <三仓>` 全绿。
+  2. **PEM 私钥整块脱敏（ASC 生产出口）**：新增 `server/fix228b-stage2-redaction.test.ts`，全合成假 RSA 私钥（头、多行体、仅 12 字符短末行 `YXRlcmlhbC4=`、尾；解码仅说明 NOT a real private key）经 `sanitizeDisplayText`、`sanitizeDisplayError(new Error(...))`、`sanitizeErrorForLog`（字符串与 Error）、直接 `redactAndCapLog` 后，头/全部体行/短末行/尾整体替换为**单个** `<REDACTED>`，前后文保留（换行折叠语义按各出口既有契约），恰好一个占位、≤500、幂等、零残片；未闭合截断 `BEGIN OPENSSH PRIVATE KEY` 头及 PEM 形状负载按母版 fail-closed 吞并至首个非 PEM 形状诊断行（含连字符的诊断行保留），显示与日志出口均无头/体行/短尾外泄。`redactAbsolutePaths` 仍是纯路径函数，PEM 凭据遮蔽由共享权威凭据阶段与所有生产出口承担（新 `d228m-*` 不进入 path-only 子集）。
+  3. **ASC-2 SDK 诊断日志隐藏非主目录绝对路径**：`createSanitizedSdkLogger({homeDir:"C:\\Users\\alice",sink})` 默认 `pathMode:"all"`；PEM 与未闭合内容从共享母版继承。实测 4 条 warn：错误含 `/etc/acme/ledger.db` 与 `/opt/corp/secret.env`、`C:\\ProgramData\\Paseo\\secret` 与 `D:\\CorpSecrets\\acme\\keys\\prod.json`、UNC `\\\\fileserver\\finance\\2026\\budget.xlsx` 分别进入 sink 后，行内不含任何上述目录/文件名/共享路径片段，非主目录段为 `[路径已隐藏]`；主目录 `C:\\Users\\alice\\project\\secret.txt` 归一为 `~` 且不含 `alice`/`C:\\Users`/隐藏占位；SDK `Error.message` 中的合成 PEM 整块替换为 `<REDACTED>`。导出函数 `redactAndCapLog(value,maxLen?,homeDir?)` 签名与默认 `mode:"home"` 诊断行为保留（直接调用仍可读 `/etc/acme/ledger.db`），显式 `pathMode:"home"` 才恢复旧 SDK 诊断可见性。
+  4. **向量计数与回归**：`server/path-redaction-vectors.test.ts` `EXPECTED_VECTORS` 与标题按新契约更新为 487、`NON_PATH_VECTOR` 增列 `d228m-`；新 12 条 PEM/公钥向量由共享权威 parity 与 display/log/RPC 漏斗全量验收，path-only `redactAbsolutePaths` 仅跑原路径子集。既有 `fix218a-redaction`、`email-redaction-regression`、`private-redaction-adoption`、`error-log-sanitization` 断言零修改全绿；原绑定名 3 处同步更新。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/fix228b-stage2-redaction.test.ts` :: `display, display-error, log and legacy redactAndCapLog replace header/body/short final line/footer with one <REDACTED>`
+  - `server/fix228b-stage2-redaction.test.ts` :: `truncated/unclosed private-key header is fail-closed while surrounding diagnostics survive`
+  - `server/fix228b-stage2-redaction.test.ts` :: `POSIX /etc and /opt, C:\\ProgramData, custom-drive secrets and UNC share paths never reach the sink; home stays ~`
+  - `server/fix228b-stage2-redaction.test.ts` :: `SDK logger masks PEM private-key blocks whole (even inside Error.message) and keeps legacy direct redactAndCapLog diagnostics-only`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
+
 ## 非目标与显式取舍
 
 - 不恢复（unarchive）已归档会话：v0.6.0 起按用户决定移除恢复流程，Paseo 核心负责 unarchiving（OVERVIEW.md 批注 5）。
@@ -330,6 +365,10 @@
 - DSH rc.3 可选 SQLite 会话后端（sessions/.segments/sessions.sqlite）存在时 deleteNative fail-closed 拒绝、扫描暂缓并带 warning，不猜测删除（CL-F5）。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 228-B 阶段二，基线 dev `957edee` / v0.7.12，普通提交并推送 `origin dev`，不改版本号/main/tag、不发版/不重载插件）：经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 精准同步 228-M 定稿母版 `shared/private-text-redaction.ts`（`13a1fb26…`，PEM 私钥整块脱敏/未闭合 fail-closed）、`server/local-daemon-connection.ts`（`c779a7e2…`，ASC-2 SDK logger 默认 `pathMode:"all"`）与 `server/__fixtures__/path-redaction-vectors.json`（`a494b1f3…`，487 条，新增 12 条 `d228m-*`）。新增 `server/fix228b-stage2-redaction.test.ts` 4 条：合成假 RSA PEM 经 display/display-error/log/直接 redactAndCapLog 整块单占位 `<REDACTED>`、幂等零残片；截断未闭合 OPENSSH fail-closed 且非 PEM 诊断保留；SDK logger 对 `/etc`、`/opt`、`C:\\ProgramData`、自定义盘符 `D:\\CorpSecrets`、UNC `\\\\fileserver\\finance` 全部隐藏为 `[路径已隐藏]`、主目录为 `~`、SDK 内 PEM 整块 `<REDACTED>`，直接 `redactAndCapLog` 旧 diagnostics-only 契约保留。`server/path-redaction-vectors.test.ts` 旧计数/标题按新契约更新为 487、`NON_PATH_VECTOR` 增列 `d228m-`（PEM 为凭据非纯路径；仍由共享 parity/display/log/RPC 全量覆盖），原 3 处绑定名同步；旧计数/路径子集断言在同步后新母版上先红（count 475≠487 + d228m 被误跑 path-only）→ 更新后 2513/2513 及定向合计 2552/2552 绿。按派单本轮只跑 typecheck/build:check/check-requirements/check-docs/check-log-sanitize/sync check 与受影响定向测试；全量 `npm test` 明确留待派单 229 整体重写后、发版前必跑，本轮未跑。同步 OVERVIEW Unreleased 与本文件 REQ-12/最后更新；证据 `artifacts/self-check-204/fix-228b/stage2/`（不入 Git）。
+
+- `2026-12-24`（派单 228-B 阶段一，基线 dev `957edee` / v0.7.12，仅改工作树，不提交/不推送/不发版/不改版本号/main/tag/母版与向量夹具）：**ASC-1（必修，先红后绿）** `server/adapters/opencode.ts` CLI `isMissingSessionError` 不再直接 `return "missing"`，与成功路径统一走只读 DB 行证明（missing 声称下仍有行专门抛 `still present`，绝不返回 missing）→ storage 残留清理 → 清净后才返回 `missing`/`deleted`；storage 清理内将 `part/<msgId>` 改为先删、`message/<sid>` 索引最后删以支持中途失败后的重试续清。横扫并加固：`server/adapters/registry.ts` 删除 `deleteProviderSession` 泛化 catch-to-missing，`server/adapters/dsh.ts` 删除 try 内自由文本 missing 改写，均只让适配器显式结果表示最终缺失、抛出错误原样传播；Codex/Antigravity（仅 CLI 自身数据）与 Claude（真实磁盘枚举、锚点最后删）确认无同类问题。新增 `server/adapters/fix228b-asc-opencode-retry.test.ts` 6 条真实 SQLite/真实 adapter/真实 cleanupArchivedAgent 回归（含 junction 障碍两轮重试、DB 行仍存在、missing+成功清理、DB 不可验证、part 中途失败续清、registry 自由文本反例）：旧代码首轮 5 条 5 失败（提前返回 missing 导致 Paseo 记录被删/残留保留等）→ 修后 6/6 全绿；相关既有 7 文件 172 通过/1 平台跳过。同步 OVERVIEW Unreleased 与本档案 REQ-11/最后更新；证据 `artifacts/self-check-204/fix-228b/asc/`（不入 Git）。
 
 - `2026-12-24`（派单 224-B 阶段二，基线 dev `7f3de4e` + 阶段一未提交改动 / v0.7.12，仅推 `origin dev`，不发版、不改版本号/main/tag）：① 边界微调 `server/state/warning-throttle.ts` 去掉 `intervalMs > 0` 门控改 `nowMs - existing.lastEmittedAt >= intervalMs`，`fix224b-asc-warning-throttle.test.ts` 补 `intervalMs:0` 同毫秒连续失败逐条告警断言（旧代码 1 failed/4 passed 红 → 修后 5/5 绿）。② 经精准 `sync-gates.mjs --apply --repos archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 同步 224-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `615c3d…`）与 `server/__fixtures__/path-redaction-vectors.json`（SHA-256 `728c35…`，475 条）；`server/path-redaction-vectors.test.ts` 的 `EXPECTED_VECTORS`/标题更新 475、`NON_PATH_VECTOR` 增列 `d224-`（31 条 224-M 专属邮箱/IDN/版本前缀向量由共享权威及展示/日志/审计/RPC 漏斗全量验收）；更新后 `path-redaction-vectors` 2453/2453 绿。③ 同步更新本文件 REQ-10 与变更记录、顶栏摘要及 `OVERVIEW.md` Unreleased；证据 `artifacts/self-check-204/fix-224b/archived-session-cleanup/stage2-*.log`（不入 Git）。
 - `2026-12-24`（派单 224-B 阶段一，基线 dev `7f3de4e` / v0.7.12，仅改工作树，不提交/不推送/不发版/不改版本号）：**ASC-01（先红后绿）** 新增 `server/cancellation-gate.ts` 共用取消闸门，`service.ts` 原闸门改为组合共用实现，`reconciler.ts` 全部 8 处只读复核 await 经 `recheck`（残留/deleteAndAudit 内层/非批量外层/brain 批前/CLI 分片批前/两个归档读取）；旧代码新回归 8 红（取消落在 guard await 仍调用 deleteNative/archiveAgent 并写 repaired/deleted）→ 修后 18/18 新回归绿、227/227 既有定向回归绿。**ASC-02（先红后绿）** `shared/contracts.ts` `residualGenerationSchema` 的 `provider/detectedAt` 放宽为 `z.string()`；真实旧账本迁移条目经 RPC 输出/输入与 `operationSnapshotSchema` 解析、空 provider 保留且不误删；旧代码 3 红 → 修后绿。**ASC-03（先红后绿）** 新增 `server/state/warning-throttle.ts`（60s、LRU 64 键），`session-observer.ts` 失败告警经节流带 `[throttled: N suppressed, total M]`，成功/换代重置；旧代码 9 次失败打 9 条、有界用例 2485 条 → 修后首条+两心跳共 3 条且键表有界。证据 `artifacts/self-check-204/fix-224b/archived-session-cleanup/`（不入 Git）。

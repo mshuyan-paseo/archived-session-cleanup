@@ -33,6 +33,16 @@ import { errorMessage, isMissingSessionError, runProviderCommand } from "./util"
  * `storage/message/<sid>/` and the `storage/part/<msgId>/` directories keyed
  * by that session's message ids are cleaned with root containment and
  * post-delete disk verification.
+ *
+ * 228-B / ASC-1 (fail-closed retry): a CLI "session not found" answer is NOT
+ * proof that everything is gone. OpenCode removes the DB row first and the
+ * session-keyed storage afterwards, so a retry after a partial storage failure
+ * legitimately makes the CLI answer "not found" while residue still exists.
+ * Both the CLI-success and CLI-missing paths therefore run the SAME read-only
+ * DB row proof followed by storage cleanup; only when the row is proven gone
+ * AND storage cleanup finished may the adapter report "missing"/"deleted".
+ * Any surviving row, unverifiable DB or failed storage cleanup throws, keeping
+ * the Paseo record and the residual cleanup queue retryable.
  */
 export const opencodeAdapter: ProviderLifecycleAdapter = {
   id: "opencode",
@@ -49,24 +59,35 @@ export const opencodeAdapter: ProviderLifecycleAdapter = {
     const persistence = record.persistence ?? null;
     if (!persistence) return "unsupported";
     const sessionId = assertSafeId(persistence.sessionId, "OpenCode session");
+    let cliOutcome: "deleted" | "missing" = "deleted";
     try {
       const args = ["session", "delete", sessionId];
       if (await openCodeSupportsStandalone(dependencies, record.cwd)) args.push("--standalone");
       await runProviderCommand(dependencies, ["opencode"], "opencode", args, record.cwd);
     } catch (error) {
-      if (isMissingSessionError(error)) return "missing";
-      // The CLI may be uninstalled while its database was already removed:
-      // there is nothing left to delete, so report missing instead of failing.
-      if (isCliSpawnMissing(error) && await openCodeDbAbsent(dependencies)) return "missing";
-      throw error;
+      if (isMissingSessionError(error)) {
+        // The CLI says the session no longer exists. That is a CLAIM to verify,
+        // never permission to skip the DB proof or the residue cleanup below.
+        cliOutcome = "missing";
+      } else if (isCliSpawnMissing(error) && await openCodeDbAbsent(dependencies)) {
+        // The CLI may be uninstalled while its database was already removed:
+        // openCodeDbAbsent proves every candidate DB is absent AND the storage
+        // tree is empty, so there is nothing left to delete.
+        return "missing";
+      } else {
+        throw error;
+      }
     }
-    // CL-F6: independent read-only proof that the upstream delete really took
-    // effect (upstream remove is fail-open). Throws → provider_failed keeps
-    // the Paseo record; never report a false success.
-    await verifyOpenCodeSessionRowGone(dependencies, sessionId);
-    // CL-F3: session-keyed storage residue the CLI never removes.
+    // CL-F6: independent read-only proof that the row is really gone from every
+    // existing candidate DB. A surviving row on either path, or an unverifiable
+    // DB, throws → provider_failed keeps the Paseo record; "missing" is never
+    // reported for a session that still exists.
+    await verifyOpenCodeSessionRowGone(dependencies, sessionId, cliOutcome);
+    // CL-F3: session-keyed storage residue the CLI never removes. Runs on the
+    // CLI-success AND the CLI-not-found retry path; a failure here keeps
+    // throwing so the record and its residual queue stay retryable.
     await cleanupOpenCodeSessionStorage(dependencies, sessionId);
-    return "deleted";
+    return cliOutcome;
   },
 };
 
@@ -238,6 +259,7 @@ async function openCodeDbAbsent(dependencies: AdapterDependencies): Promise<bool
 async function verifyOpenCodeSessionRowGone(
   dependencies: AdapterDependencies,
   sessionId: string,
+  cliOutcome: "deleted" | "missing" = "deleted",
 ): Promise<void> {
   const candidates = await resolveOpenCodeDbCandidates(dependencies);
   for (const dbPath of candidates) {
@@ -266,7 +288,9 @@ async function verifyOpenCodeSessionRowGone(
       }
       if (rows.length > 0) {
         throw new Error(
-          `OpenCode CLI reported success but session ${sessionId} is still present in ${dbPath} (upstream remove swallows errors); keeping the Paseo record`,
+          cliOutcome === "missing"
+            ? `OpenCode CLI claimed the session was missing but session ${sessionId} is still present in ${dbPath}; refusing to report missing and keeping the Paseo record (fail-closed)`
+            : `OpenCode CLI reported success but session ${sessionId} is still present in ${dbPath} (upstream remove swallows errors); keeping the Paseo record`,
         );
       }
     } finally {
@@ -374,10 +398,15 @@ async function cleanupOpenCodeSessionStorage(
         // Malformed message file name: never build a delete path from it.
       }
     }
-    await removeStorageDirectoryIfExists(messageDir, storageRoot);
+    // 228-B / ASC-1: delete the message-keyed part directories FIRST and the
+    // `message/<sid>/` directory LAST. It is the only index that maps this
+    // session to its part ids: if any part deletion fails (lock, permission,
+    // refused symlink), the message directory survives so the next retry can
+    // enumerate the same ids again instead of stranding orphan part residue.
     for (const msgId of msgIds) {
       await removeStorageDirectoryIfExists(path.join(storageRoot, "part", msgId), storageRoot);
     }
+    await removeStorageDirectoryIfExists(messageDir, storageRoot);
   }
 }
 

@@ -6,7 +6,6 @@ import { dshAdapter } from "./dsh";
 import { extractNativeSessionId as extractGeneric } from "./extract";
 import { opencodeAdapter } from "./opencode";
 import type { AdapterDependencies, NativeSessionOwnership, ProviderLifecycleAdapter } from "./types";
-import { isMissingSessionError } from "./util";
 
 export type { AdapterDependencies, ProviderLifecycleAdapter } from "./types";
 
@@ -120,13 +119,13 @@ export async function deleteProviderSession(
   if (!persistence) return "unsupported";
   const adapter = getAdapter(record.provider);
   if (!adapter || !adapter.capabilities.hardDelete) return "unsupported";
-  try {
-    return await adapter.deleteNative(
-      { record, nativeSessionId: adapter.extractNativeSessionId(record) },
-      dependencies,
-    );
-  } catch (error) {
-    if (isMissingSessionError(error)) return "missing";
-    throw error;
-  }
+  // 228-B / ASC-1 sweep: the adapter is the ONLY classifier of its provider's
+  // "not found" answer. A thrown error is a FAILURE and must propagate — never
+  // be re-typed from free error text here, because a post-delete residue
+  // cleanup failure could otherwise be turned into a final "missing" and
+  // delete the Paseo record while native residue is stranded.
+  return adapter.deleteNative(
+    { record, nativeSessionId: adapter.extractNativeSessionId(record) },
+    dependencies,
+  );
 }
