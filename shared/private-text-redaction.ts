@@ -22,9 +22,24 @@
  *        Chinese credential labels. Email-like values are consumed here whole.
  *   4. e-mail / "@" default mask (fixed closed delimiter set; see below) -> email placeholder
  *   5. optional network identifiers (DEFAULT OFF; declarative `network` option per repo).
- *      Fresh placeholders are parked behind opaque markers so stage 6 cannot rewrite them.
+ *      Only custom placeholders that pass `isInertPlaceholderValue` are accepted (otherwise the
+ *      safe default is used). Placeholders whose BOTH edges are outside the long-run class
+ *      (`<IP>`, `<INTERNAL_HOST>`, `[ip-redacted]`, `<ip>`) are parked behind opaque markers:
+ *      already-rendered occurrences ONLY here (never before stages 1-4, so raw credentials/
+ *      paths/emails keep their original lexemes) and fresh ones as they are emitted, so stage 6
+ *      cannot rewrite them. All-run / mixed-edge validated placeholders such as `ip` are emitted
+ *      literally, never substituted inside raw passwords/tokens, and are never shielded.
  *   6. remaining credential heuristics: known token prefixes, JWT, >=32-char long runs
- *   7. restore P2 tokens / URL "@" / network placeholders, then optional maxLength cap
+ *   7. restore P2 tokens / URL "@" / network placeholders, re-run the idempotent path pass when
+ *      a network placeholder was restored (new boundary predecessor).
+ *
+ * Full funnel = `redactCore` convergence + optional maxLength. `redactCore` runs once; only if
+ * it changed the text does ONE more `redactCore` pass run (at most 2 linear passes), so the
+ * untruncated output is already a fixed point before any budget is considered. When truncating,
+ * one single linear interval scan backs a cut out of atomic spans (rendered placeholders, P2
+ * coordinates, preserved UUID/error-code long tokens); one verification against `redactCore` is
+ * performed, with at most ONE retry that drops only the single token at the cut. No retry loop
+ * and no repeated whole-text redaction sequence exists.
  *
  * E-mail rule (229-1 review decision U1/U2):
  *   - Any "@" with non-delimiter content on both sides is masked as one whole span. No RFC
@@ -41,8 +56,33 @@
  *   - "@" immediately preceded by a double quote extends left to the paired opening quote
  *     (escaped quotes are skipped; an escaped quote inside a quoted local part is content).
  *     If no opening quote pairs with it, the span extends to the start of the physical line.
- *   - "@" immediately followed by "[" extends right through the next "]" (including it);
- *     without a closing "]" it extends to the end of the physical line.
+ *   - "@" immediately followed by a bare IPv6 literal (`fd12:3456:789a::1`, `fe80::1`,
+ *     `2001:db8::1`, `::1`, full 8-group or `::`-compressed with optional IPv4 tail) claims the
+ *     WHOLE literal in the right span; an ordinary single-colon `host:port` is not IPv6 and
+ *     keeps its `:8080` visible. There is NO startsWith(placeholder) skip: a raw source
+ *     `local@[emailPlaceholder]` is byte-identical to rendered output, so every "@[...]" is masked
+ *     fail-closed as a domain literal. Only a real literal that merely STARTS with the configured
+ *     placeholder and carries a glued NON-delimiter tail closes at the next unescaped "]" after
+ *     that prefix. A residual "@" immediately left of a masked span is absorbed with its whole left
+ *     non-delimiter run (chained "@" included), so `x@"a"@example.com` emits the bare placeholder on
+ *     the FIRST pass (a fixed point), never a half `x@`.
+ *   - "@" immediately followed by "[" extends right through the next UNESCAPED "]" (including
+ *     it); a "]" preceded by an odd-length backslash run is quoted-pair content (RFC 5322
+ *     obs-dtext) and does not close the literal. Without an unescaped closing "]" it extends to
+ *     the end of the physical line. Path UNC detection runs before this stage and accepts
+ *     `\\<host>\<share>` with a non-empty host whose first character is any visible UNC-host char
+ *     (ASCII alnum, `_`, `-`, `$`, CJK/non-ASCII) or a `[`-bracket IPv6 host; device `\\?\`/`\\.\`
+ *     strictly require a fourth-char backslash. In the full funnel the path stage refuses to start
+ *     ANY path kind (unc / drive / forward-unc / posix / tilde / file) strictly inside a legal
+ *     "<local>@[...]" literal that this e-mail stage will consume whole — the guard is iff with
+ *     e-mail consumption (a valid non-empty left local part), so a non-e-mail "@[...]" shell (line
+ *     start / after a left delimiter) never freezes a real path, and standalone redactPaths never
+ *     protects. A bracketed IPv6 UNC host is consumed WHOLE, so `\\[fe80::1]\share` is fully masked.
+ *     Conversely, when a path-like local part (`~/…`, `C:\…`, `/…`, `file:///…`, `//host/share…`)
+ *     runs into a legal "@[...]" literal, the unquoted path scan ABSORBS the whole literal through
+ *     its parity-aware unescaped close (shared O(n) lazy lookup) into the path span — exactly as an
+ *     ordinary "@domain" tail is swallowed — so no literal content leaks past the path placeholder
+ *     (R5-必修-1). With no legal close on the line the scan still stops at "[".
  *   - Both sides must have content; "(@Override)" and "@scope/pkg" are untouched.
  *   - Chinese prose directly glued to the address with no delimiter is part of the same span
  *     and is masked with it (accepted); a listed punctuation delimiter always survives.
@@ -52,9 +92,10 @@
  *     or its final dot-label cannot be a delegated TLD by syntax: all digits, or contains an
  *     ASCII digit and does not start with "xn--". Alphabetic final labels (com, next, canary,
  *     beta...) always mask. No table lookup.
- *   - Linear: left/right run boundaries, line bounds, next "]"/unescaped-quote pairing are
- *     precomputed once (Int32Array), every "@" is checked O(1), covered spans are united with
- *     a difference array; output is replaced once. No backtracking regex on user text.
+ *   - Linear: left/right run boundaries, line bounds, next UNESCAPED "]" (backslash-run parity)
+ *     /unescaped-quote pairing are precomputed once (Int32Array/typed arrays), every "@" is
+ *     checked O(1), covered spans are united with a difference array; output is replaced once.
+ *     No backtracking regex on user text.
  *
  * Compatibility notes:
  *   - `redactEmails` is accepted for source compatibility but e-mail masking is always on in
@@ -79,6 +120,15 @@ export interface RedactPathsOptions {
   placeholder?: string;
   /** Replacement for home-class paths (both modes). Default "~". */
   homePlaceholder?: string;
+  /**
+   * INTERNAL (full funnel only), default false. When true the path stage refuses to start ANY path
+   * kind (unc / drive / forward-unc / posix / tilde / file) strictly inside a legal "<local>@[...]"
+   * e-mail domain literal that the e-mail stage will consume whole, so no recognizer can preempt the
+   * literal and break its escaped-bracket parity. The public `redactPaths` always forces this false
+   * (no e-mail stage runs there, so every real path must still be masked). `redactCore` sets it true
+   * because e-mail masking is unconditional in the full funnel (legacy `redactEmails:false` is ignored).
+   */
+  preserveEmailDomainLiterals?: boolean;
 }
 
 /**
@@ -215,7 +265,118 @@ function isDiagnosticPrefixWord(word: string): boolean {
   return /^E[A-Z]{2,}$/.test(word);
 }
 
-function detectPathStart(text: string, i: number): PathKind | null {
+/** True when `text` ends at `end` with a valid bounded URL scheme followed by "://". */
+function hasUrlSchemeEndingAt(text: string, end: number): boolean {
+  if (end < 4) return false;
+  if (text.charCodeAt(end - 3) !== 58 || text.charCodeAt(end - 2) !== 47 || text.charCodeAt(end - 1) !== 47) return false;
+  const schemeEnd = end - 4;
+  let schemeStart = schemeEnd;
+  while (schemeStart >= 0 && schemeEnd - schemeStart < 16 && /[A-Za-z0-9+.-]/.test(text[schemeStart]!)) schemeStart -= 1;
+  if (schemeStart >= 0 && /[A-Za-z0-9+.-]/.test(text[schemeStart]!)) return false;
+  const scheme = text.slice(schemeStart + 1, schemeEnd + 1);
+  return /^[A-Za-z][A-Za-z0-9+.-]{0,15}$/.test(scheme);
+}
+
+function isCompleteBracketedPlaceholder(value: string): boolean {
+  if (value.length < 2) return false;
+  const open = value[0];
+  const close = value[value.length - 1];
+  return (open === "<" && close === ">") || (open === "[" && close === "]");
+}
+
+/**
+ * Narrow URL-authority exemption: ONLY a configured complete `<...>` / `[...]` placeholder that
+ * ends exactly where this slash begins, placed directly in authority position immediately after
+ * `scheme://` or after `scheme://userinfo@`. These are the placeholders emitted by the network
+ * stage (`<INTERNAL_HOST>`, `<IP>`, `<ip>`, `[ip-redacted]`, ...), whose punctuation tail would
+ * otherwise look like a POSIX path predecessor on the next pass. It never exempts an arbitrary
+ * `>` (`https://example.com>/etc/passwd`), a placeholder in a URL path
+ * (`https://example.com/<IP>/etc/passwd`), or anything when no such placeholders are configured.
+ */
+function isConfiguredAuthorityPlaceholderSlash(text: string, slashIndex: number, placeholders: readonly string[]): boolean {
+  if (placeholders.length === 0 || slashIndex <= 0) return false;
+  for (const placeholder of placeholders) {
+    if (!isCompleteBracketedPlaceholder(placeholder)) continue;
+    const start = slashIndex - placeholder.length;
+    if (start < 0 || !text.startsWith(placeholder, start)) continue;
+    if (hasUrlSchemeEndingAt(text, start)) return true;
+    if (start > 0 && text.charCodeAt(start - 1) === 64) { // '@' userinfo terminator
+      let k = start - 2;
+      while (k >= 0) {
+        const c = text[k]!;
+        if (c === "/" || c === "?" || c === "#" || c === "@" || /\s/u.test(c)) break;
+        k -= 1;
+      }
+      if (hasUrlSchemeEndingAt(text, k + 1)) return true;
+    }
+  }
+  return false;
+}
+
+function isUncHostBodyCharacter(ch: string): boolean {
+  if (isWhitespace(ch) || isFullwidthPunctuation(ch)) return false;
+  const code = ch.charCodeAt(0);
+  if (code < 0x20 || code === 0x7f) return false;
+  return !"\\[]?/:*\"<>|".includes(ch);
+}
+
+function isValidUncShareStart(ch: string | undefined): boolean {
+  if (ch === undefined || ch === "") return false;
+  if (isWhitespace(ch) || isFullwidthPunctuation(ch)) return false;
+  const code = ch.charCodeAt(0);
+  if (code < 0x20 || code === 0x7f) return false;
+  return ch !== "\\";
+}
+
+/**
+ * Valid Windows UNC path prefix `\\<host>\<share...>`: the host is non-empty and followed by a
+ * separator backslash plus a non-empty share start. The host's first character may be any visible
+ * UNC-host character — ASCII alphanumeric, "_", "-", "$", CJK / other non-ASCII — or "[" for a
+ * bracketed IPv6 host; it excludes backslash, brackets, whitespace, control characters and
+ * full-width/ASCII punctuation separators (isUncHostBodyCharacter). Runs of backslashes before "]"
+ * inside an e-mail domain literal never qualify (each adjacent pair leaves "\" or "]" as the first
+ * character), and the path stage additionally refuses to start ANY UNC inside an "@[...]" literal.
+ * The extended-length/device prefixes `\\?\...` and `\\.\...` keep their established path-kind
+ * coverage but STRICTLY require a fourth-character backslash plus a non-empty follower, so a bare
+ * `\\?` / `\\.` (e.g. domain-literal escape material) is never mistaken for a device path.
+ */
+function isWindowsUncStart(text: string, i: number, prev: string): boolean {
+  if (prev === "\\") return false; // interior of a longer backslash run
+  const n = text.length;
+  const hostStart = i + 2;
+  if (hostStart >= n) return false;
+  const first = text[hostStart]!;
+  if (first === "?" || first === ".") {
+    return text[i + 3] === "\\" && isValidUncShareStart(text[i + 4]);
+  }
+  if (first !== "[" && !isUncHostBodyCharacter(first)) return false;
+  let j = hostStart;
+  if (first === "[") {
+    j = hostStart + 1;
+    const contentStart = j;
+    while (j < n && text[j] !== "]") {
+      const c = text[j]!;
+      if (c === "\\" || isWhitespace(c) || isFullwidthPunctuation(c)) return false;
+      const code = c.charCodeAt(0);
+      if (code < 0x20 || code === 0x7f) return false;
+      j += 1;
+    }
+    if (j >= n || j === contentStart) return false; // missing "]"/empty host
+    j += 1; // directly after the closing bracket
+    if (text[j] !== "\\") return false;
+  } else {
+    while (j < n) {
+      const c = text[j]!;
+      if (c === "\\") break;
+      if (!isUncHostBodyCharacter(c)) return false;
+      j += 1;
+    }
+    if (j >= n) return false; // no host/share separator
+  }
+  return isValidUncShareStart(text[j + 1]);
+}
+
+function detectPathStart(text: string, i: number, authorityPlaceholders: readonly string[]): PathKind | null {
   const n = text.length;
   const ch = text[i];
   if (ch === undefined) return null;
@@ -253,11 +414,7 @@ function detectPathStart(text: string, i: number): PathKind | null {
 
   // UNC / extended-length prefix: \\server\share, \\?\C:\...
   if (ch === "\\" && text[i + 1] === "\\") {
-    const nx = text[i + 2];
-    if (nx !== undefined && nx !== " " && nx !== "\t" && nx !== "\n" && nx !== "\r" && !isFullwidthPunctuation(nx)) {
-      // Not the interior of a longer backslash run already being scanned as text (e.g. `\\\`).
-      if (prev !== "\\") return "unc";
-    }
+    if (isWindowsUncStart(text, i, prev)) return "unc";
   }
 
   // Forward UNC: //server/share (never the `//` of a normal URL scheme).
@@ -281,6 +438,8 @@ function detectPathStart(text: string, i: number): PathKind | null {
       if (!isDiagnosticPrefixWord(word)) return null; // https://, ftp://, custom:// normal URLs
     } else if (!isPosixStartFollower(prev)) {
       return null;
+    } else if (prev === ">" && isConfiguredAuthorityPlaceholderSlash(text, i, authorityPlaceholders)) {
+      return null; // URL path directly after a configured network placeholder in authority
     }
     const nx = text[i + 1];
     if (nx === undefined || nx === "/" || nx === "\\" || nx === " " || nx === "\t" || nx === "\n" || nx === "\r" || nx === "." ) return null;
@@ -351,27 +510,39 @@ function quoteIsClosing(text: string, quoteIndex: number, quote: string): boolea
   return true;
 }
 
-/** Returns index of the closing quote (exclusive end of the path) or -1 when none is found. */
-function findQuotedEnd(text: string, start: number, quote: string): number {
+/**
+ * Precompute, for one quote kind, the nearest accepted closing quote at or after every position
+ * on the same physical line (-1 when none). The acceptance test is exactly the one the old
+ * `findQuotedEnd` applied to each candidate while walking forward; answering a path start is
+ * now an O(1) table lookup instead of rescanning to the end of the line. Building is O(n):
+ * `quoteIsClosing` skips whitespace runs that are disjoint per candidate and inspects at most
+ * 120 following characters. This removes the O(n^2) behaviour on floods of unpaired `"C:\a`.
+ */
+function buildClosingQuoteIndex(text: string, quote: string): Int32Array {
   const n = text.length;
-  let j = start;
-  while (j < n) {
-    const ch = text[j];
-    if (ch === "\n" || ch === "\r") return -1;
-    if (ch === quote) {
-      const next = text[j + 1];
+  const nextClosing = new Int32Array(n);
+  let closest = -1;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    const code = text.charCodeAt(pos);
+    if (code === 10 || code === 13) {
+      closest = -1;
+      nextClosing[pos] = -1;
+      continue;
+    }
+    if (text[pos] === quote) {
+      const next = text[pos + 1];
       if (isQuoteFollower(next)) {
         if (next === " " || next === "\t") {
-          if (quoteIsClosing(text, j, quote)) return j;
+          if (quoteIsClosing(text, pos, quote)) closest = pos;
           // internal apostrophe followed by the rest of the same path
         } else {
-          return j;
+          closest = pos;
         }
       }
     }
-    j += 1;
+    nextClosing[pos] = closest;
   }
-  return -1;
+  return nextClosing;
 }
 
 /* ------------------------------------------------------------------ */
@@ -417,7 +588,7 @@ function isUnquotedStop(text: string, i: number, start: number): boolean {
   return false;
 }
 
-function scanUnquotedEnd(text: string, start: number): number {
+function scanUnquotedEnd(text: string, start: number, nextUnescapedClose: Int32Array | null = null): number {
   const n = text.length;
   let i = start;
   while (i < n) {
@@ -441,10 +612,119 @@ function scanUnquotedEnd(text: string, start: number): number {
       i = k;
       continue;
     }
+    // R5-必修-1: a path-like local part may run into a legal "@[...]" domain literal. Absorb the WHOLE
+    // literal (through its parity-aware UNESCAPED close on this physical line) into the path span,
+    // exactly as an ordinary "@domain" tail is swallowed, so no literal content leaks past the path
+    // placeholder. A following "/sub" or "\sub" continues the same span; a following stop char ends it.
+    // With no legal close on this line, keep the original behaviour and stop at "[" (never over-swallow).
+    if (ch === "[" && i > start && text[i - 1] === "@" && nextUnescapedClose !== null) {
+      const close = nextUnescapedClose[i]!;
+      if (close > i) {
+        i = close + 1;
+        continue;
+      }
+    }
     if (isUnquotedStop(text, i, start)) break;
     i += 1;
   }
   return i;
+}
+
+/* ------------------------------------------------------------------ */
+/* domain-literal interior guard (path stage must not preempt "@[...]") */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Mark every position that lies STRICTLY INSIDE a legal "@[...]" e-mail domain literal on its
+ * physical line: from just after the "[" up to (but not including) the next UNESCAPED "]" — the
+ * same backslash-parity close the e-mail stage uses — or to the physical line end when unclosed.
+ * The path stage consults this to refuse starting ANY path kind inside such a literal, leaving the
+ * intact lexeme for the e-mail stage to mask whole (R3-必修-1 / R4-必修-1).
+ *
+ * Iff guard (R4-修复引入-1): a literal interior is marked ONLY when the e-mail stage will actually
+ * consume this "<local>@[...]" — i.e. the SAME left-local-part test as redactEmailsByBoundary yields
+ * start >= 0: a non-empty, non-left-delimiter local part (or a quoted local part) immediately left of
+ * the "@". A line-start "@[", or "@[" after whitespace / "(" / any other left delimiter, is NOT an
+ * e-mail and is never protected, so a real UNC/path inside it stays maskable. For an "@[" the right
+ * span always exists (close or line end) and no P2 allowlist applies, so "has a left local part" is
+ * exactly the e-mail-consumption condition.
+ *
+ * Built once per path pass, lazily, only when protection is on and a path candidate exists; it reuses
+ * the SAME lazy next-unescaped-close array as scanUnquotedEnd's literal absorption (buildNextUnescaped-
+ * CloseBracket), then one line-end pass and a difference-array union of (possibly overlapping) literals.
+ * Returns an all-zero array when no "@[" is present (nextClose === null). Strictly O(n).
+ */
+/**
+ * Next UNESCAPED "]" at/after each position on the same physical line, or -1. A "]" preceded by an
+ * odd-length backslash run is escaped quoted-pair content and never closes. Single O(n) parity +
+ * backward pass; shared lazily by the domain-literal interior guard and scanUnquotedEnd absorption.
+ */
+function buildNextUnescapedCloseBracket(text: string): Int32Array {
+  const n = text.length;
+  const parityBefore = new Uint8Array(n);
+  let parity = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    parityBefore[pos] = parity;
+    if (text.charCodeAt(pos) === 92) parity ^= 1;
+    else parity = 0;
+  }
+  const nextClose = new Int32Array(n);
+  nextClose.fill(-1);
+  let close = -1;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    const code = text.charCodeAt(pos);
+    if (isPhysicalLineBreakCode(code)) close = -1;
+    else if (code === 93 && parityBefore[pos] === 0) close = pos;
+    nextClose[pos] = close;
+  }
+  return nextClose;
+}
+
+function buildDomainLiteralInterior(text: string, nextClose: Int32Array | null): Uint8Array {
+  const n = text.length;
+  const interior = new Uint8Array(n);
+  if (nextClose === null) return interior; // no "@[" present
+
+  // Exclusive physical line end at/after pos.
+  const lineEnd = new Int32Array(n);
+  let end = n;
+  for (let pos = n - 1; pos >= 0; pos -= 1) {
+    const code = text.charCodeAt(pos);
+    if (isPhysicalLineBreakCode(code)) {
+      end = pos;
+      lineEnd[pos] = pos;
+    } else {
+      lineEnd[pos] = end;
+    }
+  }
+
+  // Union of literal interiors via a difference array.
+  const diff = new Int32Array(n + 1);
+  let at = text.indexOf("@[");
+  while (at >= 0) {
+    // Condition B: reuse the e-mail stage's left-local-part decision. start >= 0 iff at > 0 and the
+    // char left of "@" is a double quote (quoted local part) or a non-left-delimiter. Otherwise the
+    // e-mail stage produces no span here and the interior must NOT be protected.
+    const hasLocalPart = at > 0 && (text[at - 1] === '"' || !isEmailLeftBreak(text[at - 1]!));
+    if (hasLocalPart) {
+      const contentStart = at + 2;
+      if (contentStart < n) {
+        const closeBracket = nextClose[contentStart]!;
+        const stop = closeBracket >= 0 ? closeBracket : lineEnd[contentStart]!;
+        if (stop > contentStart) {
+          diff[contentStart] = diff[contentStart]! + 1;
+          diff[stop] = diff[stop]! - 1;
+        }
+      }
+    }
+    at = text.indexOf("@[", at + 1);
+  }
+  let covered = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    covered += diff[pos]!;
+    if (covered > 0) interior[pos] = 1;
+  }
+  return interior;
 }
 
 /* ------------------------------------------------------------------ */
@@ -497,28 +777,93 @@ function isHomeClassPath(span: string, kind: PathKind, homeDirs: readonly string
 /* redactPaths                                                         */
 /* ------------------------------------------------------------------ */
 
-/** Redact absolute path spans from free-form text. Pure, idempotent, linear. */
+const NO_AUTHORITY_PLACEHOLDERS: readonly string[] = [];
+
+/**
+ * Redact absolute path spans from free-form text. Pure, idempotent, linear: closing-quote
+ * candidates are indexed once per quote kind, lazily, on the first quoted path start.
+ * The public helper has no configured network placeholders, so URL `>/absolute-path` text is
+ * always masked here. The full funnel passes its active validated network placeholders to the
+ * internal variant for the narrow authority-position exemption.
+ */
 export function redactPaths(text: string, options: RedactPathsOptions = {}): string {
+  // Standalone path helper has NO e-mail stage: never protect domain-literal interiors, so every real
+  // path (even inside a non-e-mail "@[...]" shell) is still masked. Condition A.
+  return redactPathsWithAuthorityPlaceholders(text, { ...options, preserveEmailDomainLiterals: false }, NO_AUTHORITY_PLACEHOLDERS);
+}
+
+function redactPathsWithAuthorityPlaceholders(
+  text: string,
+  options: RedactPathsOptions,
+  authorityPlaceholders: readonly string[],
+): string {
   if (typeof text !== "string" || text.length === 0) return text;
   const mode: RedactPathsMode = options.mode === "home" ? "home" : "all";
   const placeholder = options.placeholder ?? DEFAULT_PATH_PLACEHOLDER;
   const homePlaceholder = options.homePlaceholder ?? DEFAULT_HOME_PLACEHOLDER;
   const homeDirs = options.homeDirs;
+  const preserveEmailDomainLiterals = options.preserveEmailDomainLiterals === true;
   const n = text.length;
   let out = "";
   let i = 0;
+  let doubleClosingQuotes: Int32Array | null = null;
+  let singleClosingQuotes: Int32Array | null = null;
+  let domainLiteralInterior: Uint8Array | null = null;
+  // ONE lazy next-unescaped-close array shared by the interior guard and scanUnquotedEnd's literal
+  // absorption. Built at most once per path pass, only when the text actually contains "@[" (O(n)).
+  let domainLiteralClose: Int32Array | null = null;
+  let domainLiteralCloseBuilt = false;
+  const literalClose = (): Int32Array | null => {
+    if (!domainLiteralCloseBuilt) {
+      domainLiteralCloseBuilt = true;
+      if (text.indexOf("@[") >= 0) domainLiteralClose = buildNextUnescapedCloseBracket(text);
+    }
+    return domainLiteralClose;
+  };
   while (i < n) {
-    const kind = detectPathStart(text, i);
+    const kind = detectPathStart(text, i, authorityPlaceholders);
     if (kind === null) {
       out += text[i];
       i += 1;
       continue;
     }
+    // R3-必修-1 / R4-必修-1 / R4-修复引入-1: when the full funnel's e-mail stage will consume a legal
+    // "<local>@[...]" whole, NO path kind (unc / drive / forward-unc / posix / tilde / file) may preempt
+    // it. The interior guard is iff with e-mail consumption (a valid non-empty left local part), so a
+    // non-e-mail "@[...]" shell never freezes a real path. Leave the intact lexeme for the e-mail stage.
+    if (preserveEmailDomainLiterals) {
+      if (domainLiteralInterior === null) domainLiteralInterior = buildDomainLiteralInterior(text, literalClose());
+      if (domainLiteralInterior[i] === 1) {
+        out += text[i];
+        i += 1;
+        continue;
+      }
+    }
     const openingQuote = i > 0 ? text[i - 1] : "";
     const quoted = openingQuote === "'" || openingQuote === '"';
     let end = -1;
-    if (quoted) end = findQuotedEnd(text, i, openingQuote);
-    if (end <= i) end = scanUnquotedEnd(text, i);
+    if (quoted) {
+      if (openingQuote === '"') {
+        if (doubleClosingQuotes === null) doubleClosingQuotes = buildClosingQuoteIndex(text, '"');
+        end = doubleClosingQuotes[i]!;
+      } else {
+        if (singleClosingQuotes === null) singleClosingQuotes = buildClosingQuoteIndex(text, "'");
+        end = singleClosingQuotes[i]!;
+      }
+    }
+    if (end <= i) {
+      if (kind === "unc" && text[i + 2] === "[") {
+        // R3-必修-2: a bracketed IPv6 UNC host must be consumed WHOLE. isWindowsUncStart already
+        // validated a non-empty "[...]" host (no backslash/whitespace inside) followed by "\share".
+        // Consume the paired bracket host, then continue the ordinary unquoted scan over the share
+        // tail, instead of stopping at "[" and masking only the two leading backslashes.
+        let j = i + 3;
+        while (j < n && text[j] !== "]") j += 1;
+        end = j < n ? scanUnquotedEnd(text, j + 1, literalClose()) : scanUnquotedEnd(text, i, literalClose());
+      } else {
+        end = scanUnquotedEnd(text, i, literalClose());
+      }
+    }
     if (end <= i) {
       out += text[i];
       i += 1;
@@ -851,6 +1196,27 @@ function shouldMaskLongSecretRun(run: string): boolean {
   return true;
 }
 
+const LONG_RUN_CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_=-";
+
+/** Character class of LONG_SECRET_RUN_RE: a "long token" run in the heuristics. */
+function isLongRunCharacter(ch: string | undefined): boolean {
+  return ch !== undefined && ch !== "" && LONG_RUN_CHARACTERS.includes(ch);
+}
+
+/**
+ * A network placeholder is opaque only when BOTH edges are outside the LONG_SECRET_RUN_RE
+ * class: `<IP>`, `<INTERNAL_HOST>`, `[ip-redacted]`, `<ip>` are genuinely self-delimiting and
+ * cannot be part of a token run on either side. Only these validated placeholders are parked
+ * behind private-use markers at stage 5. Placeholders that begin/end with run characters
+ * (all-run `ip`, or mixed `ip.redacted`) are emitted literally as inert text and never
+ * substituted into source; stage 5 does not rewrite them. This keeps raw passwords/tokens/paths
+ * untouched while still allowing validated short lexical placeholders such as `ip`.
+ */
+function isOpaqueNetworkPlaceholder(placeholder: string): boolean {
+  if (placeholder.length === 0) return false;
+  return !isLongRunCharacter(placeholder[0]) && !isLongRunCharacter(placeholder[placeholder.length - 1]);
+}
+
 /**
  * URL userinfo + query redaction WITHOUT a backtracking regex: a bounded scheme
  * (`[a-z][a-z0-9+.-]{0,15}://`) cannot scan an unbounded token run when no `://` follows, and
@@ -1128,6 +1494,71 @@ function isAllowedPackageCoordinate(span: string): boolean {
   return /\d/.test(lastLabel);
 }
 
+function isHexDigitCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+/** Count colon-separated IPv6 groups in one side of a "::" split, or -1 when malformed. */
+function countIpv6Groups(part: string, allowIpv4Tail: boolean): number {
+  if (part === "") return 0;
+  const pieces = part.split(":");
+  let groups = 0;
+  for (let i = 0; i < pieces.length; i += 1) {
+    const piece = pieces[i]!;
+    if (piece === "") return -1;
+    if (i === pieces.length - 1 && allowIpv4Tail && piece.includes(".")) {
+      if (!isValidIpv4(piece)) return -1;
+      groups += 2;
+      continue;
+    }
+    if (!/^[0-9A-Fa-f]{1,4}$/.test(piece)) return -1;
+    groups += 1;
+  }
+  return groups;
+}
+
+/**
+ * Strict unbracketed IPv6 grammar used only to extend an e-mail's right span. Accepts the full
+ * 8-group form, any single "::" compression (including `::1`), and a dotted IPv4 tail.
+ * Rejects ordinary host:port text and partial colon runs such as 12:30:45.
+ */
+function isValidBareIpv6(raw: string): boolean {
+  if (raw.length === 0 || raw.length > 45) return false;
+  const halves = raw.split("::");
+  if (halves.length > 2) return false;
+  if (halves.length === 2) {
+    const left = countIpv6Groups(halves[0]!, false);
+    const right = countIpv6Groups(halves[1]!, true);
+    if (left < 0 || right < 0) return false;
+    return left + right < 8;
+  }
+  return countIpv6Groups(raw, true) === 8;
+}
+
+function isBareIpv6LiteralCode(code: number): boolean {
+  return isHexDigitCode(code) || code === 58 || code === 46; // hex, ':', '.'
+}
+
+/**
+ * End (exclusive) of a valid bare IPv6 literal starting at `start`, or -1. A valid textual
+ * IPv6 address is at most 45 characters, so only a bounded window is inspected; longest valid
+ * prefix wins, which also lets a trailing sentence period or glued prose fall through to the
+ * ordinary right-run extension. O(1) bounded work per "@", linear overall.
+ */
+function findBareIpv6End(text: string, start: number): number {
+  const n = text.length;
+  if (start >= n) return -1;
+  const first = text.charCodeAt(start);
+  if (!(isHexDigitCode(first) || first === 58)) return -1;
+  const limit = Math.min(n, start + 45);
+  let runEnd = start;
+  while (runEnd < limit && isBareIpv6LiteralCode(text.charCodeAt(runEnd))) runEnd += 1;
+  for (let end = runEnd; end > start; end -= 1) {
+    if (isValidBareIpv6(text.slice(start, end))) return end;
+  }
+  return -1;
+}
+
 /**
  * Whole-span "@" masker implementing review U1. Linear time and memory:
  *   - left-contiguous run starts, right-contiguous run ends, physical line bounds and the next
@@ -1187,14 +1618,24 @@ function redactEmailsByBoundary(
     }
   }
 
-  // next "]" at/after pos on the same physical line, or -1.
+  // Parity of the backslash run immediately before each position. In a domain literal a "]"
+  // preceded by an odd number of backslashes is escaped quoted-pair content, never the close.
+  const backslashParityBefore = new Uint8Array(n);
+  let backslashParity = 0;
+  for (let pos = 0; pos < n; pos += 1) {
+    backslashParityBefore[pos] = backslashParity;
+    if (text.charCodeAt(pos) === 92) backslashParity ^= 1;
+    else backslashParity = 0;
+  }
+
+  // next UNESCAPED "]" at/after pos on the same physical line, or -1.
   const nextCloseBracket = new Int32Array(n);
   nextCloseBracket.fill(-1);
   let closeBracket = -1;
   for (let pos = n - 1; pos >= 0; pos -= 1) {
     const code = text.charCodeAt(pos);
     if (isPhysicalLineBreakCode(code)) closeBracket = -1;
-    else if (code === 93) closeBracket = pos;
+    else if (code === 93 && backslashParityBefore[pos] === 0) closeBracket = pos;
     nextCloseBracket[pos] = closeBracket;
   }
 
@@ -1244,10 +1685,32 @@ function redactEmailsByBoundary(
     if (at + 1 < n) {
       const next = text[at + 1]!;
       if (next === "[") {
-        const close = nextCloseBracket[at + 1]!;
-        end = close >= 0 ? close + 1 : lineEndAt[at + 1]!;
-      } else if (!isEmailRightBreak(next)) {
-        end = rightRunEnd[at + 1]!;
+        // R3-修复引入-1 (solution 2): the old startsWith(placeholder) SKIP is DELETED. A raw source
+        // "alice@[邮箱已隐藏]" / "alice@[MAIL]" is byte-identical to a rendered placeholder, so any
+        // skip leaked the local part. Every "@[...]" is therefore masked fail-closed as a domain
+        // literal through its next UNESCAPED "]" (or the physical line end when unclosed). The ONLY
+        // remaining placeholder awareness: a real literal may merely START with the configured
+        // placeholder text and carry a glued NON-delimiter tail before its true close; in that case
+        // close at the next unescaped "]" AFTER the prefix so the glued tail cannot leak either.
+        const firstClose = nextCloseBracket[at + 1]!;
+        end = firstClose >= 0 ? firstClose + 1 : lineEndAt[at + 1]!;
+        if (text.startsWith(placeholder, at + 1)) {
+          const afterPlaceholder = at + 1 + placeholder.length;
+          const after = afterPlaceholder < n ? text[afterPlaceholder] : undefined;
+          if (after !== undefined && !isEmailRightBreak(after)) {
+            const close = afterPlaceholder < n ? nextCloseBracket[afterPlaceholder]! : -1;
+            end = close >= 0 ? close + 1 : lineEndAt[at + 1]!;
+          }
+        }
+      } else {
+        const bareIpv6End = findBareIpv6End(text, at + 1);
+        if (bareIpv6End > at + 1) {
+          // Claim the whole unbracketed IPv6 literal plus any ordinary right-run tail glued to
+          // it (e.g. trailing `}`), but never stop at its first colon and leak `:3456:...`.
+          end = bareIpv6End >= n ? n : Math.max(bareIpv6End, rightRunEnd[bareIpv6End]!);
+        } else if (!isEmailRightBreak(next)) {
+          end = rightRunEnd[at + 1]!;
+        }
       }
     }
     if (start >= 0 && end > at + 1) {
@@ -1257,6 +1720,13 @@ function redactEmailsByBoundary(
       if (isAllowedPackageCoordinate(text.slice(start, end))) {
         allowedOriginal.push({ start, end });
       } else {
+        // Solution 2: a residual "@" immediately left of the masked span (x@"a"@example.com masks
+        // the quoted local part from its opening quote, leaving "x@") is absorbed together with its
+        // whole left non-delimiter run (leftRunStart crosses any further chained "@"), so no half
+        // "x@" survives and the first pass already emits a fixed point.
+        if (start > 0 && text[start - 1] === "@") {
+          start = leftRunStart[start - 1]!;
+        }
         diff[start] = diff[start]! + 1;
         diff[end] = diff[end]! - 1;
       }
@@ -1410,12 +1880,22 @@ function redactNetworkIdentifiers(
 ): string {
   if (policy === null || text.length === 0) return text;
   const emit = (placeholder: string): string => markers.get(placeholder) ?? placeholder;
+  const markerEndCharacters = new Set<string>();
+  for (const marker of markers.values()) {
+    const last = marker[marker.length - 1];
+    if (last !== undefined) markerEndCharacters.add(last);
+  }
   let out = text;
   if (policy.internalHosts) {
     out = out.replace(NETWORK_INTERNAL_HOST_RE, () => emit(policy.internalHostPlaceholder));
   }
   if (policy.ipv6 === "private") {
-    out = out.replace(NETWORK_IPV6_RE, (match: string) => {
+    out = out.replace(NETWORK_IPV6_RE, (match: string, offset: number, full: string) => {
+      // A fresh or already-rendered opaque placeholder is a word-like barrier for IPv6
+      // adjacency, exactly as its original IPv4/host token was. Without this check the
+      // punctuation tail of "<IP>" would let "::1" match only on the second pass, turning
+      // "10.0.0.7::1" into "<IP>::1" first and "<IP><IP>" second.
+      if (offset > 0 && markerEndCharacters.has(full[offset - 1]!)) return match;
       if (!isPrivateNetworkIpv6(match)) return match;
       if (policy.preserveLoopback && (match === "::1" || match.toLowerCase() === "0:0:0:0:0:0:0:1")) return match;
       return emit(policy.ipv6Placeholder);
@@ -1443,11 +1923,58 @@ function redactNetworkIdentifiers(
 /* credential stages and final funnel                                  */
 /* ------------------------------------------------------------------ */
 
+function regexMatches(re: RegExp, value: string): boolean {
+  re.lastIndex = 0;
+  const matched = re.test(value);
+  re.lastIndex = 0;
+  return matched;
+}
+
+function containsIpv4Candidate(value: string): boolean {
+  const re = NETWORK_IPV4_CANDIDATE_RE;
+  re.lastIndex = 0;
+  let found = false;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(value)) !== null) {
+    if (isValidIpv4(match[0])) {
+      found = true;
+      break;
+    }
+  }
+  re.lastIndex = 0;
+  return found;
+}
+
+/**
+ * A configured replacement string is inert only when no recognizer would rewrite it again:
+ * no whitespace/@/control characters, not a path, not a PEM/structured/Chinese credential
+ * shape, not a token prefix/JWT/>=32-char long-secret run, not an internal DNS name / IPv6 /
+ * IPv4 candidate, and not itself a sensitive key name. Examples rejected (fall back to the
+ * safe default): `ip.local`, `db.corp.internal`, any valid dotted IPv4, `::1`, a 32-char
+ * all-uppercase run, `ghp_...`, `token`. Examples accepted: `<IP>`, `<INTERNAL_HOST>`,
+ * `[ip-redacted]`, `<ip>`, `<MAIL>`, `[REDACTED]`, `[路径已隐藏]`, `~`, and short safe lexical
+ * placeholders such as `ip`.
+ */
+function isInertPlaceholderValue(value: string): boolean {
+  if (value.length === 0 || value.length > 64) return false;
+  if (/[\s@\u0000-\u001f\u007f]/u.test(value)) return false;
+  if (redactPaths(value) !== value) return false;
+  if (redactPemPrivateKeyBlocks(value, DEFAULT_CREDENTIAL_PLACEHOLDER) !== value) return false;
+  if (redactStructuredBeforeEmail(value, DEFAULT_CREDENTIAL_PLACEHOLDER, "@") !== value) return false;
+  if (redactResidualCredentialHeuristics(value, DEFAULT_CREDENTIAL_PLACEHOLDER) !== value) return false;
+  if (regexMatches(LONG_SECRET_RUN_RE, value)) return false; // any >=32-char long-token run shape
+  if (regexMatches(NETWORK_INTERNAL_HOST_RE, value)) return false;
+  if (regexMatches(NETWORK_IPV6_RE, value)) return false;
+  if (containsIpv4Candidate(value)) return false;
+  // A self-delimiting placeholder such as `<TOKEN>` is never parsed as a key by the assignment
+  // rule; only run-edge/lexical placeholders could be confused with a sensitive key name.
+  if (!isOpaqueNetworkPlaceholder(value) && isSensitiveKeyName(value)) return false;
+  return true;
+}
+
 function inertPlaceholder(value: unknown, fallback: string): string {
   if (typeof value !== "string") return fallback;
-  if (value.length === 0 || value.length > 64) return fallback;
-  if (/[\s@\u0000-\u001f\u007f]/u.test(value)) return fallback;
-  return value;
+  return isInertPlaceholderValue(value) ? value : fallback;
 }
 
 /**
@@ -1468,6 +1995,24 @@ function chooseAtGuard(haystack: string): string {
   let guard = "\ue000\ue001";
   while (haystack.includes(guard)) guard += "\ue001";
   return guard;
+}
+
+/**
+ * Park already-rendered, VALIDATED self-delimiting network placeholders behind their own
+ * private-use markers. This runs ONLY at the network stage, after PEM/path/structured/Chinese/
+ * email recognizers have seen the untouched source, and only for placeholders whose first and
+ * last characters are both outside the long-run class (see isOpaqueNetworkPlaceholder). Because
+ * those edges already break token runs, substituting the whole placeholder cannot trim or merge
+ * a raw credential/long-token run; no adjacency guess on "=", "/", "-", etc. is needed.
+ * All-run / mixed-edge placeholders are never passed here; they stay literal and are emitted
+ * literally when fresh. Linear.
+ */
+function shieldExistingOpaquePlaceholders(text: string, placeholders: ReadonlyMap<string, string>): string {
+  let out = text;
+  for (const [placeholder, marker] of placeholders) {
+    if (out.indexOf(placeholder) >= 0) out = out.split(placeholder).join(marker);
+  }
+  return out;
 }
 
 const AUTH_SCHEME_TOKEN_RE =
@@ -1518,48 +2063,19 @@ export function redactCredentialText(text: string, options: RedactCredentialOpti
   return redactResidualCredentialHeuristics(out, credentialPlaceholder);
 }
 
-/**
- * A raw UTF-16 slice may cut a rendered placeholder in half. Partial placeholders such as
- * "?[R…" are no longer inert (the next call would treat them as a fresh query/prefix), which
- * would break idempotence of capped output. Whenever the cut lands after the start of a
- * non-whitespace token that contains a placeholder and before/at that placeholder's end
- * (including truncating the raw key syntax immediately before the placeholder), drop the
- * whole token instead; the truncation marker then follows whitespace/complete syntax and the
- * prefix is a fixed point again. Single-character placeholders ("~") are skipped.
- */
-function backOffCutInsidePlaceholder(out: string, cut: number, placeholders: readonly string[]): number {
-  let next = cut;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const placeholder of placeholders) {
-      let idx = out.indexOf(placeholder);
-      while (idx >= 0) {
-        const end = idx + placeholder.length;
-        let tokenStart = idx;
-        while (tokenStart > 0 && !/\s/u.test(out[tokenStart - 1]!)) tokenStart -= 1;
-        if (next > tokenStart && next <= end) {
-          if (tokenStart < next) {
-            next = tokenStart;
-            changed = true;
-          }
-        }
-        idx = out.indexOf(placeholder, idx + 1);
-      }
-    }
-  }
-  return next;
+interface ResolvedCoreConfig {
+  pathPlaceholder: string;
+  homePlaceholder: string;
+  credentialPlaceholder: string;
+  emailPlaceholder: string;
+  pathMode: RedactPathsMode;
+  homeDirs: readonly string[] | undefined;
+  networkPolicy: NormalizedNetworkPolicy | null;
+  atomicPlaceholders: readonly string[];
+  authorityPlaceholders: readonly string[];
 }
 
-/**
- * Full private-text funnel (the ONE authority for repo log/error/display exits).
- * Stage order and invariants are documented at the top of this file.
- */
-export function redactPrivateText(text: string, options: RedactPrivateTextOptions = {}): string {
-  let out = typeof text === "string" ? text : String(text ?? "");
-  if (out.length === 0) return out;
-  const safeOptions = options && typeof options === "object" ? options : {};
-
+function resolveCoreConfig(safeOptions: RedactPrivateTextOptions): ResolvedCoreConfig {
   const pathPlaceholder = inertPlaceholder(safeOptions.placeholder, DEFAULT_PATH_PLACEHOLDER);
   const homePlaceholder = inertPlaceholder(safeOptions.homePlaceholder, DEFAULT_HOME_PLACEHOLDER);
   const credentialPlaceholder = inertPlaceholder(safeOptions.credentialPlaceholder, DEFAULT_CREDENTIAL_PLACEHOLDER);
@@ -1571,30 +2087,73 @@ export function redactPrivateText(text: string, options: RedactPrivateTextOption
   );
   const pathMode: RedactPathsMode = safeOptions.mode === "home" ? "home" : "all";
   const networkPolicy = normalizeNetworkPolicy(safeOptions.network);
-  const atomicPlaceholders = new Set<string>();
+  const atomicSet = new Set<string>();
   for (const p of [pathPlaceholder, homePlaceholder, credentialPlaceholder, emailPlaceholder]) {
-    if (p.length >= 2) atomicPlaceholders.add(p);
+    if (p.length >= 1) atomicSet.add(p);
   }
+  const authoritySet = new Set<string>();
   if (networkPolicy !== null) {
-    if (networkPolicy.internalHosts) atomicPlaceholders.add(networkPolicy.internalHostPlaceholder);
-    if (networkPolicy.ipv4 !== "off") atomicPlaceholders.add(networkPolicy.ipv4Placeholder);
-    if (networkPolicy.ipv6 !== "off") atomicPlaceholders.add(networkPolicy.ipv6Placeholder);
+    if (networkPolicy.internalHosts) {
+      atomicSet.add(networkPolicy.internalHostPlaceholder);
+      authoritySet.add(networkPolicy.internalHostPlaceholder);
+    }
+    if (networkPolicy.ipv4 !== "off") {
+      atomicSet.add(networkPolicy.ipv4Placeholder);
+      authoritySet.add(networkPolicy.ipv4Placeholder);
+    }
+    if (networkPolicy.ipv6 !== "off") {
+      atomicSet.add(networkPolicy.ipv6Placeholder);
+      authoritySet.add(networkPolicy.ipv6Placeholder);
+    }
   }
-  const atomicList = [...atomicPlaceholders].sort((a, b) => b.length - a.length);
+  return {
+    pathPlaceholder,
+    homePlaceholder,
+    credentialPlaceholder,
+    emailPlaceholder,
+    pathMode,
+    homeDirs: safeOptions.homeDirs,
+    networkPolicy,
+    atomicPlaceholders: [...atomicSet].sort((a, b) => b.length - a.length),
+    authorityPlaceholders: [...authoritySet].sort((a, b) => b.length - a.length),
+  };
+}
 
-  // Guards are chosen once from the untouched source text and every configured placeholder.
+/**
+ * ONE untruncated redaction pass (stages 1-7). No maxLength is read or applied here. The
+ * exported funnel calls this at most twice: once, and only if the text changed, one more time
+ * to converge lexical boundaries exposed by the first pass (for example a token mask exposing
+ * `~/...` for the home-path rule). Both calls are O(n).
+ */
+function redactCore(text: string, coreOpts: RedactPrivateTextOptions): string {
+  const safeOptions = coreOpts && typeof coreOpts === "object" ? coreOpts : {};
+  const config = resolveCoreConfig(safeOptions);
+  let out = text;
+  if (out.length === 0) return out;
+  const {
+    pathPlaceholder,
+    homePlaceholder,
+    credentialPlaceholder,
+    emailPlaceholder,
+    pathMode,
+    homeDirs,
+    networkPolicy,
+    authorityPlaceholders,
+  } = config;
+
+  // Guards are chosen once from the untouched pass input and every configured placeholder.
   // The URL "@" and protected P2 tokens are restored only after every recognizer has run.
   const guardHaystack = out + "\u0000" + pathPlaceholder + "\u0000" + homePlaceholder + "\u0000" +
-    credentialPlaceholder + "\u0000" + emailPlaceholder + "\u0000" + JSON.stringify(safeOptions.network ?? null);
+    credentialPlaceholder + "\u0000" + emailPlaceholder + "\u0000" + JSON.stringify(networkPolicy);
   const atGuard = chooseAtGuard(guardHaystack);
   const protectedMarker = chooseAtGuard(guardHaystack + atGuard);
 
-  // A final network placeholder can end in ">" (e.g. "<INTERNAL_HOST>") followed by a URL path
-  // "/x". On a second call the path scanner would otherwise see ">/x" as a POSIX path. Park
-  // already-present network placeholders behind opaque markers while recognizers run, then
-  // restore them verbatim; freshly produced placeholders are inserted later at stage 5.
+  // Network placeholders use one opaque private-use marker per VALIDATED self-delimiting
+  // placeholder (both edges outside the long-run class). Existing occurrences are parked only
+  // at stage 5, after PEM/path/structured/Chinese/email recognizers have inspected the untouched
+  // source. All-run / mixed-edge placeholders (e.g. `ip`) get no marker, are emitted literally,
+  // and are never substituted into raw source.
   let shieldReserved = guardHaystack + atGuard + protectedMarker;
-  const shields: Array<{ marker: string; placeholder: string }> = [];
   const networkMarkers = new Map<string, string>();
   if (networkPolicy !== null) {
     const placeholders = new Set<string>();
@@ -1602,25 +2161,29 @@ export function redactPrivateText(text: string, options: RedactPrivateTextOption
     if (networkPolicy.ipv4 !== "off") placeholders.add(networkPolicy.ipv4Placeholder);
     if (networkPolicy.ipv6 !== "off") placeholders.add(networkPolicy.ipv6Placeholder);
     for (const placeholder of [...placeholders].sort((a, b) => b.length - a.length)) {
-      if (placeholder.length === 0) continue;
+      if (!isOpaqueNetworkPlaceholder(placeholder)) continue;
       const marker = chooseAtGuard(shieldReserved);
       shieldReserved += marker;
-      shields.push({ marker, placeholder });
       networkMarkers.set(placeholder, marker);
-      out = out.split(placeholder).join(marker);
     }
   }
 
   // 1. PEM private-key blocks: multiline, any inner bytes; must be claimed before everything.
   out = redactPemPrivateKeyBlocks(out, credentialPlaceholder);
 
-  // 2. Absolute paths (default all; explicit legacy home only when caller asks).
-  out = redactPaths(out, {
+  // 2. Absolute paths (default all; explicit legacy home only when caller asks). Only active,
+  //    validated network placeholders are offered for the strict URL-authority exemption.
+  const pathOptions: RedactPathsOptions = {
     mode: pathMode,
-    homeDirs: safeOptions.homeDirs,
+    homeDirs,
     placeholder: pathPlaceholder,
     homePlaceholder,
-  });
+    // E-mail masking is unconditional in this funnel (legacy redactEmails:false is ignored), so the
+    // e-mail stage WILL consume every legal "<local>@[...]" whole. Protect those literal interiors from
+    // every path kind here (and in the stage-7 re-run). Standalone redactPaths forces this false.
+    preserveEmailDomainLiterals: true,
+  };
+  out = redactPathsWithAuthorityPlaceholders(out, pathOptions, authorityPlaceholders);
 
   // 3. Structured credential forms before e-mail.
   out = redactStructuredBeforeEmail(out, credentialPlaceholder, atGuard);
@@ -1632,16 +2195,18 @@ export function redactPrivateText(text: string, options: RedactPrivateTextOption
   out = emailStage.text;
 
   // 5. Optional network identifiers. Default OFF; only repos that declare `network` opt in.
-  //    Fresh placeholders are emitted as opaque markers and restored in stage 7.
+  //    Validated self-delimiting existing placeholders are parked now (never before stage 1)
+  //    and fresh ones are emitted as the same opaque markers; other placeholders stay literal.
+  if (networkPolicy !== null && networkMarkers.size > 0) {
+    out = shieldExistingOpaquePlaceholders(out, networkMarkers);
+  }
   out = redactNetworkIdentifiers(out, networkPolicy, networkMarkers);
 
-  // 6. Remaining credential heuristics (token prefixes, JWT, broad long runs). Network markers
-  //    are private-use characters: no token prefix/JWT/long-run regex can match inside them.
+  // 6. Remaining credential heuristics (token prefixes, JWT, broad long runs). Opaque network
+  //    markers are private-use characters: no token prefix/JWT/long-run regex matches inside.
   out = redactResidualCredentialHeuristics(out, credentialPlaceholder);
 
-  // 7. Restore parked P2 coordinates, the URL "@" and network placeholders, then apply maxLength last. A cap may
-  //    never split a restored raw P2 coordinate: cut back to its start and emit the marker
-  //    instead, so the capped output is still an idempotent fixed point.
+  // 7. Restore parked P2 coordinates, the URL "@" and network placeholders.
   if (emailStage.protectedTokens.length > 0) {
     const pieces = out.split(protectedMarker);
     if (pieces.length === emailStage.protectedTokens.length + 1) {
@@ -1653,10 +2218,115 @@ export function redactPrivateText(text: string, options: RedactPrivateTextOption
     }
   }
   if (out.indexOf(atGuard) >= 0) out = out.split(atGuard).join("@");
-  for (let i = shields.length - 1; i >= 0; i -= 1) {
-    const shield = shields[i]!;
-    if (out.indexOf(shield.marker) >= 0) out = out.split(shield.marker).join(shield.placeholder);
+  for (const [placeholder, marker] of networkMarkers) {
+    if (out.indexOf(marker) >= 0) out = out.split(marker).join(placeholder);
   }
+  if (networkPolicy !== null) {
+    // Restored fresh placeholders can create a new path predecessor at their boundary
+    // (10.0.0.7/etc -> <IP>/etc). Re-run the idempotent path pass on the restored text so one
+    // core pass already reaches the boundary state. Only active configured placeholders in URL
+    // authority position are exempt; ordinary `>/absolute/path` text is always masked.
+    out = redactPathsWithAuthorityPlaceholders(out, pathOptions, authorityPlaceholders);
+  }
+  return out;
+}
+
+interface AtomicInterval {
+  start: number;
+  end: number;
+}
+
+/** Spans of preserved P2 package coordinates in final output (same boundary rules as e-mail). */
+function collectAllowedPackageIntervals(text: string): AtomicInterval[] {
+  const intervals: AtomicInterval[] = [];
+  let at = text.indexOf("@");
+  while (at >= 0) {
+    let start = -1;
+    if (at > 0 && !isEmailLeftBreak(text[at - 1]!)) {
+      start = at - 1;
+      while (start > 0 && !isEmailLeftBreak(text[start - 1]!)) start -= 1;
+    }
+    let end = -1;
+    if (at + 1 < text.length && !isEmailRightBreak(text[at + 1]!)) {
+      end = at + 1;
+      while (end < text.length && !isEmailRightBreak(text[end]!)) end += 1;
+    }
+    if (start >= 0 && end > at + 1 && isAllowedPackageCoordinate(text.slice(start, end))) {
+      intervals.push({ start, end });
+    }
+    at = text.indexOf("@", at + 1);
+  }
+  return intervals;
+}
+
+/**
+ * Single pass over the converged output collecting indivisible spans:
+ *   1. rendered placeholders (path/home/credential/email and active network placeholders),
+ *   2. preserved P2 package coordinates (not replaced by placeholders),
+ *   3. preserved long tokens (UUID / ordinary-word-affixed UUID / uppercase error codes).
+ * Overlapping intervals are united (touching intervals stay separate so a cut exactly at the
+ * end of one complete placeholder keeps it).
+ */
+function collectAtomicIntervals(text: string, placeholders: readonly string[]): AtomicInterval[] {
+  const intervals: AtomicInterval[] = [];
+  for (const placeholder of placeholders) {
+    if (placeholder.length === 0) continue;
+    let idx = text.indexOf(placeholder);
+    while (idx >= 0) {
+      intervals.push({ start: idx, end: idx + placeholder.length });
+      idx = text.indexOf(placeholder, idx + placeholder.length);
+    }
+  }
+  for (const span of collectAllowedPackageIntervals(text)) intervals.push(span);
+  LONG_SECRET_RUN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LONG_SECRET_RUN_RE.exec(text)) !== null) {
+    const run = match[0];
+    if (!shouldMaskLongSecretRun(run)) intervals.push({ start: match.index, end: match.index + run.length });
+  }
+  LONG_SECRET_RUN_RE.lastIndex = 0;
+  if (intervals.length <= 1) return intervals;
+  intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: AtomicInterval[] = [];
+  for (const interval of intervals) {
+    const previous = merged[merged.length - 1];
+    if (previous !== undefined && interval.start < previous.end) {
+      if (interval.end > previous.end) previous.end = interval.end;
+    } else {
+      merged.push({ start: interval.start, end: interval.end });
+    }
+  }
+  return merged;
+}
+
+/** One-step fallback: start of the single whitespace-delimited token at/ending at `cut`. */
+function backOffSingleToken(out: string, cut: number): number {
+  let pos = cut;
+  if (pos <= 0) return 0;
+  if (!/\s/u.test(out[pos - 1]!)) {
+    while (pos > 0 && !/\s/u.test(out[pos - 1]!)) pos -= 1;
+    return pos;
+  }
+  while (pos > 0 && /\s/u.test(out[pos - 1]!)) pos -= 1;
+  while (pos > 0 && !/\s/u.test(out[pos - 1]!)) pos -= 1;
+  return pos;
+}
+
+/**
+ * Full private-text funnel (the ONE authority for repo log/error/display exits).
+ * Stage order and invariants are documented at the top of this file.
+ */
+export function redactPrivateText(text: string, options: RedactPrivateTextOptions = {}): string {
+  const source = typeof text === "string" ? text : String(text ?? "");
+  if (source.length === 0) return source;
+  const safeOptions = options && typeof options === "object" ? options : {};
+  const coreOptions: RedactPrivateTextOptions = { ...safeOptions, maxLength: undefined };
+
+  // Base redaction converges before any budget is applied: one O(n) pass, and only when that
+  // pass changed the text, at most ONE more O(n) pass. Thus short outputs under a generous or
+  // absent maxLength are already fixed points (no hidden second-pass change can escape).
+  let out = redactCore(source, coreOptions);
+  if (out !== source) out = redactCore(out, coreOptions);
 
   const maxLength = safeOptions.maxLength;
   if (maxLength !== undefined && Number.isFinite(maxLength)) {
@@ -1666,23 +2336,31 @@ export function redactPrivateText(text: string, options: RedactPrivateTextOption
       if (limit === 0) return "";
       if (marker.length >= limit) return marker.slice(0, limit);
       let cut = limit - marker.length;
-      cut = backOffCutInsidePlaceholder(out, cut, atomicList);
-      if (emailStage.protectedTokens.length > 0) {
-        // Locate each restored P2 token in final order; any full allowed coordinate in the
-        // output necessarily came from the protected-token queue.
-        let searchFrom = 0;
-        for (const token of emailStage.protectedTokens) {
-          const at = out.indexOf(token, searchFrom);
-          if (at < 0) break;
-          const end = at + token.length;
-          if (cut > at && cut < end) {
-            cut = at;
-            break;
-          }
-          searchFrom = end;
+
+      // One-shot O(n) atomic-interval backoff. A cut strictly inside a rendered placeholder,
+      // P2 coordinate, or preserved long token backs off to that interval's start. A cut exactly
+      // at an interval's end keeps it complete (e.g. token=[REDACTED]… at maxLength 17).
+      const config = resolveCoreConfig(safeOptions);
+      const intervals = collectAtomicIntervals(out, config.atomicPlaceholders);
+      for (const interval of intervals) {
+        if (interval.start >= cut) break;
+        if (cut < interval.end) {
+          cut = interval.start;
+          break;
         }
       }
-      return out.slice(0, cut) + marker;
+
+      // Lightweight verification against ONE core pass. If a rare boundary change remains,
+      // retry exactly once after dropping the single token at the cut; never loop or re-scan
+      // the whole text repeatedly. A second failure falls back to the always-stable empty text.
+      const verifyOptions: RedactPrivateTextOptions = { ...safeOptions, maxLength: undefined };
+      let candidate = out.slice(0, cut) + marker;
+      if (redactCore(candidate, verifyOptions) !== candidate) {
+        cut = backOffSingleToken(out, cut);
+        candidate = out.slice(0, cut) + marker;
+        if (redactCore(candidate, verifyOptions) !== candidate) return "";
+      }
+      return candidate;
     }
   }
   return out;
