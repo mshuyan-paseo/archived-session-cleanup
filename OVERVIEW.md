@@ -36,7 +36,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.13（2026-12-25）
 
 - **派单 243-R86 R2 收尾（先红后绿；普通提交并推送 `origin/dev`；版本保持 `0.7.12`，不改共享脱敏母版，不发版/不安装重载插件）**：复审仅余 1 项遗留必修——`reconciler.auditEphemeral` 未把引擎回执的 `notice` 写入持久审计行，导致 ephemeral（如 Antigravity `zero_step_conversation`）成功删除但仍有 brain/annotations 等附属数据时，回执已带 `deleted_with_ancillary_residue` 而 `audit-log.jsonl` 缺失该字段，违反 I10。修复：在 `auditEphemeral` 组装审计行时补传 `...(receipt?.notice ? { notice: receipt.notice } : {})`，保留既有 attemptId/residues/verdict，经同一默认 `appendDeletionAuditEntry` 通道落盘。新增 `r86-blocking-regressions.test.ts` 第 4 条回归：真实临时 Antigravity 根含 `step_count=0` 会话 + 存活 `brain/<uuid>/` 与 `annotations/<uuid>.pbtxt`，真实扫描/确认/官方 CLI 模拟/正式 fresh inspect 后，从实际 `PASEO_HOME/plugin-data/archived-session-cleanup/audit-log.jsonl` 读取：receipt 与审计行均带相同 notice（code、固定 message/hint、categories `brain`+`annotations`、相对脱敏位置），status/verdict=deleted、error=null；持久行与 notice 不含沙箱绝对根/原生绝对路径/附属内容，附属数据仍存活且未被删除。旧代码红基线 1 failed/3 passed，修复后 4/4 绿。未改共享母版与向量；定向测试、类型检查、构建与文档/脱敏门禁结果见 `asc-232/r86-fix/r2-*.log`（不入 Git）；完整 `npm test`/真实宿主/发版前检查仍按主控分流。
 
