@@ -3,7 +3,7 @@
  *
  * Dispatch 140-B (ASC-A2 supplement) copied the fleet's 20 synthetic path samples
  * into this repo. Dispatch 144-M synced the fleet fixture; dispatch 215-A (213-M
- * master) advanced it to the current 292
+ * master) advanced it to the current 353
  * vectors and made `shared/private-text-redaction.ts` the single authority for
  * path, credential and e-mail redaction. This repo's funnels
  * (`shared/sanitize.ts`) delegate to it with the repo's own placeholders:
@@ -11,12 +11,12 @@
  *   e-mail → `<EMAIL>`, strict 500 cap with `…[truncated]`.
  *
  * Coverage:
- *  1. fixture integrity (292 unique vectors copied inside the repo);
+ *  1. fixture integrity (353 unique vectors copied inside the repo);
  *  2. shared-authority parity: `redactPrivateText(input, vector.options)` satisfies
  *     every vector's mustNotContain / mustContain / idempotency verbatim;
  *  3. repo pure `redactAbsolutePaths` over the path-only vectors;
  *  4. repo display funnel (`sanitizeDisplayText`), log funnel (`sanitizeErrorForLog`)
- *     and RPC diagnostic boundary (`redactDiagnosticFields`) over ALL 292 vectors,
+ *     and RPC diagnostic boundary (`redactDiagnosticFields`) over ALL 353 vectors,
  *     with the fixture's expected placeholders mapped to this repo's placeholders
  *     (`email-default-kept` is the one vector whose expectation changes because
  *     this repo ALWAYS redacts e-mail addresses);
@@ -48,7 +48,7 @@ const fixture = JSON.parse(
   readFileSync(new URL("./__fixtures__/path-redaction-vectors.json", import.meta.url), "utf8"),
 ) as { vectors: Vector[] };
 const vectors = fixture.vectors;
-const EXPECTED_VECTORS = 292;
+const EXPECTED_VECTORS = 353;
 
 // This repo's placeholders differ from the shared defaults used in the fixture's
 // mustContain expectations. Only placeholder spellings are mapped; secret/path
@@ -70,7 +70,9 @@ function repoMustContain(vector: Vector): string[] {
 
 // Vectors that are EXCLUSIVELY credentials / e-mail / mixed sentinels (not pure
 // path samples) are out of scope for the path-only `redactAbsolutePaths`.
-const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-)/;
+// Dispatch 218-A / 217-M added 61 exclusively-email `d217-*` vectors; they are covered by the
+// shared authority parity, display/log/RPC funnels below, never by the path-only function.
+const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-|d217-)/;
 
 // A long CJK prefix (not a secret-like ASCII run, no path start) so the path
 // straddles the 500-char display cap. Two offsets bracket the boundary.
@@ -88,7 +90,7 @@ function expectKept(text: string, expected: string[], vector: Vector, label = ""
 }
 
 describe("path-redaction vectors: fixture integrity", () => {
-  test("the copied fixture carries all 292 shared vectors", () => {
+test("the copied fixture carries all 353 shared vectors", () => {
     expect(vectors).toHaveLength(EXPECTED_VECTORS);
     expect(new Set(vectors.map((vector) => vector.id)).size).toBe(EXPECTED_VECTORS);
     // The first 20 synthetic samples from dispatch 139/140-B are the stable prefix.

@@ -174,6 +174,19 @@ export const repairResultSchema = z.object({
   error: z.string().nullable(),
 });
 
+/**
+ * 218-A / ASC-Z2-01: stable confirmation fingerprint of ONE residual queue generation. The
+ * preview returns these alongside its repair report; the confirm request sends the exact
+ * fingerprints the user saw. The execution only deletes a residual whose live snapshot AND
+ * current pendingStore entry still match the confirmed provider/nativeSessionId/detectedAt.
+ */
+export const residualGenerationSchema = z.object({
+  agentId: z.string().min(1),
+  provider: z.string().min(1),
+  nativeSessionId: z.string().min(1),
+  detectedAt: z.string().min(1),
+});
+
 export const consistencyRepairRpc = defineRpc({
   name: "archived-cleanup.repair",
   input: z
@@ -188,6 +201,8 @@ export const consistencyRepairRpc = defineRpc({
        * time budget as a cleanup batch (the client splits larger previews).
        */
       confirmTargetIds: z.array(z.string()).max(MAX_BATCH_SIZE).optional(),
+      /** Optional per-residual generation fingerprints captured from the dry-run preview. */
+      confirmResidualGenerations: z.array(residualGenerationSchema).max(MAX_BATCH_SIZE).optional(),
     })
     .superRefine((value, ctx) => {
       const irreversible =
@@ -209,6 +224,11 @@ export const consistencyRepairRpc = defineRpc({
   output: z.object({
     dryRun: z.boolean(),
     results: z.array(repairResultSchema),
+    /**
+     * Current residual generations observed by this run (dry-run previews include them so the
+     * client can bind a later confirmation to exactly what the user was shown).
+     */
+    residualGenerations: z.array(residualGenerationSchema).optional(),
   }),
 });
 
@@ -221,6 +241,7 @@ export type AuditCounts = z.output<typeof auditCountsSchema>;
 export type ConsistencyAuditReport = z.output<typeof consistencyAuditRpc.output>;
 export type RepairResult = z.output<typeof repairResultSchema>;
 export type ConsistencyRepairReport = z.output<typeof consistencyRepairRpc.output>;
+export type ResidualGeneration = z.output<typeof residualGenerationSchema>;
 
 // ---------------------------------------------------------------------------
 // Fix-ASC-Timeout: server-side single-flight background operations.
@@ -293,6 +314,7 @@ const operationRepairInputSchema = z
     categories: z.array(auditCategorySchema).min(1),
     dryRun: z.boolean().default(true),
     confirmTargetIds: z.array(z.string()).max(MAX_OPERATION_TARGETS).optional(),
+    confirmResidualGenerations: z.array(residualGenerationSchema).max(MAX_OPERATION_TARGETS).optional(),
   })
   .superRefine((value, ctx) => {
     const irreversible =

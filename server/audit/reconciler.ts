@@ -65,6 +65,7 @@ import {
   isManualOnlyOrphanReason,
   type OperationProgress,
   type RepairResult,
+  type ResidualGeneration,
 } from "../../shared/contracts";
 import {
   allAdapters,
@@ -96,7 +97,11 @@ import type {
 } from "../paseo/gateway";
 import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
-import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
+import {
+  isSamePendingCleanupGeneration,
+  type PendingNativeCleanupItem,
+  type PendingNativeCleanupStore,
+} from "../state/pending-native-cleanup-store";
 import { resolvePaseoHome } from "../storage";
 import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
 import { sanitizeErrorForLog } from "../../shared/sanitize";
@@ -167,6 +172,26 @@ export interface AuditDependencies {
 
 export const HARD_DELETE_CONFIRM_ERROR =
   "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation";
+
+/**
+ * 218-A / ASC-Z2-01: refusal shown (and audited as the skipped row's error) when the residual
+ * queue generation the user previewed/confirmed is no longer the generation currently stored.
+ * The target is never deleted or dequeued across generations; the user must re-preview.
+ */
+export const RESIDUAL_GENERATION_CHANGED_ERROR =
+  "残留条目已换代，请重新预览后再确认删除";
+
+/** Stable residual identity: provider + nativeSessionId + detectedAt (lastError excluded). */
+export function isSameResidualGeneration(
+  snapshot: Pick<PendingNativeCleanupItem, "provider" | "nativeSessionId" | "detectedAt">,
+  other: Pick<PendingNativeCleanupItem, "provider" | "nativeSessionId" | "detectedAt">,
+): boolean {
+  return (
+    snapshot.provider === other.provider &&
+    snapshot.nativeSessionId === other.nativeSessionId &&
+    snapshot.detectedAt === other.detectedAt
+  );
+}
 
 const LIVE_LIST_UNAVAILABLE_ERROR =
   "Live Paseo agent list unavailable; refusing hard delete (fail-closed)";
@@ -527,7 +552,13 @@ export async function runConsistencyAudit(
  * injected fail-closed safety guard.
  */
 export async function runConsistencyRepair(
-  input: { categories: AuditCategory[]; dryRun: boolean; confirmTargetIds?: string[] },
+  input: {
+    categories: AuditCategory[];
+    dryRun: boolean;
+    confirmTargetIds?: string[];
+    /** 218-A / ASC-Z2-01: optional generation fingerprints from the preview the user confirmed. */
+    confirmResidualGenerations?: ResidualGeneration[];
+  },
   dependencies: AuditDependencies,
 ): Promise<ConsistencyRepairReport> {
   // Entry-level synchronous gate (outside every loop): an illegal irreversible
@@ -583,6 +614,10 @@ export async function runConsistencyRepair(
   const dshSessions = createDshSessionsIndex();
 
   const confirmIds = new Set(input.confirmTargetIds ?? []);
+  const confirmedResiduals = new Map<string, ResidualGeneration>();
+  for (const fingerprint of input.confirmResidualGenerations ?? []) {
+    confirmedResiduals.set(fingerprint.agentId, fingerprint);
+  }
 
   // Fix-ASC-Timeout: progress counts only ACTIONABLE targets — dry-run previews
   // count every previewed item; execution counts confirmed hard deletes and
@@ -1261,9 +1296,23 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
+        // 218-A / ASC-Z2-01: bind the confirmation to the exact residual generation. A
+        // fingerprint sent from the dry-run preview the user saw must still match this
+        // execution snapshot; a same-id newer generation is refused, never deleted.
+        const confirmedFingerprint = confirmedResiduals.get(item.agentId);
+        if (confirmedFingerprint && !isSameResidualGeneration(item, confirmedFingerprint)) {
+          pushWithProgress(category, item.agentId, action, "skipped", RESIDUAL_GENERATION_CHANGED_ERROR);
+          continue;
+        }
         const entry = dependencies.pendingStore.get(item.agentId);
         if (!entry) {
           pushWithProgress(category, item.agentId, action, "skipped", "Residual already dequeued");
+          continue;
+        }
+        // Even a legacy plain confirmTargetIds call is bound server-side to this audit
+        // snapshot: the queue entry read now must be the same generation as the snapshot item.
+        if (!isSameResidualGeneration(item, entry)) {
+          pushWithProgress(category, item.agentId, action, "skipped", RESIDUAL_GENERATION_CHANGED_ERROR);
           continue;
         }
         const adapter = getAdapter(item.provider);
@@ -1312,6 +1361,18 @@ export async function runConsistencyRepair(
           });
           continue;
         }
+        // The live guard awaited above: re-read the queue and require the EXACT captured
+        // generation before any irreversible delete. A newer same-id residual queued meanwhile is
+        // left untouched and the user is told to preview again.
+        const currentEntry = dependencies.pendingStore.get(item.agentId);
+        if (
+          !currentEntry ||
+          !isSamePendingCleanupGeneration(currentEntry, entry) ||
+          !isSameResidualGeneration(item, currentEntry)
+        ) {
+          pushWithProgress(category, item.agentId, action, "skipped", RESIDUAL_GENERATION_CHANGED_ERROR);
+          continue;
+        }
         hardDeletesStarted += 1;
         try {
           const result = await adapter.deleteNative(
@@ -1328,7 +1389,7 @@ export async function runConsistencyRepair(
             { env: dependencies.env, home: dependencies.home, launchResolver: dependencies.launchResolver, claudeProjects, dshSessions },
           );
           if (result === "unsupported") {
-            await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported");
+            await dependencies.pendingStore.setError(item.agentId, "Provider deletion unsupported", entry);
             pushWithProgress(category, item.agentId, action, "skipped", "Provider deletion unsupported");
             await audit({
               category,
@@ -1359,7 +1420,8 @@ export async function runConsistencyRepair(
           // redact defensively; this keeps them consistent).
           const message = sanitizeDisplayError(error, "Deletion failed");
           // Failure keeps the item queued with the real error for the next pass.
-          await dependencies.pendingStore.setError(item.agentId, message);
+          // Generation-conditional: a newer same-id residual never inherits this old error.
+          await dependencies.pendingStore.setError(item.agentId, message, entry);
           pushWithProgress(category, item.agentId, action, "failed", message);
           await audit({
             category,
@@ -1375,5 +1437,19 @@ export async function runConsistencyRepair(
   }
 
   onProgress?.({ phase: "finalizing" });
-  return { dryRun: input.dryRun, results };
+  // 218-A / ASC-Z2-01: expose the residual generations observed by this run so the client can
+  // bind the subsequent confirmation to exactly what the dry-run preview showed.
+  const residualGenerations = input.categories.includes("uncleanedNativeResiduals")
+    ? report.uncleanedNativeResiduals.map((item) => ({
+        agentId: item.agentId,
+        provider: item.provider,
+        nativeSessionId: item.nativeSessionId,
+        detectedAt: item.detectedAt,
+      }))
+    : undefined;
+  return {
+    dryRun: input.dryRun,
+    results,
+    ...(residualGenerations && residualGenerations.length > 0 ? { residualGenerations } : {}),
+  };
 }

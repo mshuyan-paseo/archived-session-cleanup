@@ -106,8 +106,13 @@ export interface PendingNativeCleanupStore {
    * returns false and never touches memory or disk.
    */
   remove(agentId: string, expected?: PendingNativeCleanupItem): Promise<boolean>;
-  /** Record a retry failure while keeping the item queued. */
-  setError(agentId: string, lastError: string | null): Promise<void>;
+  /**
+   * Record a retry failure while keeping the item queued. With `expected` (a copy previously
+   * obtained from `get()`), the write is generation-conditional: a delayed failure belonging to
+   * an older residual must never overwrite a newer same-id generation's `lastError` (218-A /
+   * ASC-Z2-01). Without `expected` the historical unconditional behavior is preserved.
+   */
+  setError(agentId: string, lastError: string | null, expected?: PendingNativeCleanupItem): Promise<void>;
 }
 
 export interface PendingNativeCleanupStoreOptions {
@@ -643,10 +648,13 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     });
   }
 
-  async setError(agentId: string, lastError: string | null): Promise<void> {
+  async setError(agentId: string, lastError: string | null, expected?: PendingNativeCleanupItem): Promise<void> {
     return this.enqueue(async () => {
       await this.ensureLoadedLocked();
       const existing = this.itemsMap.get(agentId);
+      // 218-A / ASC-Z2-01: only the exact captured generation may receive this error. A newer
+      // same-id generation queued meanwhile keeps its own lastError untouched.
+      if (expected !== undefined && (!existing || !this.isExpectedGeneration(agentId, existing, expected))) return;
       // Dispatch 51-A G1-05: the queue is a durable trail — redact credential material before
       // persisting (same contract as the audit log), so raw CLI stderr never lands verbatim on disk.
       const sanitized = sanitizeAuditError(lastError);

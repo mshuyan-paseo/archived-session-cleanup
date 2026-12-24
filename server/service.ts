@@ -431,6 +431,10 @@ export async function cleanupArchivedSessions(
       if (dependencies.signal?.aborted) break;
       if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
       const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
+      // 218-A / ASC-Z2-02: cancellation may land while the live re-check is awaiting. Re-check
+      // the signal after EVERY await and stop immediately — never count a post-cancel candidate
+      // as verified and never start an irreversible batch delete for a cancelled task.
+      if (dependencies.signal?.aborted) break;
       if (!fresh.ok) {
         await settle(candidate.index, fresh.result);
         continue;
@@ -449,6 +453,7 @@ export async function cleanupArchivedSessions(
       }
       verified.push({ index: candidate.index, record: fresh.record });
     }
+    if (dependencies.signal?.aborted) break;
     if (verified.length === 0) continue;
     const targets: NativeTarget[] = verified.map((candidate) => ({
       record: candidate.record,
@@ -456,6 +461,8 @@ export async function cleanupArchivedSessions(
     }));
     let batchMap: Map<string, "deleted" | "missing" | "unsupported">;
     try {
+      // Explicit pre-delete cancellation gate right before the irreversible batch call.
+      if (dependencies.signal?.aborted) break;
       batchMap = antigravityAdapter.deleteNativeBatch
         ? await antigravityAdapter.deleteNativeBatch(targets, adapterDeps)
         : new Map();

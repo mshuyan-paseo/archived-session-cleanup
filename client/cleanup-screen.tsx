@@ -143,6 +143,8 @@ export function ArchivedCleanupScreen({
   /** Fix-ASC-Timeout: the adopted/started background task (latest snapshot). */
   const [operation, setOperation] = useState<OperationSnapshot | null>(null);
   const loadGeneration = useRef(0);
+  /** 218-A / ASC-Z2-03: incremented on every host.id change; all async responses check it. */
+  const hostGeneration = useRef(0);
   const alive = useRef(true);
   const pollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollErrors = useRef(0);
@@ -158,20 +160,21 @@ export function ArchivedCleanupScreen({
 
   const load = useCallback(async (showLoading = true) => {
     const generation = ++loadGeneration.current;
+    const hostGen = hostGeneration.current;
     if (showLoading) setLoading(true);
     try {
       const response = await list({});
-      if (!alive.current || generation !== loadGeneration.current) return;
+      if (!alive.current || hostGen !== hostGeneration.current || generation !== loadGeneration.current) return;
       setItems(response.items);
       setSelected((current) => {
         const available = new Set(response.items.map((item) => item.agentId));
         return new Set([...current].filter((id) => available.has(id)));
       });
     } catch (error) {
-      if (!alive.current || generation !== loadGeneration.current) return;
+      if (!alive.current || hostGen !== hostGeneration.current || generation !== loadGeneration.current) return;
       toast.error(sanitizeErrorForLog(error));
     } finally {
-      if (alive.current && generation === loadGeneration.current && showLoading) setLoading(false);
+      if (alive.current && hostGen === hostGeneration.current && generation === loadGeneration.current && showLoading) setLoading(false);
     }
   }, [list, toast]);
 
@@ -196,14 +199,16 @@ export function ArchivedCleanupScreen({
    */
   const schedulePoll = useCallback((operationId: string) => {
     if (!alive.current) return;
+    const hostGen = hostGeneration.current;
+    const isCurrentHost = () => alive.current && hostGeneration.current === hostGen;
     if (pollTimer.current) clearTimeout(pollTimer.current);
     pollTimer.current = setTimeout(() => {
       pollTimer.current = null;
       void (async () => {
-        if (!alive.current) return;
+        if (!isCurrentHost()) return;
         try {
           const { operation: snapshot } = await operationStatus({ operationId });
-          if (!alive.current) return;
+          if (!isCurrentHost()) return;
           pollErrors.current = 0;
           if (!snapshot) {
             // The task vanished (e.g. plugin reload): release the busy UI.
@@ -217,7 +222,7 @@ export function ArchivedCleanupScreen({
             finalizeRef.current(snapshot);
           }
         } catch (error) {
-          if (!alive.current) return;
+          if (!isCurrentHost()) return;
           pollErrors.current += 1;
           if (pollErrors.current >= OPERATION_POLL_MAX_ERRORS) {
             toast.error(`任务进度查询连续失败，已停止刷新：${sanitizeErrorForLog(error)}`);
@@ -233,6 +238,7 @@ export function ArchivedCleanupScreen({
   /** Submit ONE background operation and start polling its snapshot. */
   const beginOperation = useCallback(
     async (input: OperationStartInput, opts?: { preserveRepairResults?: boolean }) => {
+      const hostGen = hostGeneration.current;
       if (pollTimer.current) {
         clearTimeout(pollTimer.current);
         pollTimer.current = null;
@@ -241,7 +247,7 @@ export function ArchivedCleanupScreen({
       preserveRepairResults.current = opts?.preserveRepairResults ?? false;
       try {
         const { operation: snapshot } = await startOperation(input);
-        if (!alive.current) return;
+        if (!alive.current || hostGeneration.current !== hostGen) return;
         applyOperation(snapshot);
         if (snapshot.status === "running") {
           schedulePoll(snapshot.id);
@@ -249,11 +255,11 @@ export function ArchivedCleanupScreen({
           finalizeRef.current(snapshot);
         }
       } catch (error) {
+        if (!alive.current || hostGeneration.current !== hostGen) return;
         // Fix-ASC-Polish §5: a failed start must not leak preview/preserve state
         // into the next operation (e.g. a later pure dry-run preview).
         hardConfirmPending.current = null;
         preserveRepairResults.current = false;
-        if (!alive.current) return;
         toast.error(sanitizeErrorForLog(error));
       }
     },
@@ -264,12 +270,39 @@ export function ArchivedCleanupScreen({
   // task so re-entering the page immediately shows its progress + cancel
   // button (and a second start can never be clicked into a conflict error).
   useEffect(() => {
+    const hostGen = ++hostGeneration.current;
+    const isCurrentHost = () => alive.current && hostGeneration.current === hostGen;
+    if (pollTimer.current) {
+      clearTimeout(pollTimer.current);
+      pollTimer.current = null;
+    }
+    pollErrors.current = 0;
+    // 218-A / ASC-Z2-03: a host switch is a hard UI boundary. Drop every operation/audit/
+    // result/confirmation reference from the previous host BEFORE any async probe starts, so a
+    // stale running snapshot can never leave the new host's buttons permanently disabled.
+    cleanupIds.current = [];
+    hardConfirmPending.current = null;
+    preserveRepairResults.current = false;
+    applyOperation(null);
+    setAudit(null);
+    setRepairResults([]);
+    setRepairResultsExpanded(false);
+    setResults([]);
+    setHardConfirm(null);
+    setRemainingCleanupIds([]);
+    setConfirming(null);
+    setSelected(new Set());
     alive.current = true;
     void load();
     void (async () => {
       try {
         const { operation: snapshot } = await operationStatus({});
-        if (!alive.current || !snapshot || snapshot.status !== "running") return;
+        if (!isCurrentHost()) return;
+        if (!snapshot || snapshot.status !== "running") {
+          // Probe answered null / terminal: explicitly clear any operation snapshot from state.
+          applyOperation(null);
+          return;
+        }
         applyOperation(snapshot);
         schedulePoll(snapshot.id);
       } catch {
@@ -481,12 +514,15 @@ export function ArchivedCleanupScreen({
    */
   const confirmHardRepair = useCallback(() => {
     if (!hardConfirm) return;
-    const { category, targets } = hardConfirm;
+    const { category, targets, residualGenerations } = hardConfirm;
     void beginOperation({
       kind: "repair",
       categories: [category],
       dryRun: false,
       confirmTargetIds: targets,
+      ...(residualGenerations && residualGenerations.length > 0
+        ? { confirmResidualGenerations: residualGenerations.filter((entry) => targets.includes(entry.agentId)) }
+        : {}),
     });
   }, [hardConfirm, beginOperation]);
 
@@ -494,13 +530,14 @@ export function ArchivedCleanupScreen({
   const cancelRunningOperation = useCallback(() => {
     const snapshot = operationRef.current;
     if (!snapshot || snapshot.status !== "running" || snapshot.cancelRequested) return;
+    const hostGen = hostGeneration.current;
     void (async () => {
       try {
         const { operation: updated } = await cancelOperation({ operationId: snapshot.id });
-        if (!alive.current) return;
+        if (!alive.current || hostGeneration.current !== hostGen) return;
         if (updated) applyOperation(updated);
       } catch (error) {
-        if (alive.current) {
+        if (alive.current && hostGeneration.current === hostGen) {
           toast.error(sanitizeErrorForLog(error));
         }
       }
@@ -566,7 +603,14 @@ export function ArchivedCleanupScreen({
         if (targets.length === 0) {
           toast.show("没有需要清理的项目", { variant: "success" });
         } else {
-          setHardConfirm({ category: pendingCategory, targets });
+          const residualGenerations = snapshot.repairReport?.residualGenerations?.filter((entry) =>
+            targets.includes(entry.agentId),
+          );
+          setHardConfirm({
+            category: pendingCategory,
+            targets,
+            ...(residualGenerations && residualGenerations.length > 0 ? { residualGenerations } : {}),
+          });
         }
       }
       // An executed repair (completed/cancelled/failed) refreshes the audit so

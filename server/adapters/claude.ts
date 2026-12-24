@@ -97,13 +97,13 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
 
     const transcriptPath = matches[0]!;
     const siblingDir = path.join(path.dirname(transcriptPath), sessionId);
-    await rm(transcriptPath, { force: true, maxRetries: 3, retryDelay: 50 });
+    // 218-A / ASC-Z2-04: the unique transcript `<sid>.jsonl` is the ONLY anchor that lets a
+    // later retry locate this session. Delete the sibling + UUID-keyed byproducts FIRST (each
+    // verified on disk) and remove the anchor transcript LAST. A failure in any ancillary step
+    // therefore keeps the transcript present, so the retry still finds it and can finish the
+    // remaining directories instead of reporting "missing" and stranding them forever.
     await rm(siblingDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-
-    // A destructive operation must be verified against real on-disk state:
-    // only report "deleted" once BOTH the transcript and its sibling directory
-    // are confirmed gone. Anything else is a failure, never a false success.
-    if ((await pathExists(transcriptPath)) || (await pathExists(siblingDir))) {
+    if (await pathExists(siblingDir)) {
       throw new Error(
         `Claude session ${sessionId} deletion did not take effect on disk`,
       );
@@ -147,6 +147,16 @@ export const claudeAdapter: ProviderLifecycleAdapter = {
           `Claude ${byproductRootName}/${sessionId} deletion did not take effect on disk`,
         );
       }
+    }
+
+    // All ancillary data is gone and verified: only now remove the unique anchor transcript.
+    // A destructive operation must be verified against real on-disk state — anything still
+    // present throws instead of reporting a false success.
+    await rm(transcriptPath, { force: true, maxRetries: 3, retryDelay: 50 });
+    if (await pathExists(transcriptPath)) {
+      throw new Error(
+        `Claude session ${sessionId} deletion did not take effect on disk`,
+      );
     }
     return "deleted";
   },

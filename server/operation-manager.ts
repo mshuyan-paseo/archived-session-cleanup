@@ -134,6 +134,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
             categories: input.categories,
             dryRun: input.dryRun,
             confirmTargetIds: input.confirmTargetIds,
+            confirmResidualGenerations: input.confirmResidualGenerations,
           },
           {
             ...options.createAuditDependencies({ paseo, signal, onProgress }),

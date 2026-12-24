@@ -164,6 +164,44 @@ describe("claude deleteNative (P1-B)", () => {
     expect(rmMock).not.toHaveBeenCalled();
   });
 
+  test("ASC-Z2-04 (218-A): sibling rm failure keeps the unique transcript anchor so the retry finds it and cleans sibling + byproducts + transcript", async () => {
+    const cwd = "/tmp/paseo-plugin-project";
+    const encoded = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+    const sessionId = "session-retry-order";
+    const { transcript, sibling } = await makeTranscript(encoded, sessionId, true);
+    const byproductDirs: string[] = [];
+    for (const rootName of ["file-history", "tasks"]) {
+      const victim = path.join(configDir, rootName, sessionId);
+      await mkdir(victim, { recursive: true });
+      await writeFile(path.join(victim, "payload.bin"), "synthetic\n", "utf8");
+      byproductDirs.push(victim);
+    }
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let siblingFailedOnce = false;
+    rmMock.mockImplementation(async (target: Parameters<typeof actual.rm>[0], options?: Parameters<typeof actual.rm>[1]) => {
+      if (!siblingFailedOnce && path.resolve(String(target)) === path.resolve(sibling)) {
+        siblingFailedOnce = true;
+        throw Object.assign(new Error("EBUSY: resource busy or locked, rmdir sibling"), { code: "EBUSY" });
+      }
+      return actual.rm(target, options);
+    });
+
+    // First attempt fails on the sibling step: the unique transcript MUST still be present.
+    await expect(deleteNative(sessionId, cwd)).rejects.toThrow(/EBUSY/);
+    expect(siblingFailedOnce).toBe(true);
+    await expect(access(transcript)).resolves.toBeUndefined();
+    await expect(access(path.join(sibling, "subagents", "agent-1.jsonl"))).resolves.toBeUndefined();
+
+    // Retry (rm healthy again) still locates the transcript anchor and removes EVERYTHING.
+    rmMock.mockImplementation(actual.rm);
+    expect(await deleteNative(sessionId, cwd)).toBe("deleted");
+    await expect(access(transcript)).rejects.toThrow();
+    await expect(access(sibling)).rejects.toThrow();
+    for (const victim of byproductDirs) {
+      await expect(access(victim)).rejects.toThrow();
+    }
+  });
+
   test("never deletes a same-named transcript outside the projects root", async () => {
     // A stray file directly under configDir (not under projects/) must be ignored.
     await writeFile(path.join(configDir, "session-stray.jsonl"), "{}\n", "utf8");

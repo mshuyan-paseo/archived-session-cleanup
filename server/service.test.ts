@@ -1022,6 +1022,43 @@ describe("Fix-ASC-Speedup §5: cleanup scheduler", () => {
     expect(outcome.remainingIds).toEqual(ids.slice(25));
   });
 
+  test("ASC-Z2-02 (218-A): cancellation landing during the batch-phase recheck await starts ZERO deleteNativeBatch calls", async () => {
+    records = [agRecord("ag-0", UUIDS[0]!)];
+    const controller = new AbortController();
+    let listCalls = 0;
+    // Await #1 = initial snapshot, #2 = dispatch-phase per-item recheck, #3 = batch-phase
+    // pre-delete recheck. Abort while #3 is still awaiting (worst-case timing).
+    const list = vi.fn(async () => {
+      listCalls += 1;
+      if (listCalls === 3) controller.abort();
+      return records;
+    });
+    const gw = {
+      listAgents: list,
+      listLocalAgents: list,
+      deleteAgent: vi.fn(async (agentId: string) => {
+        records = records.filter((candidate) => candidate.id !== agentId);
+      }),
+      startObservation: vi.fn(() => () => {}),
+      dispose: vi.fn(async () => {}),
+    } as unknown as PaseoGateway;
+    const batch = vi
+      .spyOn(antigravityAdapter, "deleteNativeBatch")
+      .mockResolvedValue(new Map([[UUIDS[0]!, "deleted" as const]]));
+    const outcome = await cleanupArchivedSessions(["ag-0"], {
+      paseo: {} as PaseoApi,
+      gateway: gw,
+      signal: controller.signal,
+    });
+    expect(listCalls).toBe(3);
+    expect(controller.signal.aborted).toBe(true);
+    expect(batch).not.toHaveBeenCalled();
+    expect(gw.deleteAgent).not.toHaveBeenCalled();
+    expect(outcome.truncated).toBe(true);
+    expect(outcome.results).toEqual([]);
+    expect(outcome.remainingIds).toEqual(["ag-0"]);
+  });
+
   test("DSH 文件型清理以 CLEANUP_CONCURRENCY=4 有界并发且 results 严格按输入顺序", async () => {
     records = UUIDS.map((uuid, index) => fileRecord(`dsh-${index}`, "dsh", uuid));
     const ids = records.map((record) => record.id);

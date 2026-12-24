@@ -22,6 +22,7 @@ import type {
   ConsistencyAuditReport,
   OperationSnapshot,
   RepairResult,
+  ResidualGeneration,
 } from "../shared/contracts";
 
 export const AUDIT_CATEGORIES: readonly AuditCategory[] = [
@@ -76,6 +77,12 @@ const BRAIN_ORPHAN_WARNING =
 export interface HardDeleteConfirm {
   category: AuditCategory;
   targets: string[];
+  /**
+   * 218-A / ASC-Z2-01: for residual targets, the exact queue-generation fingerprints shown by
+   * the dry-run preview; the confirm request sends them back so the server refuses a same-id
+   * newer generation instead of silently deleting it.
+   */
+  residualGenerations?: ResidualGeneration[];
 }
 
 export interface AuditSectionProps {

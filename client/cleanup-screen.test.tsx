@@ -282,6 +282,17 @@ beforeEach(() => {
   harness.state.opSeq = 0;
   harness.opStart.mockClear();
   harness.opStatus.mockClear();
+  // Earlier polling tests install a persistent rejected implementation; always start each test
+  // from the real default op.status behavior (latest stored snapshot / by operationId).
+  harness.opStatus.mockReset();
+  harness.opStatus.mockImplementation(async (input?: { operationId?: string }) => {
+    if (input?.operationId) {
+      const found = harness.state.operations.get(input.operationId);
+      return { operation: found ? structuredClone(found) : null };
+    }
+    const latest = [...harness.state.operations.values()].at(-1) ?? null;
+    return { operation: latest ? structuredClone(latest) : null };
+  });
   harness.opCancel.mockClear();
   harness.toastShow.mockReset();
   harness.toastError.mockReset();
@@ -307,13 +318,16 @@ const theme = {
   },
 };
 
-async function renderScreen(layout: { compact: boolean; platform: string } = { compact: false, platform: "web" }) {
+async function renderScreen(
+  layout: { compact: boolean; platform: string } = { compact: false, platform: "web" },
+  host: { id: string; label: string } = { id: "host", label: "Host" },
+) {
   let renderer: ReactTestRenderer;
   await act(async () => {
     renderer = create(
       <ArchivedCleanupScreen
         theme={theme}
-        host={{ id: "host", label: "Host" }}
+        host={host}
         layout={layout as never}
       />,
     );
@@ -1214,4 +1228,77 @@ test("G1-ASC-06: unmount while list() is in flight suppresses late error toast",
   } finally {
     harness.state.listOverride = null;
   }
+});
+
+test("ASC-Z2-03 (218-A): rerender with a new host.id clears the old running operation when the new host probe returns null", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(3);
+  const ids = harness.state.items.map((item) => item.agentId);
+  seedRunning("cleanup", {
+    agentIds: ids,
+    progress: { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null },
+  });
+  const renderer = await renderScreen({ compact: false, platform: "web" }, { id: "host-a", label: "Host A" });
+  // Old host: the adopted running cleanup locks the UI and shows its progress.
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 1 / 3…");
+  expect(renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.disabled).toBe(true);
+
+  // New host answers the mount probe with null (no operation on that host).
+  harness.opStatus.mockImplementationOnce(async () => ({ operation: null }));
+  await act(async () => {
+    renderer.update(
+      <ArchivedCleanupScreen
+        theme={theme}
+        host={{ id: "host-b", label: "Host B" }}
+        layout={{ compact: false, platform: "web" } as never}
+      />,
+    );
+  });
+  // The ghost running snapshot, its progress row and the cancel affordance are all gone.
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: "cleanup-operation-cancel" })).toHaveLength(0);
+  // Buttons are no longer permanently disabled by the previous host's running task.
+  expect(renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.disabled).toBe(false);
+  expect(renderer.root.findAllByProps({ accessibilityLabel: "刷新已归档会话" })[0]?.props.disabled).toBe(false);
+  // Let the previous host's poll interval elapse: it was cleared and must not resurrect anything.
+  await advancePoll(2_000);
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("ASC-Z2-03 (218-A): rerender with a new host.id clears the old running operation when the new host probe returns a terminal snapshot", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(2);
+  const ids = harness.state.items.map((item) => item.agentId);
+  const oldRunning = seedRunning("cleanup", {
+    agentIds: ids,
+    progress: { phase: "running", processed: 1, total: 2, succeeded: 1, skipped: 0, failed: 0, detail: null },
+  });
+  const renderer = await renderScreen({ compact: false, platform: "web" }, { id: "host-a", label: "Host A" });
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 1 / 2…");
+  const terminalOnNewHost: OperationSnapshot = {
+    ...oldRunning,
+    id: "op-host-b-terminal",
+    status: "completed",
+    finishedAt: "2026-12-24T00:01:00.000Z",
+    cleanupResults: ids.map(deletedResult),
+    progress: { phase: "finalizing", processed: 2, total: 2, succeeded: 2, skipped: 0, failed: 0, detail: null },
+  };
+  harness.opStatus.mockImplementationOnce(async () => ({ operation: structuredClone(terminalOnNewHost) }));
+  await act(async () => {
+    renderer.update(
+      <ArchivedCleanupScreen
+        theme={theme}
+        host={{ id: "host-b", label: "Host B" }}
+        layout={{ compact: false, platform: "web" } as never}
+      />,
+    );
+  });
+  // A terminal probe is NOT adopted as this session's operation: old progress is cleared and
+  // the new host's screen is idle/usable (no cleanup results/audit leaked from host A).
+  expect(renderer.root.findAllByProps({ testID: "batch-progress" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: "cleanup-operation-cancel" })).toHaveLength(0);
+  expect(renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.disabled).toBe(false);
+  expect(harness.toastShow).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
 });
