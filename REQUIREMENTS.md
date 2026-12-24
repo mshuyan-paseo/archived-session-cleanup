@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-24`（派单 220-A 阶段二：经 `sync-gates --apply --repos archived-session-cleanup` 同步 220-M 共享脱敏母版（SHA-256 `f165b1e5…`，444 条向量）；当前向量计数/标题更新 444，path-only 分类排除 `d220m-`；既有 `server/fix218a-redaction.test.ts` 补 220-M 回归经显示/显示错误/日志/审计/RPC 五出口覆盖引号内含 @、域字面量、`alice@example.网站优化` 保留“优化”、`alice@example.mov` 整封、`clip@2x.mov` 原样，旧 217-M 副本先红后同步转绿；全套门禁通过并推 `origin dev`；版本保持 `0.7.12`。前次 220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
+- 最后更新：`2026-12-24`（派单 224-B 阶段一+阶段二（阶段二仅推 `origin dev`，版本保持 `0.7.12`）：阶段二精准同步 224-M 定稿母版（SHA-256 `615c3d…`）与 475 条共享向量，`warning-throttle` 零窗口 `intervalMs:0` 边界微调并补断言，三仓完整门禁与全量测试通过；阶段一：ASC-01 取消闸门提成 `server/cancellation-gate.ts` 共用实现，reconciler 每处只读复核 await 后启动删除/归档均经闸门，取消后不启动新副作用、不写 repaired/deleted，已启动操作照常收尾审计；ASC-02 残留代际指纹 schema 兼容旧数据空 `provider`/`detectedAt`，补真实迁移条目经 RPC/快照合同解析与不误删回归；ASC-03 复活出队持久化失败按会话+代次节流，首条立即、每 60 秒最多一条带被抑制次数，成功/换代重置，LRU 键有界。前次 220-A 阶段二：同步 220-M 共享脱敏母版与 444 条向量及五出口回归；220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -151,7 +151,7 @@
   - `server/rpc-sanitize.test.ts` :: `a thrown marker error is sanitized and keeps its code; the handler is marked`
   - `server/rpc-sanitize.test.ts` :: `a returned marker in diagnostic fields is redacted; functional fields survive`
   - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all seven RPCs`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 444 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
   - `server/path-redaction-vectors.test.ts` :: `win-unquoted-space: an unquoted space path is fully redacted in the display funnel`
   - `server/path-redaction-vectors.test.ts` :: `unc-quoted-space: a quoted UNC segment with spaces is fully redacted`
   - `server/path-redaction-vectors.test.ts` :: `win-home-quoted-cjk: a long prefix across the 500 cap leaves no path fragment`
@@ -251,7 +251,7 @@
 - 自动化验证：
   - `server/fix218a-redaction.test.ts` :: `display, display-error, log, audit and RPC diagnostic funnels`
   - `server/fix218a-redaction.test.ts` :: `asset multipliers and semver package coordinates stay readable`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 444 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `audit snapshot A vs current queue entry B: deletion is refused with re-preview prompt and B stays queued intact`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `preview fingerprint A vs current generation B: confirmation is refused, B is untouched; confirming B's own fingerprint succeeds`
   - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `generation changes while the pre-delete live guard awaits: post-await recheck refuses before deleteNative`
@@ -292,7 +292,35 @@
 - 验证级别：`auto`
 - 自动化验证：
   - `server/fix218a-redaction.test.ts` :: `220-M display, display-error, log, audit and RPC diagnostic funnels mask quoted-@, domain-literal, Chinese-suffix and .mov exactly`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 444 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 475 shared vectors`
+
+### REQ-10：派单 224-B 阶段一+阶段二 一致性修复取消闸门、旧残留指纹合同、复活出队告警节流与 224-M 母版同步
+- 状态：`active`
+- 来源：用户原始指令（2026-12-24 派单 224-B 阶段一/阶段二，依据 `artifacts/self-check-204/final-zero-224-z2.md` ASC-01/02/03、224-M 定稿母版与本仓 `fix-224b` 红绿证据）。**未发版**：阶段二仅提交并推送 `origin dev`，不改 main/tag/版本号（保持 `0.7.12`），不安装或重载插件。
+- 原始需求：一致性修复的每个“只读复核 await 之后启动新删除或归档”位置必须与清理服务共用同一取消闸门，取消落地后不得启动新的副作用，也不得为未开始的工作写 repaired/deleted 或已删审计，已经实际开始的删除/归档仍允许收尾结算与审计；残留代际指纹 schema 必须兼容真实旧数据中的空 `provider`（v0.2.0 账本迁移）与空 `detectedAt`，且空 provider 条目不得因此被过滤或误删；复活出队持久化持续失败时告警必须按“会话 + 代次”节流，首条立即、之后每 60 秒最多一条并带被抑制次数，成功或代次变化重置，节流键表有界。
+- 验收场景与真实宿主契约：
+  1. **ASC-01**：抽出共用 `createCancellationGate(signal)`（`isCancelled` + `recheck(operation)`：await 前已取消直接 cancelled，await 返回后再查 aborted），`service.ts` 原 220-A 统一闸门改为组合该共用实现且既有 6 条取消回归保持绿；`reconciler.ts` 的残留删除、`deleteAndAudit`（非批量、perItem、CLI 批量失败与未结算回退共用）、非批量外层复核、brain/CLI 批前复核、两个归档分支的 `readArchiveList` 复核全部经闸门；取消恰好落在 guard 的 live-list await 内时 `deleteNative`/`deleteNativeBatch` 新调用为 0、队列条目不撤销不改错、结果无 repaired/deleted、审计 0 条；已启动的 archiveAgent/deleteNative 在调用中取消仍 repaired 并写审计；CLI 批量已发出的 `deleteNativeBatch` 允许收尾，仅未结算回退被闸门拦住。
+  2. **ASC-02**：`residualGenerationSchema` 的 `provider` 与 `detectedAt` 改为普通非空校验宽松的 `z.string()`（与 `uncleanedNativeResidualSchema` 一致），`agentId`/`nativeSessionId` 保留 `.min(1)`（真实迁移均要求非空）；真实 v0.2.0 `ledger.json` 的 `pending_retry` 条目迁移后 `provider:""` 在 dry-run 输出 `residualGenerations` 中保留原值，经 `consistencyRepairRpc.output.parse`、`operationSnapshotSchema.parse` 与确认输入 `consistencyRepairRpc.input.parse` 全部成功；执行确认时空 provider 条目因无适配器报 `Provider deletion unsupported` 并留在真实队列/磁盘，不被误删，正常 dsh 条目指纹与原删除行为不削弱；手写旧队列 `detectedAt:""` 同样 dry-run 并解析通过。
+  3. **ASC-03**：`server/state/warning-throttle.ts` 新增按 (agentId, 代次) 的有界 LRU 告警节流（默认 64 键、60 秒窗口，优先使用 store 代次令牌比较，无令牌时按代次字段），`session-observer.ts` 持久化 remove 失败仅在允许时 `log.warn("[session-observer] resurrection dequeue failed", ...)`，首条无后缀，窗口到期输出 `[throttled: N suppressed, total M]`，窗口内被抑制的告警不落日志；remove 成功或捕获代次不再是当前队列代次时清除该状态，新代次首次失败立即告警；70 个不同会话持续失败时最旧键被淘汰、最近键仍被节流，内存有界。
+  4. **阶段二 224-M 精准同步与零窗口边界**：`warning-throttle.ts` 的发散条件改为 `nowMs - existing.lastEmittedAt >= intervalMs`，`intervalMs:0` 时同一毫秒的连续失败也逐条 `emit:true`（不再被 `intervalMs > 0` 误抑制）；`fix224b-asc-warning-throttle.test.ts` 新增零窗口断言（旧条件红 → 修后绿）。仅经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 精准同步 224-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `615c3d…`）与 475 条共享向量（SHA-256 `728c35…`，新增 31 条 `d224-*` 混合文字 IDN/punycode/版本前缀/com1 类末标签/非邮箱预发布版本向量）；`server/path-redaction-vectors.test.ts` 计数/标题更新 475、`NON_PATH_VECTOR` 增列 `d224-`，旧断言在 475 向量母版上先红 28 项（计数与 31 条中 27 条被 path-only 误跑）→ 更新后 2453/2453 绿；既有 `fix218a-redaction`、`email-redaction-regression`、`private-redaction-adoption` 及全部生产出口对 224-M 契约零修改通过，确认新收紧仅整封遮蔽邮箱、未误伤正常业务文本（`d224-nonemail-*` 非邮箱预发布版本与既有 `icon@2x.webp`/`left-pad@1.3.0-rc` 保持可读）。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `residual branch: abort during verifyLiveBeforeHardDelete's live-list read starts no deleteNative and writes no audit`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `ephemeral non-batch branch: abort inside deleteAndAudit's guard starts no deleteNative and writes no audit`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `ephemeral non-batch branch: abort inside the outer pre-check await starts no deleteNative`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `batch-mode perItem branch: abort during deleteAndAudit's guard starts no deleteNative`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `orphanWorkspaceAgents: abort during readArchiveList starts no archiveAgent and writes no audit`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `crossHostOrphanChildren: abort during readArchiveList starts no archiveAgent and writes no audit`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `already-started archiveAgent still settles and audits after cancellation lands mid-call`
+  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `already-started residual deleteNative still dequeues and audits after cancellation lands mid-call`
+  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `residualGenerationSchema and the RPC output/input/snapshot contracts accept empty provider and detectedAt while keeping non-empty identity`
+  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `a residual migrated from the real v0.2.0 ledger (provider:'') flows through runConsistencyRepair output, both SDK contracts, and confirmation without being deleted`
+  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `a persisted queue entry with empty detectedAt still previews and parses through the output contracts`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `persistent persistence failure warns immediately, then at most once per 60s with the suppressed count`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `success resets the streak so a later failure warns immediately again`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `a newer generation of the same session warns immediately instead of inheriting the old throttle`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `the throttle key table is bounded: the oldest session is evicted while recent sessions stay throttled`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `intervalMs: 0 never suppresses a repeated failure, even within the same millisecond`
 
 ## 非目标与显式取舍
 
@@ -303,6 +331,8 @@
 
 ## 需求变更记录
 
+- `2026-12-24`（派单 224-B 阶段二，基线 dev `7f3de4e` + 阶段一未提交改动 / v0.7.12，仅推 `origin dev`，不发版、不改版本号/main/tag）：① 边界微调 `server/state/warning-throttle.ts` 去掉 `intervalMs > 0` 门控改 `nowMs - existing.lastEmittedAt >= intervalMs`，`fix224b-asc-warning-throttle.test.ts` 补 `intervalMs:0` 同毫秒连续失败逐条告警断言（旧代码 1 failed/4 passed 红 → 修后 5/5 绿）。② 经精准 `sync-gates.mjs --apply --repos archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 同步 224-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `615c3d…`）与 `server/__fixtures__/path-redaction-vectors.json`（SHA-256 `728c35…`，475 条）；`server/path-redaction-vectors.test.ts` 的 `EXPECTED_VECTORS`/标题更新 475、`NON_PATH_VECTOR` 增列 `d224-`（31 条 224-M 专属邮箱/IDN/版本前缀向量由共享权威及展示/日志/审计/RPC 漏斗全量验收）；更新后 `path-redaction-vectors` 2453/2453 绿。③ 同步更新本文件 REQ-10 与变更记录、顶栏摘要及 `OVERVIEW.md` Unreleased；证据 `artifacts/self-check-204/fix-224b/archived-session-cleanup/stage2-*.log`（不入 Git）。
+- `2026-12-24`（派单 224-B 阶段一，基线 dev `7f3de4e` / v0.7.12，仅改工作树，不提交/不推送/不发版/不改版本号）：**ASC-01（先红后绿）** 新增 `server/cancellation-gate.ts` 共用取消闸门，`service.ts` 原闸门改为组合共用实现，`reconciler.ts` 全部 8 处只读复核 await 经 `recheck`（残留/deleteAndAudit 内层/非批量外层/brain 批前/CLI 分片批前/两个归档读取）；旧代码新回归 8 红（取消落在 guard await 仍调用 deleteNative/archiveAgent 并写 repaired/deleted）→ 修后 18/18 新回归绿、227/227 既有定向回归绿。**ASC-02（先红后绿）** `shared/contracts.ts` `residualGenerationSchema` 的 `provider/detectedAt` 放宽为 `z.string()`；真实旧账本迁移条目经 RPC 输出/输入与 `operationSnapshotSchema` 解析、空 provider 保留且不误删；旧代码 3 红 → 修后绿。**ASC-03（先红后绿）** 新增 `server/state/warning-throttle.ts`（60s、LRU 64 键），`session-observer.ts` 失败告警经节流带 `[throttled: N suppressed, total M]`，成功/换代重置；旧代码 9 次失败打 9 条、有界用例 2485 条 → 修后首条+两心跳共 3 条且键表有界。证据 `artifacts/self-check-204/fix-224b/archived-session-cleanup/`（不入 Git）。
 - `2026-12-24`（派单 220-A 阶段二，基线 dev `955025c` / v0.7.12，仅推 `origin dev`、不发版、不改版本号）：经 `sync-gates --apply --repos archived-session-cleanup` 同步 220-M 共享母版 `shared/private-text-redaction.ts`（SHA-256 `f165b1e5…`）与 `server/__fixtures__/path-redaction-vectors.json`（SHA-256 `a711ddcb…`，444 条）；`server/path-redaction-vectors.test.ts` 当前计数与标题更新 444、`NON_PATH_VECTOR` 增列 `d220m-`；`server/fix218a-redaction.test.ts` 补 220-M 组经显示/显示错误/日志/审计/RPC 五出口验证五类输入精确输出与幂等。旧 217-M 副本先红，同步后 `fix218a-redaction` 3/3、`path-redaction-vectors` 2301/2301 绿；历史 218-A 的 353 记录保留。新增 REQ-09 与绑定、`OVERVIEW.md` Unreleased 同步；证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
 
 

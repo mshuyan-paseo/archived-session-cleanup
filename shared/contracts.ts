@@ -182,9 +182,14 @@ export const repairResultSchema = z.object({
  */
 export const residualGenerationSchema = z.object({
   agentId: z.string().min(1),
-  provider: z.string().min(1),
+  // 224-B / ASC-02: the v0.2.0 ledger migration historically produced provider:"" for
+  // entries whose legacy record lacked a provider; the pending queue reader also accepts
+  // detectedAt:"". A fingerprint is only compared for equality, so both legacy empty
+  // strings must stay representable exactly like uncleanedNativeResidualSchema. The
+  // identity fields that real legacy data always carried stay non-empty.
+  provider: z.string(),
   nativeSessionId: z.string().min(1),
-  detectedAt: z.string().min(1),
+  detectedAt: z.string(),
 });
 
 export const consistencyRepairRpc = defineRpc({

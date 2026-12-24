@@ -97,6 +97,7 @@ import type {
 } from "../paseo/gateway";
 import type { ProviderLaunchResolver } from "../provider-launch";
 import type { SafeArchiveOutcome } from "../safety/archive-guard";
+import { createCancellationGate } from "../cancellation-gate";
 import {
   isSamePendingCleanupGeneration,
   type PendingNativeCleanupItem,
@@ -576,6 +577,10 @@ export async function runConsistencyRepair(
 
   const now = dependencies.now ?? (() => new Date());
   const signal = dependencies.signal;
+  // 224-B / ASC-01: ONE shared cancellation gate for every read-only guard await that
+  // precedes a NEW delete/archive. Cancellation landing during the await discards the
+  // read-only result and starts no side effect; already-started work still settles.
+  const cancellationGate = createCancellationGate(signal);
   const onProgress = dependencies.onProgress;
   // Fix-ASC-Timeout: the budget clock starts at the FUNCTION ENTRY so the
   // opening snapshot collection counts against the same 20s synchronous budget
@@ -752,13 +757,19 @@ export async function runConsistencyRepair(
     dependencies.archiveAgent !== undefined &&
     (input.categories.includes("orphanWorkspaceAgents") ||
       input.categories.includes("crossHostOrphanChildren"));
-  const readArchiveList = async (): Promise<PaseoAgentRecord[] | null> => {
-    if (!archiveRepairSelected) return null;
-    try {
-      return (await liveList.read()).map((agent) => ({ ...agent }));
-    } catch {
-      return null;
-    }
+  const readArchiveList = async (): Promise<
+    { status: "cancelled" } | { status: "ok"; agents: PaseoAgentRecord[] | null }
+  > => {
+    if (!archiveRepairSelected) return { status: "ok", agents: null };
+    const checked = await cancellationGate.recheck(async () => {
+      try {
+        return (await liveList.read()).map((agent) => ({ ...agent }));
+      } catch {
+        return null;
+      }
+    });
+    if (checked.status === "cancelled") return { status: "cancelled" };
+    return { status: "ok", agents: checked.value };
   };
 
   for (const category of input.categories) {
@@ -788,7 +799,9 @@ export async function runConsistencyRepair(
         }
         // 89-A R3-G1-04: gated live read per target (cache hit when quiescent; refetch on any
         // mutation so descendants created mid-batch are seen). A failed read fails closed.
-        const liveAgents = await readArchiveList();
+        const archiveRead = await readArchiveList();
+        if (archiveRead.status === "cancelled") break;
+        const liveAgents = archiveRead.agents;
         if (!liveAgents) {
           pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
@@ -862,7 +875,9 @@ export async function runConsistencyRepair(
         }
         // 89-A R3-G1-04: gated live read per target (cache hit when quiescent; refetch on any
         // mutation so descendants created mid-batch are seen). A failed read fails closed.
-        const liveAgents = await readArchiveList();
+        const archiveRead = await readArchiveList();
+        if (archiveRead.status === "cancelled") break;
+        const liveAgents = archiveRead.agents;
         if (!liveAgents) {
           pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
@@ -953,11 +968,15 @@ export async function runConsistencyRepair(
         // legacy non-batch loop keeps its own pre-check (it gates
         // hardDeletesStarted before counting); with the observation-gated
         // reader this second read is a cache hit while quiescent.
-        const guard = await verifyLiveBeforeHardDelete(
-          dependencies,
-          { provider: item.provider, nativeSessionId: item.nativeSessionId },
-          liveList,
+        const checked = await cancellationGate.recheck(() =>
+          verifyLiveBeforeHardDelete(
+            dependencies,
+            { provider: item.provider, nativeSessionId: item.nativeSessionId },
+            liveList,
+          ),
         );
+        if (checked.status === "cancelled") return;
+        const guard = checked.value;
         if (!guard.ok) {
           pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
           await auditItem(item, guard.status, guard.error);
@@ -1056,11 +1075,15 @@ export async function runConsistencyRepair(
             pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
             continue;
           }
-          const guard = await verifyLiveBeforeHardDelete(
-            dependencies,
-            { provider: item.provider, nativeSessionId: item.nativeSessionId },
-            liveList,
+          const checked = await cancellationGate.recheck(() =>
+            verifyLiveBeforeHardDelete(
+              dependencies,
+              { provider: item.provider, nativeSessionId: item.nativeSessionId },
+              liveList,
+            ),
           );
+          if (checked.status === "cancelled") break;
+          const guard = checked.value;
           if (!guard.ok) {
             pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
             await auditItem(item, guard.status, guard.error);
@@ -1096,11 +1119,15 @@ export async function runConsistencyRepair(
             for (const item of brainItems) {
               if (signal?.aborted) break;
               const action = `删除临时空壳孤儿（${item.reason}）`;
-              const guard = await verifyLiveBeforeHardDelete(
-                dependencies,
-                { provider: item.provider, nativeSessionId: item.nativeSessionId },
-                liveList,
+              const checked = await cancellationGate.recheck(() =>
+                verifyLiveBeforeHardDelete(
+                  dependencies,
+                  { provider: item.provider, nativeSessionId: item.nativeSessionId },
+                  liveList,
+                ),
               );
+              if (checked.status === "cancelled") break;
+              const guard = checked.value;
               if (!guard.ok) {
                 pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
                 await auditItem(item, guard.status, guard.error);
@@ -1170,11 +1197,15 @@ export async function runConsistencyRepair(
             if (signal?.aborted) break;
             const item = sliceItems[index]!;
             const action = `删除临时空壳孤儿（${item.reason}）`;
-            const guard = await verifyLiveBeforeHardDelete(
-              dependencies,
-              { provider: item.provider, nativeSessionId: item.nativeSessionId },
-              liveList,
+            const checked = await cancellationGate.recheck(() =>
+              verifyLiveBeforeHardDelete(
+                dependencies,
+                { provider: item.provider, nativeSessionId: item.nativeSessionId },
+                liveList,
+              ),
             );
+            if (checked.status === "cancelled") break;
+            const guard = checked.value;
             if (!guard.ok) {
               pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
               await auditItem(item, guard.status, guard.error);
@@ -1258,11 +1289,15 @@ export async function runConsistencyRepair(
           // Layer 3: the SAME pre-delete live re-check residuals use (symmetric
           // guard). The shell is ownerless: omit excludeAgentId so ANY live
           // holder of this native session counts as a sharer.
-          const guard = await verifyLiveBeforeHardDelete(
-            dependencies,
-            { provider: item.provider, nativeSessionId: item.nativeSessionId },
-            liveList,
+          const checked = await cancellationGate.recheck(() =>
+            verifyLiveBeforeHardDelete(
+              dependencies,
+              { provider: item.provider, nativeSessionId: item.nativeSessionId },
+              liveList,
+            ),
           );
+          if (checked.status === "cancelled") break;
+          const guard = checked.value;
           if (!guard.ok) {
             pushWithProgress(category, item.nativeSessionId, action, guard.status, guard.error);
             await auditItem(item, guard.status, guard.error);
@@ -1326,11 +1361,15 @@ export async function runConsistencyRepair(
           continue;
         }
         // Layer 3: the shared pre-delete live check (same guard as ephemeral).
-        const guard = await verifyLiveBeforeHardDelete(dependencies, {
-          provider: entry.provider,
-          nativeSessionId: entry.nativeSessionId,
-          excludeAgentId: entry.agentId,
-        }, liveList);
+        const checked = await cancellationGate.recheck(() =>
+          verifyLiveBeforeHardDelete(dependencies, {
+            provider: entry.provider,
+            nativeSessionId: entry.nativeSessionId,
+            excludeAgentId: entry.agentId,
+          }, liveList),
+        );
+        if (checked.status === "cancelled") break;
+        const guard = checked.value;
         if (!guard.ok) {
           if (guard.resurrected) {
             // ASC-01: the owner is live again. Revoke the queued residual with

@@ -36,6 +36,7 @@ import {
   type PendingNativeCleanupStore,
 } from "./pending-native-cleanup-store";
 import { sanitizeErrorForLog } from "../../shared/sanitize";
+import { createGenerationWarningThrottle } from "./warning-throttle";
 
 export interface ObservedAgentEntry {
   agentId: string;
@@ -126,6 +127,12 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
    * same id is appended as its own guarded task instead of being swallowed.
    */
   const queuedDequeues = new Map<string, Array<PendingNativeCleanupItem | null>>();
+  /**
+   * ASC-03: per-(session, generation) warning throttle for failed dequeues. The first
+   * failure warns immediately, then at most one heartbeat per 60s carries the
+   * suppressed count; success or a newer generation resets the state. Bounded LRU.
+   */
+  const dequeueWarningThrottle = createGenerationWarningThrottle();
 
   /**
    * Resurrection dequeue: the queue premise is "Paseo record externally
@@ -164,13 +171,34 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
         const removed = await pendingStore.remove(agentId, expected);
         if (removed) {
           failedDequeues.delete(agentId);
+          dequeueWarningThrottle.resolve(agentId, expected);
         } else {
           const failed = failedDequeues.get(agentId);
           if (failed && isSamePendingCleanupGeneration(failed, expected)) failedDequeues.delete(agentId);
+          // No longer the queued generation (already dequeued or replaced): reset its warning state.
+          dequeueWarningThrottle.resolve(agentId, expected);
         }
       } catch (error) {
         failedDequeues.set(agentId, expected);
-        log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error));
+        if (expected) {
+          const clock = now().getTime();
+          const decision = dequeueWarningThrottle.record(
+            agentId,
+            expected,
+            Number.isFinite(clock) ? clock : Date.now(),
+          );
+          if (decision.emit) {
+            const throttleNote =
+              decision.total > 1
+                ? ` [throttled: ${decision.suppressedSinceLast} suppressed, total ${decision.total}]`
+                : "";
+            if (throttleNote) {
+              log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error), throttleNote);
+            } else {
+              log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error));
+            }
+          }
+        }
       } finally {
         const remaining = queuedDequeues.get(agentId);
         if (remaining) {
@@ -203,6 +231,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       // The failed entry is already gone (or a newer generation is not live);
       // never retry a stale failure marker against something it did not observe.
       failedDequeues.delete(agentId);
+      dequeueWarningThrottle.clear(agentId);
     }
   }
 

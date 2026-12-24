@@ -55,6 +55,7 @@ import {
   type ArchivedAgentRecord,
 } from "./cleanup";
 import { createLiveListReader, type LiveListGuard } from "./live-list";
+import { createCancellationGate } from "./cancellation-gate";
 import type { PaseoGateway } from "./paseo/gateway";
 import type { ProviderLaunchResolver } from "./provider-launch";
 
@@ -263,12 +264,17 @@ export async function cleanupArchivedSessions(
     | { status: "cancelled" }
     | { status: "refused"; result: CleanupResult }
     | { status: "ok"; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] };
+  // 224-B / ASC-01: the shared gate implementation lives in cancellation-gate.ts; this
+  // service composes it with its read-only live re-check. Reconciler.ts uses the same gate.
+  const signalGate = createCancellationGate(dependencies.signal);
   const cancellationGate = {
-    isCancelled: (): boolean => dependencies.signal?.aborted === true,
+    isCancelled: signalGate.isCancelled,
     recheck: async (record: ArchivedAgentRecord): Promise<CancellationGateOutcome> => {
-      if (cancellationGate.isCancelled()) return { status: "cancelled" };
-      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record, liveList: reader });
-      if (cancellationGate.isCancelled()) return { status: "cancelled" };
+      const checked = await signalGate.recheck(() =>
+        recheckLiveBeforeDelete({ paseo, gateway, record, liveList: reader }),
+      );
+      if (checked.status === "cancelled") return { status: "cancelled" };
+      const fresh = checked.value;
       if (!fresh.ok) return { status: "refused", result: fresh.result };
       return { status: "ok", record: fresh.record, allRecords: fresh.allRecords };
     },
