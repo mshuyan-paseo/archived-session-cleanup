@@ -6,9 +6,9 @@ import path from "node:path";
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import { cleanupArchivedAgent, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
-import { cleanupArchivedSessions } from "./service";
-import { antigravityAdapter } from "./adapters/antigravity";
+import { recheckLiveBeforeDelete, type ArchivedAgentRecord } from "./cleanup";
+import { cleanupArchivedSessions, cleanupResultFromReceipt } from "./service";
+import { createRecordEngine } from "./cleanup/record-engine";
 import { capText, sanitizeDisplayText } from "../shared/sanitize";
 import { createOperationManager } from "./operation-manager";
 import { runConsistencyAudit, runConsistencyRepair } from "./audit/reconciler";
@@ -65,18 +65,15 @@ describe("R2-G1-04 error-log exits converge on redact + cap", () => {
 
   test("session-observer resurrection dequeue failure logs a sanitized string", async () => {
     const captured: unknown[][] = [];
-    const pendingStore = {
-      get: () => ({ agentId: "revived" }),
-      remove: async () => {
+    const ledger = {
+      loaded: true,
+      hasRevocable: () => true,
+      transact: async () => {
         throw new Error(SECRET);
       },
-      add: async () => {},
-      load: async () => {},
-      list: () => [],
-      setError: async () => {},
     };
     const observer = createSessionObserver({
-      pendingStore: pendingStore as never,
+      ledger: ledger as never,
       logger: { warn: (...args: unknown[]) => captured.push(args) },
     });
     const record = {
@@ -95,7 +92,7 @@ describe("R2-G1-04 error-log exits converge on redact + cap", () => {
       backgroundWork: null,
     } as PaseoAgentRecord;
     observer.applyUpdate(record);
-    await new Promise((resolve) => setImmediate(resolve));
+    await observer.flushResurrectionDequeues();
     expect(captured.length).toBeGreaterThan(0);
     for (const args of captured) expectSanitized(args);
   });
@@ -136,25 +133,33 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
       archivedAt: "2026-12-20T00:00:00.000Z",
       persistence: { provider: "antigravity", sessionId: "11111111-2222-3333-4444-555555555555" },
     } as ArchivedAgentRecord;
-    const result = await cleanupArchivedAgent({
-      record: rec,
-      allRecords: [rec],
-      dependencies: {
-        deleteProviderSession: async () => {
-          throw new Error(SECRET_CLI);
-        },
-        deletePaseoAgent: async () => {},
+    const adapter = {
+      id: "antigravity",
+      matches: (provider: string) => provider === "antigravity",
+      hardDelete: true,
+      inspect: async () => ({ verdict: "present" as const, residues: [{ category: "antigravity.summary_row", location: "conversation_summaries.db" }] }),
+      purge: async () => {
+        throw new Error(SECRET_CLI);
       },
+    };
+    const engine = createRecordEngine({
+      ledger: {} as never,
+      getAdapter: (provider) => (provider === "antigravity" ? (adapter as never) : null),
+      guardArchived: async () => ({ ok: true }),
+      deletePaseoAgent: async () => {},
     });
+    const receipt = await engine.cleanupArchived(rec);
+    const result = cleanupResultFromReceipt(receipt, rec);
     expect(result.status).toBe("provider_failed");
     expectSanitizedText(result.error);
+    expectSanitizedText(receipt.error);
   });
 
   test("operation-manager failed snapshot.error is redacted, never the raw engine error", async () => {
     const manager = createOperationManager({
       createAuditDependencies: () => ({}) as never,
       createCleanupDependencies: () =>
-        ({ paseo: {} as never, gateway: { listAgents: async () => { throw new Error(SECRET_CLI); }, listLocalAgents: async () => { throw new Error(SECRET_CLI); } } as never }) as never,
+        ({ gateway: { listLocalAgents: async () => { throw new Error(SECRET_CLI); } } as never, engine: {} as never }) as never,
     });
     const snap = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
     let cur = manager.status(snap.id)!;
@@ -175,8 +180,10 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
         listLocalAgents: async () => { throw new Error(SECRET_CLI); },
         resolveWorkspaceStatuses: async () => ({ statuses: new Map(), warnings: [] }),
       } as never,
-      pendingStore: { load: async () => {}, list: () => [] } as never,
+      ledger: { load: async () => {}, committed: () => ({ version: 2, nextGeneration: 1, records: [] }) } as never,
+      engine: {} as never,
       adapters: [],
+      collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
     });
     expect(report.warnings.length).toBeGreaterThan(0);
     expectSanitizedText(report.warnings.join(" "));
@@ -208,9 +215,11 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
           resolveWorkspaceStatuses: async (_p: PaseoApi, ids: readonly string[]) =>
             ({ statuses: new Map(ids.map((id) => [id, "archived" as const])), warnings: [] }),
         } as never,
-        pendingStore: { load: async () => {}, list: () => [], get: () => undefined } as never,
+        ledger: { load: async () => {}, committed: () => ({ version: 2, nextGeneration: 1, records: [] }) } as never,
+        engine: {} as never,
         adapters: [],
         archiveAgent: async () => { throw new Error(SECRET_CLI); },
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
       },
     );
     const failed = report.results.find((r) => r.status === "failed");
@@ -287,24 +296,39 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
       archivedAt: "2026-12-20T00:00:00.000Z",
       persistence: { provider: "antigravity", sessionId: "11111111-2222-3333-4444-555555555555" },
     } as ArchivedAgentRecord;
-    const batch = vi
-      .spyOn(antigravityAdapter, "deleteNativeBatch")
-      .mockResolvedValue(new Map([["11111111-2222-3333-4444-555555555555", "deleted"]]));
+    let purged = false;
+    const adapter = {
+      id: "antigravity",
+      matches: (provider: string) => provider === "antigravity",
+      hardDelete: true,
+      inspect: async () =>
+        purged
+          ? { verdict: "clean" as const }
+          : { verdict: "present" as const, residues: [{ category: "antigravity.summary_row", location: "conversation_summaries.db" }] },
+      purge: async () => {
+        purged = true;
+        return {};
+      },
+    };
+    const engine = createRecordEngine({
+      ledger: {} as never,
+      now: () => new Date("2026-12-24T00:00:00.000Z"),
+      getAdapter: (provider) => (provider === "antigravity" ? (adapter as never) : null),
+      guardArchived: async () => ({ ok: true }),
+      deletePaseoAgent: async () => {
+        throw new Error(SECRET_LONG);
+      },
+    });
     const audited: unknown[] = [];
     const outcome = await cleanupArchivedSessions(["a1"], {
-      paseo: {} as never,
       gateway: {
-        listAgents: async () => [rec],
         listLocalAgents: async () => [rec],
-        deleteAgent: async () => {
-          throw new Error(SECRET_LONG);
-        },
       } as never,
+      engine,
       onResult: (r) => {
         audited.push(r);
       },
     });
-    batch.mockRestore();
     const failed = outcome.results.find((r) => r.agentId === "a1");
     expect(failed?.status).toBe("paseo_failed");
     expect(failed?.providerDeleted).toBe(true);
@@ -314,6 +338,7 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
     // The same sanitized text travels to the per-item audit sink (onResult), never the raw one.
     expect(audited.length).toBe(1);
     expectDisplaySafe((audited[0] as { error: string | null }).error);
+    expectDisplaySafe(failed?.receipt?.error);
   });
 
   test("pre-delete refresh refusal prefix path is redacted and strictly capped at the result exit", async () => {
@@ -350,15 +375,23 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
       archivedAt: "2026-12-20T00:00:00.000Z",
       persistence: { provider: "antigravity", sessionId: "shared-native" },
     } as ArchivedAgentRecord;
-    const sharer = { ...rec, id: "a4" } as ArchivedAgentRecord;
-    const result = await cleanupArchivedAgent({
-      record: rec,
-      allRecords: [rec, sharer],
-      dependencies: {
-        deleteProviderSession: async () => "deleted",
-        deletePaseoAgent: async () => {},
-      },
+    const adapter = {
+      id: "antigravity",
+      matches: (provider: string) => provider === "antigravity",
+      hardDelete: true,
+      inspect: async () => ({ verdict: "present" as const, residues: [{ category: "x", location: "y" }] }),
+      purge: async () => ({}),
+    };
+    const engine = createRecordEngine({
+      ledger: {} as never,
+      getAdapter: (provider) => (provider === "antigravity" ? (adapter as never) : null),
+      guardArchived: async () => ({ ok: false, status: "skipped", reason: "provider_shared" }),
+      deletePaseoAgent: async () => {},
     });
+    const receipt = await engine.cleanupArchived(rec);
+    const result = cleanupResultFromReceipt(receipt, rec);
+    expect(receipt.status).toBe("skipped");
+    expect(receipt.reason).toBe("provider_shared");
     expect(result.status).toBe("provider_shared");
     expect(result.error).toBe("Provider session is shared by another Paseo record");
   });

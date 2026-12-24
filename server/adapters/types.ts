@@ -1,8 +1,15 @@
-import type { Dirent } from "node:fs";
-
 import type { ArchivedAgentRecord } from "../cleanup";
+import type {
+  NativeInspection,
+  NativeTarget as LifecycleNativeTarget,
+  PurgeReport,
+} from "../cleanup/types";
 import type { ProviderLaunchResolver } from "../provider-launch";
 import type { RunCommand } from "../run-command";
+
+export type { NativeInspection, PurgeReport, ResidueView } from "../cleanup/types";
+/** The frozen adapter target from `server/cleanup/types.ts` (dispatch 232-A). */
+export type { LifecycleNativeTarget };
 
 /**
  * What a provider adapter can do with its native sessions.
@@ -69,36 +76,6 @@ export interface EphemeralScanContext {
   platform?: NodeJS.Platform;
 }
 
-/** A resolved native deletion target. */
-export interface NativeTarget {
-  record: ArchivedAgentRecord;
-  /** Unwrapped native session id (may be null when extraction failed). */
-  nativeSessionId: string | null;
-}
-
-/**
- * Per-batch cache for adapters that locate sessions by enumerating opaque
- * directories (Claude transcripts). The caller (cleanup service / consistency
- * repair) creates ONE per RPC batch so the directory tree is walked once for
- * the whole batch instead of once per item. Lookups are a snapshot: every
- * located candidate is re-verified with a real stat before it is used.
- */
-export interface DirectoryIndex {
-  /**
-   * Candidate transcript paths for one session id under `projectsRoot`.
-   * Resolves to an empty list when nothing is indexed for the id.
-   */
-  transcriptsFor(projectsRoot: string, sessionId: string): Promise<readonly string[]>;
-  /**
-   * CL-F10: project entries under `projectsRoot` that could not be verified
-   * (symlink resolution failed, or the resolved target is not a directory
-   * inside the real projects root). When a session lookup finds no transcript
-   * but this list is non-empty, the adapter must refuse to report "missing"
-   * (fail-closed) instead of silently deleting the Paseo record.
-   */
-  unverifiedProjectEntries?(projectsRoot: string): Promise<readonly string[]>;
-}
-
 /**
  * Per-batch `opencode --version` probe (v0.6.0). The caller may create ONE per
  * RPC batch so a 200-item cleanup spawns the version check at most once
@@ -108,24 +85,6 @@ export interface DirectoryIndex {
 export interface OpenCodeVersionProbe {
   /** Resolves true when the CLI reports a v2+ version; never throws. */
   supportsStandalone(dependencies: AdapterDependencies, cwd: string): Promise<boolean>;
-}
-
-/**
- * Fix-ASC-Speedup §4: per-batch read-only directory listing cache for DSH.
- * Deleting many DSH sessions formerly re-`readdir`'d the whole `sessions/`
- * slug level and `projcache/` directory once PER item. The caller creates ONE
- * index per batch; the listings are cached while every candidate is still
- * re-verified with a real realpath/stat before deletion (the index never
- * weakens the CL-F10 symlink/root checks). Without an injection the adapter
- * keeps its original dynamic directory walk.
- */
-export interface DshSessionsIndex {
-  /** Cached slug-level listing of the sessions root (one readdir per root). */
-  listSlugs(sessionsRoot: string): Promise<readonly Dirent[]>;
-  /** Cached session-entry listing of one slug directory. */
-  listSessionEntries(slugDir: string): Promise<readonly Dirent[]>;
-  /** Cached projcache listing (one readdir per directory). */
-  listProjcache(projcacheDir: string): Promise<readonly Dirent[]>;
 }
 
 export interface AdapterDependencies {
@@ -141,15 +100,23 @@ export interface AdapterDependencies {
    * (legacy unit fixtures), the former bare-name PATH search is kept.
    */
   launchResolver?: ProviderLaunchResolver;
-  /** Shared per-batch directory index (see `DirectoryIndex`); optional. */
-  claudeProjects?: DirectoryIndex;
   /** Shared `opencode --version` probe (see `OpenCodeVersionProbe`); optional. */
   openCodeVersion?: OpenCodeVersionProbe;
-  /** Shared per-batch DSH directory listing cache (see `DshSessionsIndex`). */
-  dshSessions?: DshSessionsIndex;
 }
 
-export interface ProviderLifecycleAdapter {
+/**
+ * Dispatch 232-A final surface (232 closeout): the legacy tri-state
+ * delete methods are gone. The five real provider adapters expose the frozen
+ * 229-5 lifecycle (`inspect` = read-only sole cleanliness authority, `purge` =
+ * delete only) plus the non-destructive metadata/scan helpers still used by
+ * the observer, registry and reconciler.
+ *
+ * The optional second `dependencies` argument lets tests and the composition
+ * root inject a sandbox home / env / runCommand. The record engine calls
+ * `inspect(target)` / `purge(target)` with one argument, which resolves the
+ * real process environment and user home.
+ */
+export interface LifecycleAdapter {
   id: string;
   matches(provider: string): boolean;
   capabilities: ProviderCapabilities;
@@ -161,22 +128,16 @@ export interface ProviderLifecycleAdapter {
    * single spelling omit this; the registry then compares verbatim.
    */
   normalizeNativeSessionId?(nativeSessionId: string): string;
-  deleteNative(
-    target: NativeTarget,
-    dependencies?: AdapterDependencies,
-  ): Promise<"deleted" | "missing" | "unsupported">;
-  /**
-   * Fix-ASC-Speedup §1: optional batch native deletion. Returns a per-target
-   * outcome keyed by the unwrapped native session id. Implementations MUST
-   * keep the same safety guarantees as `deleteNative` (manual-only orphan
-   * routing, signature re-verification, fail-closed on uncertainty) and never
-   * report "deleted" without disk/store verification. Callers fall back to
-   * per-item `deleteNative` for any target the batch could not confirm.
-   */
-  deleteNativeBatch?(
-    targets: NativeTarget[],
-    dependencies?: AdapterDependencies,
-  ): Promise<Map<string, "deleted" | "missing" | "unsupported">>;
   /** Read-only scan for strictly-identified ephemeral orphan shells. */
   scanEphemeralOrphans?(context: EphemeralScanContext): Promise<EphemeralScanResult>;
+  /** Mirrors `capabilities.hardDelete` for the frozen cleanup contract. */
+  hardDelete: boolean;
+  inspect(
+    target: LifecycleNativeTarget,
+    dependencies?: AdapterDependencies,
+  ): Promise<NativeInspection>;
+  purge(
+    target: LifecycleNativeTarget,
+    dependencies?: AdapterDependencies,
+  ): Promise<PurgeReport>;
 }

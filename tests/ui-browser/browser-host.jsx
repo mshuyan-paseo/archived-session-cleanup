@@ -435,6 +435,17 @@ export const controls = window.fixture = {
   observers: new Set(),
   rpcCalls: [],
   auditWarnings: [],
+  // 229-5 residual ledger double (contract-faithful): every entry is listed by
+  // the audit, previewed with its ref, confirmed ONLY by recordId+generation,
+  // and re-checked read-only through archived-cleanup.residual.recheck.
+  useLedger: false,
+  ledger: [],
+  confirmCalls: [],
+  recheckCalls: [],
+  recheckPlan: [],
+  recheckDelayMs: 0,
+  recheckFailuresRemaining: 0,
+  cleanupOutcomes: {},
   auditFixture: {
     orphanWorkspaceAgents: [{ agentId: 'orphan-1', provider: 'codex', title: null, workspaceId: 'ws-archived', reason: 'workspace_archived' }],
     crossHostOrphanChildren: [],
@@ -450,30 +461,107 @@ window.__toastErrors = [];
 window.__copied = null;
 
 function bump() { controls.dataVersion += 1; }
+function makeReceipt(overrides) {
+  return {
+    targetId: 'agent-1',
+    status: 'deleted',
+    providerDeleted: false,
+    paseoDeleted: false,
+    nativeClean: false,
+    error: null,
+    ...overrides,
+  };
+}
+function ledgerView(entry) {
+  return {
+    agentId: entry.agentId,
+    provider: entry.provider ?? 'claude',
+    nativeSessionId: entry.nativeSessionId ?? `native-${entry.agentId}`,
+    detectedAt: entry.detectedAt ?? '2026-12-20T00:00:00.000Z',
+    lastError: entry.lastError ?? null,
+    ref: { ...entry.ref },
+    state: entry.state ?? 'pending',
+    reason: entry.reason ?? null,
+    residueLocations: entry.residueLocations ?? [],
+  };
+}
 function targetsFor(input) {
   const category = input.categories[0];
   return HARD_CATEGORIES.has(category) ? [...(controls.hardTargetsByCategory[category] ?? [])] : ['orphan-1'];
 }
 function buildAuditReport() {
   const f = controls.auditFixture;
+  const ledgerResiduals = controls.useLedger ? controls.ledger.map(ledgerView) : null;
   return {
     generatedAt: new Date().toISOString(),
     counts: {
       orphanWorkspaceAgents: f.orphanWorkspaceAgents.length,
       crossHostOrphanChildren: f.crossHostOrphanChildren.length,
       ephemeralOrphans: controls.hardTargetsByCategory.ephemeralOrphans.length,
-      uncleanedNativeResiduals: controls.hardTargetsByCategory.uncleanedNativeResiduals.length,
+      uncleanedNativeResiduals: ledgerResiduals
+        ? ledgerResiduals.length
+        : controls.hardTargetsByCategory.uncleanedNativeResiduals.length,
     },
     orphanWorkspaceAgents: f.orphanWorkspaceAgents,
     crossHostOrphanChildren: f.crossHostOrphanChildren,
     ephemeralOrphans: f.ephemeralOrphans.filter((item) => controls.hardTargetsByCategory.ephemeralOrphans.includes(item.nativeSessionId)),
-    uncleanedNativeResiduals: f.uncleanedNativeResiduals.filter((item) => controls.hardTargetsByCategory.uncleanedNativeResiduals.includes(item.agentId)),
+    uncleanedNativeResiduals: ledgerResiduals
+      ?? f.uncleanedNativeResiduals.filter((item) => controls.hardTargetsByCategory.uncleanedNativeResiduals.includes(item.agentId)),
     warnings: controls.auditWarnings,
   };
 }
 function repairReportFor(input) {
   const category = input.categories[0];
   const dryRun = input.dryRun ?? true;
+  if (category === 'uncleanedNativeResiduals' && controls.useLedger) {
+    if (dryRun) {
+      return {
+        dryRun: true,
+        results: controls.ledger.map((entry) => {
+          const state = entry.state ?? 'pending';
+          if (state === 'pending') {
+            return { category, targetId: entry.agentId, action: '清理原生残留（只读核实后执行）', status: 'planned', error: null, ref: { ...entry.ref }, state };
+          }
+          return {
+            category, targetId: entry.agentId, action: '清理原生残留（只读核实后执行）', status: 'skipped',
+            error: '需先重新检查或等待清理完成', ref: { ...entry.ref }, state,
+            reason: entry.reason ?? undefined, residues: entry.residueLocations ?? [],
+          };
+        }),
+      };
+    }
+    controls.confirmCalls.push({
+      targets: [...(input.confirmTargetIds ?? [])],
+      refs: structuredClone(input.confirmResidualRefs ?? []),
+      legacyGenerations: input.confirmResidualGenerations,
+    });
+    const results = (input.confirmResidualRefs ?? []).map((ref) => {
+      const index = controls.ledger.findIndex((entry) => entry.ref.recordId === ref.recordId);
+      const entry = index >= 0 ? controls.ledger[index] : null;
+      let receipt;
+      if (!entry || entry.ref.generation !== ref.generation) {
+        receipt = makeReceipt({ targetId: ref.recordId, ref, status: 'skipped', reason: 'not_found', error: '记录已不存在或已被处理' });
+      } else if ((entry.state ?? 'pending') === 'purging') {
+        receipt = makeReceipt({ targetId: entry.agentId, ref: entry.ref, status: 'skipped', reason: 'purging', error: '记录正在清理中' });
+      } else if ((entry.state ?? 'pending') === 'needs_attention') {
+        receipt = makeReceipt({ targetId: entry.agentId, ref: entry.ref, status: 'needs_attention', error: entry.reason ?? '需先重新检查', reason: entry.reason ?? undefined, residues: entry.residueLocations ?? [] });
+      } else {
+        controls.ledger.splice(index, 1);
+        controls.auditLog.push({ kind: 'repair', category, targetId: entry.agentId, ref: { ...entry.ref }, at: new Date().toISOString() });
+        bump();
+        receipt = makeReceipt({
+          targetId: entry.agentId, ref: entry.ref, status: 'deleted', providerDeleted: true, nativeClean: true,
+          ...(entry.notice ? { notice: structuredClone(entry.notice) } : {}),
+        });
+      }
+      const legacyStatus = receipt.status === 'deleted' || receipt.status === 'verified_absent' ? 'repaired' : receipt.status === 'failed' ? 'failed' : 'skipped';
+      return {
+        category, targetId: entry?.agentId ?? ref.recordId, action: '清理原生残留（只读核实后执行）',
+        status: legacyStatus, error: receipt.error, receipt,
+      };
+    });
+    return { dryRun: false, results };
+  }
   const targets = targetsFor(input);
   if (HARD_CATEGORIES.has(category)) {
     if (dryRun) {
@@ -497,12 +585,33 @@ function repairReportFor(input) {
 function cleanupResultFor(agentId) {
   const index = controls.items.findIndex((item) => item.agentId === agentId);
   if (index < 0) {
-    return { agentId, status: 'not_found', providerDeleted: false, paseoDeleted: false, error: null, provider: null, nativeSessionId: null };
+    return {
+      agentId, status: 'not_found', providerDeleted: false, paseoDeleted: false, error: null, provider: null, nativeSessionId: null,
+      receipt: makeReceipt({ targetId: agentId, status: 'skipped', reason: 'not_found', error: '记录已不存在或已被处理' }),
+    };
+  }
+  const outcome = controls.cleanupOutcomes[agentId];
+  if (outcome?.kind === 'needs_attention') {
+    // The Paseo record stays; the native side is blocked and reported truthfully.
+    return {
+      agentId, status: 'provider_failed', providerDeleted: false, paseoDeleted: false, error: outcome.error,
+      provider: controls.items[index].provider, nativeSessionId: `native-${agentId}`,
+      receipt: makeReceipt({
+        targetId: agentId, status: 'needs_attention', error: outcome.error, reason: outcome.error,
+        residues: structuredClone(outcome.residues ?? []),
+      }),
+    };
   }
   const [item] = controls.items.splice(index, 1);
   controls.auditLog.push({ kind: 'cleanup', agentId, provider: item.provider, at: new Date().toISOString() });
   bump();
-  return { agentId, status: 'deleted', providerDeleted: true, paseoDeleted: true, error: null, provider: item.provider, nativeSessionId: `native-${agentId}` };
+  return {
+    agentId, status: 'deleted', providerDeleted: true, paseoDeleted: true, error: null, provider: item.provider, nativeSessionId: `native-${agentId}`,
+    receipt: makeReceipt({
+      targetId: agentId, status: 'deleted', providerDeleted: true, paseoDeleted: true, nativeClean: true,
+      ...(outcome?.kind === 'deleted_with_notice' ? { notice: structuredClone(outcome.notice) } : {}),
+    }),
+  };
 }
 function newSnapshot(input, status) {
   controls.opSeq += 1;
@@ -556,6 +665,9 @@ function validateStart(input) {
     if (input.dryRun === false && irreversible && (!input.confirmTargetIds || input.confirmTargetIds.length === 0)) {
       throw new Error('Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation');
     }
+    if (input.dryRun === false && input.categories.includes('uncleanedNativeResiduals') && (!input.confirmResidualRefs || input.confirmResidualRefs.length === 0)) {
+      throw new Error('Residual cleanup requires confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again');
+    }
   }
   if (input.kind === 'cleanup' && (!input.agentIds || input.agentIds.length === 0)) {
     throw new Error('cleanup requires at least one agentId');
@@ -594,6 +706,44 @@ async function hostRpc(contract, input) {
     const snapshot = controls.operations.get(input.operationId);
     if (snapshot && snapshot.status === 'running') snapshot.cancelRequested = true;
     return { operation: snapshot ? structuredClone(snapshot) : null };
+  }
+  if (contract.name === 'archived-cleanup.residual.recheck') {
+    controls.recheckCalls.push(structuredClone(input));
+    if (controls.recheckDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, controls.recheckDelayMs));
+    if (controls.recheckFailuresRemaining > 0) {
+      controls.recheckFailuresRemaining -= 1;
+      throw new Error('relay down');
+    }
+    const index = controls.ledger.findIndex((entry) => entry.ref.recordId === input.recordId);
+    const entry = index >= 0 ? controls.ledger[index] : null;
+    if (!entry || entry.ref.generation !== input.generation) {
+      return { receipt: makeReceipt({ targetId: input.recordId, ref: { ...input }, status: 'skipped', reason: 'not_found', error: '记录不存在或代次不匹配' }) };
+    }
+    if ((entry.state ?? 'pending') !== 'needs_attention') {
+      return { receipt: makeReceipt({ targetId: entry.agentId, ref: { ...entry.ref }, status: 'skipped', reason: 'not_needs_attention', error: '只有需处理的记录才可重新检查' }) };
+    }
+    const plan = controls.recheckPlan.length > 0 ? controls.recheckPlan.shift() : 'stay';
+    if (plan === 'verified_absent') {
+      controls.ledger.splice(index, 1);
+      bump();
+      controls.auditLog.push({ kind: 'recheck', targetId: entry.agentId, ref: { ...entry.ref }, at: new Date().toISOString() });
+      return { receipt: makeReceipt({ targetId: entry.agentId, ref: { ...entry.ref }, status: 'verified_absent', nativeClean: true, ...(entry.notice ? { notice: structuredClone(entry.notice) } : {}) }) };
+    }
+    if (plan === 'reopen_present') {
+      entry.state = 'pending';
+      entry.reason = null;
+      entry.lastError = null;
+      bump();
+      controls.auditLog.push({ kind: 'recheck', targetId: entry.agentId, ref: { ...entry.ref }, at: new Date().toISOString() });
+      return { receipt: makeReceipt({ targetId: entry.agentId, ref: { ...entry.ref }, status: 'reopened', reason: 'residue_present', error: null, residues: structuredClone(entry.residueLocations ?? []) }) };
+    }
+    if (plan === 'stay_updated') {
+      entry.reason = '仍然无法读取状态数据库：文件被占用';
+      entry.residueLocations = [{ category: 'codex.state_db', location: 'state_5.sqlite' }];
+      bump();
+      return { receipt: makeReceipt({ targetId: entry.agentId, ref: { ...entry.ref }, status: 'needs_attention', error: entry.reason, reason: entry.reason, residues: structuredClone(entry.residueLocations) }) };
+    }
+    return { receipt: makeReceipt({ targetId: entry.agentId, ref: { ...entry.ref }, status: 'needs_attention', error: entry.reason ?? '仍需处理', reason: entry.reason ?? undefined, residues: structuredClone(entry.residueLocations ?? []) }) };
   }
   throw new Error(`unexpected rpc: ${contract.name}`);
 }
@@ -639,6 +789,14 @@ controls.reset = () => {
   controls.rpcCalls = [];
   controls.observers.clear();
   controls.hardTargetsByCategory = { ephemeralOrphans: ['shell-1', 'shell-2'], uncleanedNativeResiduals: ['res-1'] };
+  controls.useLedger = false;
+  controls.ledger = [];
+  controls.confirmCalls = [];
+  controls.recheckCalls = [];
+  controls.recheckPlan = [];
+  controls.recheckDelayMs = 0;
+  controls.recheckFailuresRemaining = 0;
+  controls.cleanupOutcomes = {};
   controls.opStepMs = 0;
   window.__toastShows.length = 0;
   window.__toastErrors.length = 0;

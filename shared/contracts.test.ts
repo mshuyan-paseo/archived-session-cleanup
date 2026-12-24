@@ -9,11 +9,17 @@ import {
   consistencyRepairRpc,
   crossHostOrphanChildSchema,
   getOperationStatusRpc,
+  isResidualRef,
   isManualOnlyOrphanReason,
   MANUAL_ONLY_ORPHAN_REASONS,
   MAX_BATCH_SIZE,
   MAX_OPERATION_TARGETS,
   operationSnapshotSchema,
+  recordReceiptSchema,
+  recheckResidualRpc,
+  residualRefSchema,
+  residualStateSchema,
+  residueViewSchema,
   startOperationRpc,
   uncleanedNativeResidualSchema,
 } from "./contracts";
@@ -157,8 +163,9 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   });
 
   test("accepts irreversible execution with a non-empty confirmation", () => {
+    // 229-5: `ephemeralOrphans` (brain/jetbox shells) keeps the legacy confirmation.
     const parsed = input.safeParse({
-      categories: ["uncleanedNativeResiduals"],
+      categories: ["ephemeralOrphans"],
       dryRun: false,
       confirmTargetIds: ["agent-1"],
     });
@@ -252,14 +259,16 @@ describe("Fix-ASC-Timeout: background operation contracts", () => {
           confirmTargetIds: [],
         }).success,
       ).toBe(false);
-      expect(
-        startOperationRpc.input.safeParse({
-          kind: "repair",
-          categories: [category],
-          dryRun: false,
-          confirmTargetIds: ["target-1"],
-        }).success,
-      ).toBe(true);
+      // 229-5: a non-empty confirmTargetIds is still necessary but no longer
+      // sufficient for persisted residuals: they also need recordId+generation
+      // refs (covered by the residualRefs suite below).
+      const withTargetsOnly = startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: [category],
+        dryRun: false,
+        confirmTargetIds: ["target-1"],
+      });
+      expect(withTargetsOnly.success).toBe(category === "ephemeralOrphans");
     },
   );
 
@@ -383,5 +392,327 @@ describe("Fix-ASC-Timeout: background operation contracts", () => {
     // Older servers omit the field: it defaults to null instead of rejecting.
     expect(operationSnapshotSchema.parse(base).agentIds).toBeNull();
     expect(operationSnapshotSchema.safeParse({ ...base, agentIds: [1] }).success).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 229-5 (R86): residual ledger references, receipts, notices and re-check.
+// ---------------------------------------------------------------------------
+
+const REF_A = { recordId: "r-000012-1b4e28ba-2fa1-4d3c-9f1e-7a6b5c4d3e2f", generation: 12 };
+const REF_B = { recordId: "r-000013-2c5f39cb-3ab2-4e4d-8a2f-8b7c6d5e4f3a", generation: 13 };
+
+const RECEIPT_BASE = {
+  targetId: "agent-1",
+  status: "deleted" as const,
+  providerDeleted: true,
+  paseoDeleted: false,
+  nativeClean: true,
+  error: null,
+};
+
+describe("229-5 residualRefSchema (confirmation identity)", () => {
+  test("accepts a recordId with random component plus positive integer generation", () => {
+    expect(residualRefSchema.parse(REF_A)).toEqual(REF_A);
+    expect(residualRefSchema.parse({ recordId: "r-000001-whatever", generation: 1 })).toEqual({
+      recordId: "r-000001-whatever",
+      generation: 1,
+    });
+    expect(isResidualRef(REF_A)).toBe(true);
+  });
+
+  test.each([
+    ["empty recordId", { recordId: "", generation: 3 }],
+    ["missing recordId", { generation: 3 }],
+    ["agentId only (old client)", { agentId: "agent-1", provider: "claude", nativeSessionId: "n-1", detectedAt: "" }],
+    ["zero generation", { recordId: REF_A.recordId, generation: 0 }],
+    ["negative generation", { recordId: REF_A.recordId, generation: -1 }],
+    ["fractional generation", { recordId: REF_A.recordId, generation: 1.5 }],
+    ["string generation", { recordId: REF_A.recordId, generation: "12" }],
+    ["missing generation", { recordId: REF_A.recordId }],
+  ])("rejects %s", (_label, candidate) => {
+    expect(residualRefSchema.safeParse(candidate).success).toBe(false);
+    expect(isResidualRef(candidate)).toBe(false);
+  });
+
+  test.each([null, undefined, "r-1", 42, [], {}])("runtime guard rejects non-reference %p", (candidate) => {
+    expect(isResidualRef(candidate)).toBe(false);
+  });
+});
+
+describe("229-5 persisted residual states and location labels", () => {
+  test("only pending / purging / needs_attention are persisted states", () => {
+    expect(residualStateSchema.options).toEqual(["pending", "purging", "needs_attention"]);
+    for (const forbidden of ["done", "removed", "cancelled", "skipped", "failed", "native_clean", "deleted"]) {
+      expect(residualStateSchema.safeParse(forbidden).success).toBe(false);
+    }
+  });
+
+  test("residue labels are redacted category/location pairs", () => {
+    expect(residueViewSchema.parse({ category: "antigravity.conversation_file", location: "conversations/<UUID>.db-wal" })).toEqual({
+      category: "antigravity.conversation_file",
+      location: "conversations/<UUID>.db-wal",
+    });
+    expect(residueViewSchema.safeParse({ category: "x" }).success).toBe(false);
+  });
+});
+
+describe("229-5 additive result fields keep old servers parsing", () => {
+  test("legacy cleanup result without receipt still parses unchanged", () => {
+    const legacy = {
+      agentId: "agent-1",
+      status: "not_found" as const,
+      providerDeleted: false,
+      paseoDeleted: false,
+      error: null,
+      provider: null,
+      nativeSessionId: null,
+    };
+    expect(cleanupResultSchema.parse(legacy)).toEqual(legacy);
+    expect(cleanupResultSchema.parse(legacy).receipt).toBeUndefined();
+  });
+
+  test("cleanup result carries the engine receipt with ancillary notice and residues", () => {
+    const notice = {
+      code: "deleted_with_ancillary_residue" as const,
+      message: "会话已删除，仍有附属数据",
+      hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+      categories: ["brain"],
+      residues: [{ category: "brain", location: "brain/<UUID>/" }],
+    };
+    const result = {
+      agentId: "agent-1",
+      status: "deleted" as const,
+      providerDeleted: true,
+      paseoDeleted: true,
+      error: null,
+      provider: "antigravity",
+      nativeSessionId: "native-1",
+      receipt: {
+        ...RECEIPT_BASE,
+        paseoDeleted: true,
+        notice,
+        attemptId: "at-1",
+      },
+    };
+    const parsed = cleanupResultSchema.parse(result);
+    expect(parsed.receipt?.status).toBe("deleted");
+    expect(parsed.receipt?.notice?.message).toBe("会话已删除，仍有附属数据");
+    expect(parsed.receipt?.notice?.categories).toEqual(["brain"]);
+    expect(cleanupResultSchema.safeParse({ ...result, receipt: { ...result.receipt, status: "done" } }).success).toBe(false);
+  });
+
+  test("legacy residual audit item parses unchanged; new item exposes ref/state/reason/locations", () => {
+    const legacy = {
+      agentId: "agent-1",
+      provider: "dsh",
+      nativeSessionId: "native-1",
+      detectedAt: "2026-11-06T00:00:00.000Z",
+      lastError: null,
+    };
+    expect(uncleanedNativeResidualSchema.parse(legacy)).toEqual(legacy);
+    const needsAttention = {
+      ...legacy,
+      ref: REF_A,
+      state: "needs_attention" as const,
+      reason: "Provider 不支持原生清理或缺少适配器",
+      residueLocations: [{ category: "provider_unsupported", location: "provider=dsh" }],
+    };
+    expect(uncleanedNativeResidualSchema.parse(needsAttention)).toEqual(needsAttention);
+    expect(uncleanedNativeResidualSchema.safeParse({ ...legacy, state: "done" }).success).toBe(false);
+    expect(uncleanedNativeResidualSchema.safeParse({ ...legacy, ref: { recordId: "", generation: 1 } }).success).toBe(false);
+  });
+
+  test("repair preview rows carry ref/state while legacy rows keep parsing", () => {
+    const legacy = { category: "uncleanedNativeResiduals" as const, targetId: "agent-1", action: "delete", status: "planned" as const, error: null };
+    expect(consistencyRepairRpc.output.parse({ dryRun: true, results: [legacy] }).results[0]).toEqual(legacy);
+    const addressed = { ...legacy, ref: REF_A, state: "pending" as const };
+    expect(consistencyRepairRpc.output.parse({ dryRun: true, results: [addressed] }).results[0]).toMatchObject({ ref: REF_A, state: "pending" });
+    const executed = { ...legacy, status: "repaired" as const, receipt: { ...RECEIPT_BASE, ref: REF_A } };
+    expect(consistencyRepairRpc.output.parse({ dryRun: false, results: [executed] }).results[0]?.receipt?.status).toBe("deleted");
+  });
+});
+
+describe("229-5 recordReceiptSchema", () => {
+  test("parses each engine receipt status and optional fields", () => {
+    for (const status of ["deleted", "verified_absent", "reopened", "needs_attention", "failed", "cancelled", "skipped"] as const) {
+      expect(recordReceiptSchema.parse({ ...RECEIPT_BASE, status }).status).toBe(status);
+    }
+    const needsAttention = {
+      targetId: "agent-9",
+      ref: REF_A,
+      status: "needs_attention" as const,
+      providerDeleted: false,
+      paseoDeleted: false,
+      nativeClean: false,
+      error: "状态数据库结构不认识",
+      reason: "状态数据库结构不认识",
+      residues: [{ category: "codex.state_db", location: "state_5.sqlite" }],
+    };
+    expect(recordReceiptSchema.parse(needsAttention)).toEqual(needsAttention);
+    const reopened = {
+      ...RECEIPT_BASE,
+      status: "reopened" as const,
+      providerDeleted: false,
+      paseoDeleted: false,
+      nativeClean: false,
+      reason: "residue_present",
+      error: null,
+    };
+    expect(recordReceiptSchema.parse(reopened)).toMatchObject({ status: "reopened", reason: "residue_present" });
+    const recovered = { ...RECEIPT_BASE, targetId: "r-000012-old", status: "verified_absent" as const, providerDeleted: false, paseoDeleted: false, recovered: true };
+    expect(recordReceiptSchema.parse(recovered).recovered).toBe(true);
+  });
+
+  test("rejects unknown receipt statuses and missing required fields", () => {
+    expect(recordReceiptSchema.safeParse({ ...RECEIPT_BASE, status: "done" }).success).toBe(false);
+    expect(recordReceiptSchema.safeParse({ ...RECEIPT_BASE, status: "native_clean" }).success).toBe(false);
+    const { nativeClean: _omitted, ...missing } = RECEIPT_BASE;
+    expect(recordReceiptSchema.safeParse(missing).success).toBe(false);
+  });
+
+  test("notice requires the ancillary code and defaults optional lists", () => {
+    const notice = { code: "deleted_with_ancillary_residue", message: "会话已删除，仍有附属数据", hint: "" };
+    const parsed = recordReceiptSchema.parse({ ...RECEIPT_BASE, notice });
+    expect(parsed.notice).toEqual({ ...notice, categories: [], residues: [] });
+    expect(recordReceiptSchema.safeParse({ ...RECEIPT_BASE, notice: { ...notice, code: "cleaned" } }).success).toBe(false);
+  });
+});
+
+describe("229-5 residual confirmation requires recordId + generation", () => {
+  const base = { categories: ["uncleanedNativeResiduals" as const], dryRun: false };
+
+  test.each([
+    ["no refs at all", { ...base, confirmTargetIds: ["agent-1"] }],
+    ["empty refs list", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [] }],
+    [
+      "legacy fingerprints only",
+      {
+        ...base,
+        confirmTargetIds: ["agent-1"],
+        confirmResidualGenerations: [{ agentId: "agent-1", provider: "claude", nativeSessionId: "native-1", detectedAt: "" }],
+      },
+    ],
+    ["malformed ref (agentId instead of recordId)", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ agentId: "agent-1", generation: 1 }] }],
+    ["zero generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ ...REF_A, generation: 0 }] }],
+  ])("consistencyRepairRpc rejects dryRun:false residuals with %s", (_label, candidate) => {
+    expect(consistencyRepairRpc.input.safeParse(candidate).success).toBe(false);
+  });
+
+  test("consistencyRepairRpc accepts a residual confirmation carrying preview refs", () => {
+    const parsed = consistencyRepairRpc.input.safeParse({
+      ...base,
+      confirmTargetIds: ["agent-1", "agent-2"],
+      confirmResidualRefs: [REF_A, REF_B],
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.confirmResidualRefs).toEqual([REF_A, REF_B]);
+  });
+
+  test("consistencyRepairRpc caps residual refs at MAX_BATCH_SIZE", () => {
+    const refs = (count: number) => Array.from({ length: count }, (_, index) => ({ recordId: `r-${index}-x`, generation: index + 1 }));
+    expect(consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_BATCH_SIZE) }).success).toBe(true);
+    expect(consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_BATCH_SIZE + 1) }).success).toBe(false);
+  });
+
+  test("previews (dryRun true / omitted) never require refs", () => {
+    expect(consistencyRepairRpc.input.safeParse({ categories: ["uncleanedNativeResiduals"] }).success).toBe(true);
+    expect(consistencyRepairRpc.input.safeParse({ categories: ["uncleanedNativeResiduals"], dryRun: true }).success).toBe(true);
+  });
+
+  test("op.start repair applies the same residual ref gate", () => {
+    const legacyOnly = startOperationRpc.input.safeParse({
+      kind: "repair",
+      categories: ["uncleanedNativeResiduals"],
+      dryRun: false,
+      confirmTargetIds: ["agent-1"],
+      confirmResidualGenerations: [{ agentId: "agent-1", provider: "claude", nativeSessionId: "native-1", detectedAt: "" }],
+    });
+    expect(legacyOnly.success).toBe(false);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["agent-1"],
+        confirmResidualRefs: [REF_A],
+      }).success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["agent-1"],
+        confirmResidualRefs: [{ recordId: "", generation: 1 }],
+      }).success,
+    ).toBe(false);
+  });
+
+  test("op.start caps residual refs at MAX_OPERATION_TARGETS", () => {
+    const refs = (count: number) => Array.from({ length: count }, (_, index) => ({ recordId: `r-${index}-x`, generation: index + 1 }));
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["a"],
+        confirmResidualRefs: refs(MAX_OPERATION_TARGETS),
+      }).success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["a"],
+        confirmResidualRefs: refs(MAX_OPERATION_TARGETS + 1),
+      }).success,
+    ).toBe(false);
+  });
+
+  test("ephemeralOrphans confirmation is unchanged and never requires residual refs", () => {
+    expect(
+      consistencyRepairRpc.input.safeParse({ categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["brain-1"] }).success,
+    ).toBe(true);
+    expect(
+      startOperationRpc.input.safeParse({ kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["brain-1"] }).success,
+    ).toBe(true);
+  });
+
+  test("a mixed repair including residuals needs refs even when the other category is confirmed", () => {
+    expect(
+      consistencyRepairRpc.input.safeParse({
+        categories: ["ephemeralOrphans", "uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["shell-1"],
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("229-5 recheckResidualRpc (read-only 重新检查)", () => {
+  test("wire name and input are the exact recordId+generation pair", () => {
+    expect(recheckResidualRpc.name).toBe("archived-cleanup.residual.recheck");
+    expect(recheckResidualRpc.input.safeParse(REF_A).success).toBe(true);
+    expect(recheckResidualRpc.input.safeParse({ recordId: REF_A.recordId }).success).toBe(false);
+    expect(recheckResidualRpc.input.safeParse({ generation: 3 }).success).toBe(false);
+    expect(recheckResidualRpc.input.safeParse({ ref: REF_A }).success).toBe(false);
+    expect(recheckResidualRpc.input.safeParse({ agentId: "agent-1" }).success).toBe(false);
+  });
+
+  test("output carries the engine receipt for every re-check outcome", () => {
+    const outcomes = [
+      { ...RECEIPT_BASE, ref: REF_A, status: "verified_absent" as const, providerDeleted: false, paseoDeleted: false },
+      { ...RECEIPT_BASE, ref: REF_A, status: "reopened" as const, providerDeleted: false, paseoDeleted: false, nativeClean: false, reason: "residue_present", error: null, residues: [{ category: "claude.transcript", location: "projects/<project>/<id>.jsonl" }] },
+      { ...RECEIPT_BASE, ref: REF_A, status: "needs_attention" as const, providerDeleted: false, paseoDeleted: false, nativeClean: false, error: "unknown", reason: "unknown", residues: [] },
+      { ...RECEIPT_BASE, ref: REF_A, status: "skipped" as const, providerDeleted: false, paseoDeleted: false, nativeClean: false, reason: "not_found", error: "记录不存在或代次不匹配" },
+      { ...RECEIPT_BASE, ref: REF_A, status: "failed" as const, providerDeleted: false, paseoDeleted: false, nativeClean: false, error: "重新检查写盘失败: disk full" },
+    ];
+    for (const receipt of outcomes) {
+      expect(recheckResidualRpc.output.parse({ receipt })).toEqual({ receipt });
+    }
+    expect(recheckResidualRpc.output.safeParse({ receipt: { ...RECEIPT_BASE, status: "native_clean" } }).success).toBe(false);
+    expect(recheckResidualRpc.output.safeParse({}).success).toBe(false);
   });
 });

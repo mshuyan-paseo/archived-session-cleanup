@@ -14,15 +14,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { RunCommand } from "../run-command";
 import {
-  ANTIGRAVITY_CLI_BATCH_SIZE,
-  antigravityAdapter,
   BRAIN_DELETE_CONCURRENCY,
   deleteBrainOrphanBatch,
   directoryStaleness,
   verifyBrainOrphanBatchSummary,
   type BrainBatchItemResult,
 } from "./antigravity";
-import type { NativeTarget } from "./types";
 
 // --- counting spy over the shared read-only SQLite open ---------------------
 const sqliteMocks = vi.hoisted(() => ({ open: vi.fn() }));
@@ -125,20 +122,6 @@ async function deleteFromStore(ids: readonly string[]): Promise<void> {
   }
 }
 
-function targetFor(id: string, reason?: "brain_orphan" | "jetbox_tmp_orphan"): NativeTarget {
-  return {
-    record: {
-      id: `ephemeral-${id}`,
-      provider: "antigravity",
-      cwd: home,
-      archivedAt: null,
-      persistence: { provider: "antigravity", sessionId: id },
-      metadata: reason ? { cleanupOrphanReason: reason } : null,
-    },
-    nativeSessionId: id,
-  };
-}
-
 /** args = ["conversations","clean","--yes", ...ids] */
 function idsOfArgs(args: string[]): string[] {
   return args.slice(3);
@@ -155,156 +138,6 @@ beforeEach(async () => {
 afterEach(async () => {
   fsMocks.rmImpl = null;
   await rm(home, { recursive: true, force: true });
-});
-
-describe("deleteNativeBatch: regular / zero-step CLI batching", () => {
-  test("success path issues exactly ONE batch CLI call for all existing ids", async () => {
-    const ids = [uuid(1), uuid(2), uuid(3)];
-    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
-    for (const id of ids) await makeConversationFile(id);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      await deleteFromStore(idsOfArgs(args));
-      return { stdout: `Cleaned ${idsOfArgs(args).length} conversations`, stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(ids.map((id) => targetFor(id)), {
-      home,
-      env: {},
-      runCommand,
-    });
-    expect(calls).toHaveLength(1);
-    expect(idsOfArgs(calls[0]!)).toEqual(ids);
-    expect(out.get(ids[0]!)).toBe("deleted");
-    expect(out.get(ids[1]!)).toBe("deleted");
-    expect(out.get(ids[2]!)).toBe("deleted");
-  });
-
-  test("pre-check marks already-absent ids missing without sending them to the CLI", async () => {
-    const present = uuid(1);
-    const absent = [uuid(2), uuid(3)];
-    await makeSummaryDb([[present, 0]]);
-    await makeConversationFile(present);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      await deleteFromStore(idsOfArgs(args));
-      return { stdout: "Cleaned 1 conversation", stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(
-      [present, ...absent].map((id) => targetFor(id)),
-      { home, env: {}, runCommand },
-    );
-    expect(calls).toHaveLength(1);
-    expect(idsOfArgs(calls[0]!)).toEqual([present]);
-    expect(out.get(present)).toBe("deleted");
-    expect(out.get(absent[0]!)).toBe("missing");
-    expect(out.get(absent[1]!)).toBe("missing");
-  });
-
-  test("M2: a residual id the batch failed to remove is left unsettled for the caller's live-rechecked fallback", async () => {
-    const ids = [uuid(1), uuid(2), uuid(3)];
-    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
-    for (const id of ids) await makeConversationFile(id);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      const batchIds = idsOfArgs(args);
-      // The batch only removes the FIRST id; the rest stay residual.
-      await deleteFromStore(batchIds.length > 1 ? [batchIds[0]!] : batchIds);
-      return { stdout: "Cleaned", stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(ids.map((id) => targetFor(id)), {
-      home,
-      env: {},
-      runCommand,
-    });
-    // Dispatch 137-A M2: ONLY the batch call runs. The adapter never physically
-    // deletes in an internal fallback — residual ids stay UNSETTLED so the
-    // caller's single-source live re-check runs immediately before the fallback
-    // delete (a late sharer during the batch window must be refused).
-    expect(calls).toHaveLength(1);
-    expect(idsOfArgs(calls[0]!)).toEqual(ids);
-    expect(out.get(ids[0]!)).toBe("deleted");
-    expect(out.get(ids[1]!)).toBeUndefined();
-    expect(out.get(ids[2]!)).toBeUndefined();
-  });
-
-  test("M2: a batch CLI error / lock conflict leaves every target unsettled for the caller's live-rechecked fallback", async () => {
-    const ids = [uuid(1), uuid(2), uuid(3)];
-    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
-    for (const id of ids) await makeConversationFile(id);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      const batchIds = idsOfArgs(args);
-      if (batchIds.length > 1) throw new Error("database is locked");
-      await deleteFromStore(batchIds);
-      return { stdout: "Cleaned", stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(ids.map((id) => targetFor(id)), {
-      home,
-      env: {},
-      runCommand,
-    });
-    // Dispatch 137-A M2: the failed batch settles nothing; no per-item CLI call
-    // happens inside the adapter. The caller re-checks live, then deletes.
-    expect(calls).toHaveLength(1);
-    expect(idsOfArgs(calls[0]!)).toEqual(ids);
-    for (const id of ids) expect(out.get(id)).toBeUndefined();
-  });
-
-  test("slices into batches of at most ANTIGRAVITY_CLI_BATCH_SIZE (25)", async () => {
-    expect(ANTIGRAVITY_CLI_BATCH_SIZE).toBe(25);
-    const ids = Array.from({ length: 30 }, (_, index) => uuid(index + 1));
-    await makeSummaryDb(ids.map((id) => [id, 0] as [string, number]));
-    for (const id of ids) await makeConversationFile(id);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      await deleteFromStore(idsOfArgs(args));
-      return { stdout: "Cleaned", stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(ids.map((id) => targetFor(id)), {
-      home,
-      env: {},
-      runCommand,
-    });
-    expect(calls).toHaveLength(2);
-    expect(idsOfArgs(calls[0]!)).toHaveLength(25);
-    expect(idsOfArgs(calls[1]!)).toHaveLength(5);
-    for (const id of ids) expect(out.get(id)).toBe("deleted");
-  });
-});
-
-describe("deleteNativeBatch: manual-only isolation (CL-F4)", () => {
-  test("brain_orphan / jetbox_tmp_orphan never enter the CLI batch (guarded per-item rm)", async () => {
-    const regular = uuid(1);
-    const brain = uuid(2);
-    const jetbox = uuid(3);
-    await makeSummaryDb([[regular, 0]]);
-    await makeConversationFile(regular);
-    const brainDir = await makeBrainDir(brain);
-    const jetboxFile = await makeJetboxTmp(jetbox);
-    const calls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      calls.push(args);
-      await deleteFromStore(idsOfArgs(args));
-      return { stdout: "Cleaned", stderr: "" };
-    };
-    const out = await antigravityAdapter.deleteNativeBatch!(
-      [targetFor(regular), targetFor(brain, "brain_orphan"), targetFor(jetbox, "jetbox_tmp_orphan")],
-      { home, env: {}, runCommand },
-    );
-    // Only the regular id reaches the CLI; brain/jetbox are isolated.
-    expect(calls).toHaveLength(1);
-    expect(idsOfArgs(calls[0]!)).toEqual([regular]);
-    expect(out.get(regular)).toBe("deleted");
-    expect(out.get(brain)).toBe("deleted");
-    expect(out.get(jetbox)).toBe("deleted");
-    await expect(stat(brainDir)).rejects.toThrow();
-    await expect(stat(jetboxFile)).rejects.toThrow();
-  });
 });
 
 describe("deleteBrainOrphanBatch: shared read-only SQLite + bounded concurrency", () => {

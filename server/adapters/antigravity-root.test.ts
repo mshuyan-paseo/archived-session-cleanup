@@ -8,15 +8,21 @@
  * `env.ANTIGRAVITY_HOME ?? path.join(env.HOME ?? homedir(), ".gemini",
  * "antigravity-cli")`) — no tilde expansion.
  *
- * Integration: scan / brain delete / jetbox delete / batch pre-probe must all
- * honor the override root; the default-root fixtures stay byte-identical.
+ * Integration: scan / dedicated brain and jetbox guarded exports / lifecycle
+ * purge+inspect must all honor the override root; default-root fixtures stay
+ * byte-identical.
  */
 import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { antigravityAdapter, resolveAntigravityRoot } from "./antigravity";
+import {
+  antigravityAdapter,
+  deleteBrainOrphanBatch,
+  deleteJetboxTmpOrphan,
+  resolveAntigravityRoot,
+} from "./antigravity";
 import { createNativeSessionOwnership } from "./registry";
 import type { AdapterDependencies, EphemeralScanContext } from "./types";
 
@@ -133,7 +139,7 @@ describe("resolveAntigravityRoot (ANTIGRAVITY_HOME parity, sandbox red line)", (
   });
 });
 
-describe("ANTIGRAVITY_HOME override root drives scan / brain / jetbox / batch probe", () => {
+describe("ANTIGRAVITY_HOME override root drives scan / dedicated brain and jetbox guards / lifecycle purge", () => {
   let overrideRoot: string;
   let sandboxHome: string;
   const ids = { zero: uuid(1), brain: uuid(2), jetbox: uuid(3) };
@@ -168,49 +174,28 @@ describe("ANTIGRAVITY_HOME override root drives scan / brain / jetbox / batch pr
     expect(found.get(ids.jetbox)).toBe("jetbox_tmp_orphan");
   });
 
-  it("deleteNative routes a brain_orphan to the override root (not the sandbox home)", async () => {
-    const outcome = await antigravityAdapter.deleteNative(
-      {
-        record: {
-          id: `ephemeral-${ids.brain}`,
-          provider: "antigravity",
-          cwd: sandboxHome,
-          archivedAt: null,
-          persistence: { provider: "antigravity", sessionId: ids.brain },
-          metadata: { cleanupOrphanReason: "brain_orphan" },
-        },
-        nativeSessionId: ids.brain,
+  it("dedicated brain guarded export routes a brain_orphan to the override root (not the sandbox home)", async () => {
+    let outcome: string | undefined;
+    await deleteBrainOrphanBatch([ids.brain], deps, {
+      onResult: (result) => {
+        outcome = result.status;
       },
-      deps,
-    );
+    });
     expect(outcome).toBe("deleted");
     await expect(stat(path.join(overrideRoot, "brain", ids.brain))).rejects.toThrow();
   });
 
-  it("deleteNative routes a jetbox_tmp_orphan to the override root", async () => {
-    const outcome = await antigravityAdapter.deleteNative(
-      {
-        record: {
-          id: `ephemeral-${ids.jetbox}`,
-          provider: "antigravity",
-          cwd: sandboxHome,
-          archivedAt: null,
-          persistence: { provider: "antigravity", sessionId: ids.jetbox },
-          metadata: { cleanupOrphanReason: "jetbox_tmp_orphan" },
-        },
-        nativeSessionId: ids.jetbox,
-      },
-      deps,
-    );
+  it("dedicated jetbox guarded export routes a jetbox_tmp_orphan to the override root", async () => {
+    const outcome = await deleteJetboxTmpOrphan(ids.jetbox, deps);
     expect(outcome).toBe("deleted");
     await expect(
       stat(path.join(overrideRoot, `jetbox_summaries_proto.pb.${ids.jetbox}.tmp`)),
     ).rejects.toThrow();
   });
 
-  it("deleteNativeBatch pre/post probes read the override root (deleted, never false missing)", async () => {
+  it("lifecycle purge resolves the official CLI and fresh inspect through the override root (never the sandbox home)", async () => {
     cliMocks.run.mockImplementation(async (_deps: unknown, _ids: unknown, _program: unknown, args: string[]) => {
-      // Simulate the CLI clean effect on the OVERRIDE store.
+      // Simulate the official CLI clean effect on the OVERRIDE store.
       const db = await openFixtureDb(path.join(overrideRoot, "conversation_summaries.db"));
       const del = db.prepare("DELETE FROM conversation_summaries WHERE conversation_id = ?");
       for (const id of args.slice(3)) del.run(id);
@@ -220,23 +205,13 @@ describe("ANTIGRAVITY_HOME override root drives scan / brain / jetbox / batch pr
       }
       return { stdout: "Cleaned", stderr: "" };
     });
-    const outcomes = await antigravityAdapter.deleteNativeBatch!(
-      [
-        {
-          record: {
-            id: `ephemeral-${ids.zero}`,
-            provider: "antigravity",
-            cwd: sandboxHome,
-            archivedAt: null,
-            persistence: { provider: "antigravity", sessionId: ids.zero },
-          },
-          nativeSessionId: ids.zero,
-        },
-      ],
-      deps,
-    );
-    expect(outcomes.get(ids.zero)).toBe("deleted");
+    const target = { provider: "antigravity", nativeSessionId: ids.zero, cwd: sandboxHome };
+    const before = await antigravityAdapter.inspect(target, deps);
+    expect(before.verdict).toBe("present");
+    await expect(antigravityAdapter.purge(target, deps)).resolves.toEqual({});
     expect(cliMocks.run).toHaveBeenCalledTimes(1);
+    expect(cliMocks.run.mock.calls[0]![3]).toEqual(["conversations", "clean", "--yes", ids.zero]);
+    await expect(antigravityAdapter.inspect(target, deps)).resolves.toEqual({ verdict: "clean" });
   });
 
   it("default-root behavior is unchanged when env has no override (sandbox home fixture)", async () => {

@@ -14,11 +14,12 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { dshAdapter } from "./adapters/dsh";
-import { createPendingNativeCleanupStore } from "./state/pending-native-cleanup-store";
+import { createResidualLedger } from "./cleanup/ledger";
+import { sanitizeErrorForLog } from "../shared/sanitize";
 
 const MARKER = "privuser-a2-marker";
 
-describe("ASC-A2: pending-native-cleanup queue logs redact the private home path", () => {
+describe("ASC-A2: residual ledger logs and errors redact the private home path", () => {
   let home: string;
   beforeEach(async () => {
     home = await mkdtemp(path.join(tmpdir(), `paseo-${MARKER}-`));
@@ -28,11 +29,11 @@ describe("ASC-A2: pending-native-cleanup queue logs redact the private home path
   });
 
   test("a corrupt queue isolation log never carries the home username", async () => {
-    const store = createPendingNativeCleanupStore({ paseoHome: home });
-    await mkdir(path.dirname(store.filePath), { recursive: true });
-    await writeFile(store.filePath, "{this is not json", "utf8");
+    const filePath = path.join(home, "plugin-data", "archived-session-cleanup", "residual-ledger.v2.json");
+    await mkdir(path.dirname(filePath), { recursive: true });
+    await writeFile(filePath, "{this is not json", "utf8");
     const warn = vi.fn();
-    const isolated = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn } });
+    const isolated = createResidualLedger({ filePath, logger: { warn } });
     await isolated.load();
     expect(warn).toHaveBeenCalled();
     const flat = warn.mock.calls.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
@@ -42,13 +43,18 @@ describe("ASC-A2: pending-native-cleanup queue logs redact the private home path
 
   test("an unreadable queue log never carries the home username", async () => {
     // A directory in place of the file makes readFile fail with a non-ENOENT error.
-    const store = createPendingNativeCleanupStore({ paseoHome: home });
-    await mkdir(store.filePath, { recursive: true });
-    const warn = vi.fn();
-    const blocked = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn } });
-    await blocked.load();
-    expect(warn).toHaveBeenCalled();
-    const flat = warn.mock.calls.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
+    const filePath = path.join(home, "plugin-data", "archived-session-cleanup", "residual-ledger.v2.json");
+    await mkdir(filePath, { recursive: true });
+    const blocked = createResidualLedger({ filePath, logger: { warn: () => {} } });
+    let error: unknown;
+    try {
+      await blocked.load();
+    } catch (caught) {
+      error = caught;
+    }
+    expect(error).toBeTruthy();
+    // The index.server startup catch logs through the shared sanitizer.
+    const flat = sanitizeErrorForLog(error, 500);
     expect(flat).not.toContain(MARKER);
     expect(flat).not.toContain(home);
   });

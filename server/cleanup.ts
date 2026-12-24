@@ -64,83 +64,14 @@ export interface CleanupResult {
   nativeSessionId: string | null;
 }
 
-export interface CleanupArchivedAgentDependencies {
-  deleteProviderSession(
-    record: ArchivedAgentRecord,
-  ): Promise<"deleted" | "missing" | "unsupported">;
-  /**
-   * Hard-deletes the Paseo record. The gateway's `deleteAgent` resolves only
-   * after the daemon's `agent_deleted` ack, so no post-delete existence poll
-   * is needed (the former `paseoRecordExists` hook was removed in v0.6.0).
-   */
-  deletePaseoAgent(agentId: string): Promise<void>;
-}
-
-export interface CleanupArchivedAgentInput {
-  record: ArchivedAgentRecord;
-  /**
-   * CL-F1 / dispatch 51-A G1-07: the REAL-TIME full agent list the CALLER re-read immediately before
-   * invoking this delete (never a stale batch snapshot). For concurrent dsh/claude/no-persistence
-   * tasks and Antigravity batch slices the caller repeats the live re-check inside the task / right
-   * before the slice, so a sharer or unarchive that appeared while the item queued is still seen by
-   * the shared-session check here. The Antigravity batch-CLI failure fallback likewise re-runs the
-   * live re-check immediately before its per-item delete (dispatch 102-A F1-01), so a sharer appearing
-   * DURING the batch execution window is still seen.
-   */
-  allRecords: ArchivedAgentRecord[];
-  dependencies: CleanupArchivedAgentDependencies;
-}
-
-export async function cleanupArchivedAgent(
-  input: CleanupArchivedAgentInput,
-): Promise<CleanupResult> {
-  const { record, allRecords, dependencies } = input;
-  const persistence = record.persistence ?? null;
-
-  if (persistence) {
-    if (isSharedNativeSession(record, allRecords)) {
-      return result(record, "provider_shared", {
-        error: "Provider session is shared by another Paseo record",
-      });
-    }
-
-    try {
-      const providerResult = await dependencies.deleteProviderSession(record);
-      if (providerResult === "unsupported") {
-        return result(record, "provider_unsupported", {
-          error: `Provider '${persistence.provider}' session deletion is not supported`,
-        });
-      }
-    } catch (error) {
-      return result(record, "provider_failed", {
-        error: errorMessage(error, "Failed to delete provider session"),
-      });
-    }
-  }
-
-  try {
-    await dependencies.deletePaseoAgent(record.id);
-  } catch (error) {
-    return result(record, "paseo_failed", {
-      providerDeleted: Boolean(persistence),
-      error: errorMessage(error, "Failed to delete Paseo session data"),
-    });
-  }
-
-  return result(record, "deleted", {
-    providerDeleted: Boolean(persistence),
-    paseoDeleted: true,
-  });
-}
-
 /**
  * THE shared-session protective check (CL-F1): does any OTHER live Paseo
  * record own the same native session as `record`? Family-scoped and canonical
  * (dsh `session-<uuid>` == bare `<uuid>`), with a raw-id fallback when an
  * envelope cannot be unwrapped. Extracted so the cleanup service can apply the
- * identical guard when pre-filtering Antigravity batch candidates BEFORE the
- * batch CLI call; `cleanupArchivedAgent` keeps using it for every serial /
- * concurrent per-item delete. A record without persistence is never shared.
+ * identical guard for every archived target's pre-delete live re-check
+ * (`recheckLiveBeforeDelete` below and the engine's live archived guard).
+ * A record without persistence is never shared.
  */
 export function isSharedNativeSession(
   record: ArchivedAgentRecord,
@@ -203,7 +134,7 @@ export type LiveDeleteRecheckOutcome =
 
 /**
  * CL-F1: read-only live re-check of ONE cleanup target immediately before its
- * irreversible `deleteProviderSession` call, converging the race window where
+ * irreversible native purge / Paseo delete, converging the race window where
  * a batch-head snapshot goes stale (any client can unarchive a session by
  * prompting it, or create a new record sharing the same native session).
  *

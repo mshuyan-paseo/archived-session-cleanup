@@ -9,8 +9,10 @@
  *    single-flight conflict message) are preserved, and a cancellation-type
  *    error keeps its class (never downgraded to a generic failure);
  *  - success returns have their DIAGNOSTIC string fields redacted (error /
- *    detail / lastError / message / warnings) while FUNCTIONAL fields (ids,
- *    cwd, title, paths used for operations) are passed through verbatim;
+ *    detail / lastError / message / reason / warnings — including `reason`
+ *    nested inside RecordReceipt, RepairResult or residual audit rows) while
+ *    FUNCTIONAL fields (ids, cwd, title, paths used for operations) are passed
+ *    through verbatim;
  *  - redaction runs BEFORE the length cap (secret straddling the boundary can
  *    never leak a fragment).
  *
@@ -32,8 +34,14 @@ import { sanitizeDisplayText } from "../shared/sanitize";
 /** Marks a handler registered through the sanitizing boundary. */
 export const SANITIZED_RPC = Symbol("archived-session-cleanup.sanitized-rpc");
 
-/** Diagnostic free-text fields that may carry upstream failure text / paths. */
-const DIAGNOSTIC_STRING_KEYS = new Set(["error", "detail", "lastError", "message"]);
+/**
+ * Diagnostic free-text fields that may carry upstream failure text / paths.
+ * 229-5 added `reason` to RecordReceipt / RepairResult / residual audit rows:
+ * machine tokens such as "provider_shared" pass through unchanged, while
+ * adapter refusal / unknown-schema text containing absolute paths or
+ * credentials is redacted and capped at the same boundary as the other keys.
+ */
+const DIAGNOSTIC_STRING_KEYS = new Set(["error", "detail", "lastError", "message", "reason"]);
 /** Diagnostic string-array fields (e.g. audit/scan warnings rendered verbatim). */
 const DIAGNOSTIC_ARRAY_KEYS = new Set(["warnings"]);
 

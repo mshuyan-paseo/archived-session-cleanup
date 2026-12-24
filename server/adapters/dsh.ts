@@ -1,5 +1,5 @@
-import type { Dirent } from "node:fs";
-import { readFile, readdir, realpath, rm, stat } from "node:fs/promises";
+import type { Dirent, Stats } from "node:fs";
+import { lstat, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import * as zlib from "node:zlib";
@@ -8,13 +8,22 @@ import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { redactAbsolutePaths } from "../../shared/sanitize";
 import { extractNativeSessionId } from "./extract";
+import {
+  cleanUnknown,
+  invalidIdInspection,
+  invalidIdRefusal,
+  isTransientIoError,
+  unknownFromError,
+} from "./lifecycle";
 import type {
   AdapterDependencies,
-  DshSessionsIndex,
   EphemeralScanContext,
   EphemeralScanResult,
-  NativeTarget,
-  ProviderLifecycleAdapter,
+  LifecycleAdapter,
+  LifecycleNativeTarget,
+  NativeInspection,
+  PurgeReport,
+  ResidueView,
 } from "./types";
 import { errorMessage } from "./util";
 
@@ -28,7 +37,7 @@ import { errorMessage } from "./util";
  *
  * CL-F5: rc.3's optional SQLite session backend
  * (`sessions/.segments/sessions.sqlite`) is detected but NOT yet adapted:
- * while it exists, deleteNative refuses (fail-closed) and the ephemeral scan
+ * while it exists, purge refuses (fail-closed) and the ephemeral scan
  * is withheld with an explicit warning instead of guessing.
  *
  * Architecture convergence (task G, option A): the plugin no longer reads,
@@ -191,248 +200,30 @@ export function assertSafeDshSessionId(id: unknown): string {
   return safe;
 }
 
-/**
- * Remove session directories whose name exactly equals a candidate, scanning
- * the two on-disk levels (opaque project slug, then session dir). Slugs are
- * enumerated, never computed from cwd. CL-F10: symlinked slug/session entries
- * are followed only after realpath proves the target is a directory inside
- * the REAL sessions root; an unresolvable or outside-root link throws
- * (fail-closed) instead of silently reporting "missing". A verified session
- * symlink deletes the real in-root directory and then the link itself, with
- * post-delete disk verification.
- */
-async function removeSessionDirectories(
-  sessionsRoot: string,
-  candidates: readonly string[],
-  index?: DshSessionsIndex,
-): Promise<boolean> {
-  let slugs: Dirent[];
-  if (index) {
-    slugs = [...(await index.listSlugs(sessionsRoot))];
-  } else {
-    try {
-      slugs = await readdir(sessionsRoot, { withFileTypes: true });
-    } catch (error) {
-      if (isFileMissing(error)) return false;
-      throw error;
-    }
-  }
-  const resolvedRoot = path.resolve(sessionsRoot);
-  let realRoot: string | null = null;
-  const requireRealRoot = async (): Promise<string> => (realRoot ??= await realpath(sessionsRoot));
-  let removed = false;
-  for (const slug of slugs) {
-    let slugDir: string;
-    if (slug.isDirectory()) {
-      slugDir = path.join(sessionsRoot, slug.name);
-    } else if (slug.isSymbolicLink()) {
-      const link = path.join(sessionsRoot, slug.name);
-      let real: string;
-      try {
-        real = await realpath(link);
-      } catch (error) {
-        throw new Error(
-          `DSH sessions slug "${slug.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); refusing to report missing (fail-closed)`,
-        );
-      }
-      const root = await requireRealRoot();
-      let isDir = false;
-      try {
-        isDir = (await stat(real)).isDirectory();
-      } catch {
-        isDir = false;
-      }
-      if (!isDir || !root || !real.startsWith(root + path.sep)) {
-        throw new Error(
-          `DSH sessions slug "${slug.name}" is a symlink whose target is not a directory inside the sessions root; refusing to report missing (fail-closed)`,
-        );
-      }
-      slugDir = link;
-    } else {
-      continue;
-    }
-    let entries: Dirent[];
-    if (index) {
-      entries = [...(await index.listSessionEntries(slugDir))];
-    } else {
-      try {
-        entries = await readdir(slugDir, { withFileTypes: true });
-      } catch (error) {
-        if (isFileMissing(error)) continue;
-        throw error;
-      }
-    }
-    for (const entry of entries) {
-      if (!candidates.includes(entry.name)) continue;
-      if (entry.isDirectory()) {
-        const victim = path.resolve(slugDir, entry.name);
-        // Defense in depth: refuse anything that resolved outside the root.
-        if (!victim.startsWith(resolvedRoot + path.sep)) continue;
-        await rm(victim, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-        removed = true;
-      } else if (entry.isSymbolicLink()) {
-        const link = path.join(slugDir, entry.name);
-        let real: string;
-        try {
-          real = await realpath(link);
-        } catch (error) {
-          throw new Error(
-            `DSH session directory "${entry.name}" is a symlink that could not be resolved (${errorMessage(error, "unknown error")}); refusing to report missing (fail-closed)`,
-          );
-        }
-        const root = await requireRealRoot();
-        let isDir = false;
-        try {
-          isDir = (await stat(real)).isDirectory();
-        } catch {
-          isDir = false;
-        }
-        if (!isDir || !real.startsWith(root + path.sep)) {
-          throw new Error(
-            `DSH session directory "${entry.name}" is a symlink whose target is not a directory inside the sessions root; refusing to report missing (fail-closed)`,
-          );
-        }
-        // Delete the verified in-root real directory, then the link itself;
-        // fs.rm never follows symlinks, so both steps are explicit.
-        await rm(real, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-        await rm(link, { force: true, maxRetries: 3, retryDelay: 50 });
-        if ((await pathExists(real)) || (await pathExists(link))) {
-          throw new Error(`DSH session ${entry.name} deletion did not take effect on disk`);
-        }
-        removed = true;
-      }
-    }
-  }
-  return removed;
-}
 
-/** Delete only projcache files whose name exactly matches a candidate. */
-async function removeProjcacheEntries(
-  projcacheDir: string,
-  candidates: readonly string[],
-  index?: DshSessionsIndex,
-): Promise<boolean> {
-  const names = new Set<string>();
-  for (const candidate of candidates) {
-    names.add(`${candidate}.json`);
-    names.add(`.${candidate}.tmp`);
-  }
-  let entries: Dirent[];
-  if (index) {
-    entries = [...(await index.listProjcache(projcacheDir))];
-  } else {
-    try {
-      entries = await readdir(projcacheDir, { withFileTypes: true });
-    } catch (error) {
-      if (isFileMissing(error)) return false;
-      throw error;
-    }
-  }
-  let removed = false;
-  for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    // CL-F9: invalidRecords recovery leaves `<id>.json.bak.<stamp>` copies —
-    // strictly prefix-matched regular files for THIS session id only.
-    const isBackup = candidates.some((candidate) => {
-      const prefix = `${candidate}.json.bak.`;
-      return entry.name.startsWith(prefix) && entry.name.length > prefix.length;
-    });
-    if (!names.has(entry.name) && !isBackup) continue;
-    await rm(path.join(projcacheDir, entry.name), { force: true, maxRetries: 3, retryDelay: 50 });
-    removed = true;
-  }
-  return removed;
-}
 
-/**
- * Fix-ASC-Speedup §4: per-batch read-only directory listing cache (mirrors
- * `createClaudeProjectsIndex`). Deleting many DSH sessions formerly re-read the
- * whole sessions slug level and projcache directory once PER item; the caller
- * creates ONE index per batch so each directory is listed once. The listings
- * are a snapshot — every candidate is still re-verified with a real
- * realpath/stat before deletion, so the CL-F10 symlink/root checks are unchanged.
- * A failed walk is not cached (the next lookup retries it).
- */
-export function createDshSessionsIndex(): DshSessionsIndex {
-  const cache = new Map<string, Promise<readonly Dirent[]>>();
-  const cached = (key: string, build: () => Promise<readonly Dirent[]>): Promise<readonly Dirent[]> => {
-    let pending = cache.get(key);
-    if (!pending) {
-      pending = build().catch((error: unknown) => {
-        cache.delete(key);
-        throw error;
-      });
-      cache.set(key, pending);
-    }
-    return pending;
-  };
-  const listDir = async (dir: string): Promise<readonly Dirent[]> => {
-    try {
-      return await readdir(dir, { withFileTypes: true });
-    } catch (error) {
-      if (isFileMissing(error)) return [];
-      throw error;
-    }
-  };
-  return {
-    listSlugs: (sessionsRoot) => cached(`slugs:${sessionsRoot}`, () => listDir(sessionsRoot)),
-    listSessionEntries: (slugDir) => cached(`entries:${slugDir}`, () => listDir(slugDir)),
-    listProjcache: (projcacheDir) => cached(`projcache:${projcacheDir}`, () => listDir(projcacheDir)),
-  };
-}
 
 /** DSH deletes transcripts and projcache only; workspace.json is never touched. */
-export const dshAdapter: ProviderLifecycleAdapter = {
+export const dshAdapter: LifecycleAdapter = {
   id: "dsh",
   matches: (provider) => provider === "dsh" || provider === "dsh-managed",
   capabilities: { hardDelete: true, detectEphemeral: true },
+  hardDelete: true,
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
   },
   normalizeNativeSessionId: normalizeDshSessionId,
-  async deleteNative(
-    target: NativeTarget,
+  async inspect(
+    target: LifecycleNativeTarget,
     dependencies: AdapterDependencies = {},
-  ): Promise<"deleted" | "missing" | "unsupported"> {
-    try {
-      const id = assertSafeDshSessionId(target.nativeSessionId);
-      const root = resolveDshRoot({
-        home: dependencies.home,
-        env: dependencies.env,
-        platform: dependencies.platform,
-      });
-      const sessionsRoot = path.join(root, "sessions");
-      // CL-F5: while the optional SQLite session backend exists, JSONL +
-      // projcache cleanup cannot prove the native session is gone. Refuse
-      // loudly (fail-closed) instead of reporting deleted/missing.
-      const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
-      if (sqliteBackend) {
-        throw new Error(
-          // ASC-A2 (dispatch 140-B, all-paths since 144-M): this refusal text reaches
-          // the cleanup result error / UI; redact every absolute path at the construction point.
-          redactAbsolutePaths(
-            `DSH SQLite session backend detected at ${sqliteBackend}; refusing native deletion until the backend is adapted (fail-closed: directory/projcache cleanup alone cannot prove the session row is gone)`,
-          ),
-        );
-      }
-      // Both on-disk spellings stay in scope (unchanged safe candidate set).
-      const candidates = [...new Set([id, normalizeDshSessionId(id)])];
-      const index = dependencies.dshSessions;
-      let removed = await removeSessionDirectories(sessionsRoot, candidates, index);
-      removed =
-        (await removeProjcacheEntries(
-          path.join(root, "storages", "session_projcache", "sessions"),
-          candidates,
-          index,
-        )) || removed;
-      return removed ? "deleted" : "missing";
-    } catch (error) {
-      // 228-B / ASC-1 sweep: DSH never delegates deletion to a provider CLI here;
-      // every step is a local filesystem operation. A thrown error is a FAILURE
-      // that keeps the Paseo record and stays retryable — never re-type it from
-      // free error text as "missing" (which would strand surviving residue).
-      throw error;
-    }
+  ): Promise<NativeInspection> {
+    return inspectDshSession(target.nativeSessionId, dependencies);
+  },
+  async purge(
+    target: LifecycleNativeTarget,
+    dependencies: AdapterDependencies = {},
+  ): Promise<PurgeReport> {
+    return purgeDshSession(target.nativeSessionId, dependencies);
   },
   async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const sessionsRoot = path.join(
@@ -449,7 +240,7 @@ export const dshAdapter: ProviderLifecycleAdapter = {
     const warnings: string[] = [];
     // CL-F5: the optional SQLite session backend is not adapted yet. Withhold
     // the JSONL-shell scan (its ownership/shell semantics cannot be verified
-    // against the SQLite side) and surface an explicit warning; deleteNative
+    // against the SQLite side) and surface an explicit warning; purge
     // refuses while the backend exists, so nothing is silently lost.
     const sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
     if (sqliteBackend) {
@@ -633,3 +424,350 @@ export const dshAdapter: ProviderLifecycleAdapter = {
     return { items, warnings: [...new Set(warnings)] };
   },
 };
+
+// ── 229-5 lifecycle inspect/purge (dispatch 232-A, keeps 228-B throw rules) ──
+
+interface DshSessionDirectoryResidue {
+  path: string;
+  location: string;
+  kind: "dir" | "symlink";
+  /** Real in-root directory target for a verified session symlink. */
+  real?: string;
+}
+
+interface DshProjcacheFileResidue {
+  path: string;
+  location: string;
+}
+
+interface DshPlan {
+  sessionDirs: DshSessionDirectoryResidue[];
+  projcacheFiles: DshProjcacheFileResidue[];
+  blockers: ResidueView[];
+}
+
+type DshProbeResult =
+  | { ok: true; plan: DshPlan }
+  | { ok: false; inspection: Extract<NativeInspection, { verdict: "unknown" }> };
+
+function dshCacheMatches(name: string, candidates: readonly string[]): boolean {
+  for (const candidate of candidates) {
+    if (name === `${candidate}.json` || name === `.${candidate}.tmp`) return true;
+    const backupPrefix = `${candidate}.json.bak.`;
+    if (name.startsWith(backupPrefix) && name.length > backupPrefix.length) return true;
+  }
+  return false;
+}
+
+/**
+ * Read-only enumeration of ALL DSH session residue for one id:
+ *   - every project slug under `sessions/`, both on-disk id spellings;
+ *   - `storages/session_projcache/sessions/` exact `<id>.json`, `.<id>.tmp`
+ *     and `<id>.json.bak.<stamp>` regular files;
+ *   - symlinked slug/session entries only when realpath proves an in-root
+ *     directory; unresolvable/escaping links, non-ordinary matching entries
+ *     and an existing SQLite backend are terminal unknown.
+ * `workspace.json` is never read, written or deleted.
+ */
+async function probeDsh(sessionIdInput: unknown, dependencies: AdapterDependencies): Promise<DshProbeResult> {
+  let id: string;
+  try {
+    id = assertSafeDshSessionId(sessionIdInput);
+  } catch {
+    return { ok: false, inspection: invalidIdInspection("DSH", "dsh.invalid_id", "sessionId") };
+  }
+  const root = resolveDshRoot({
+    home: dependencies.home,
+    env: dependencies.env,
+    platform: dependencies.platform,
+  });
+  const rootLoc: ResidueView = { category: "dsh.root", location: "DSH data root (~/.dsh)" };
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    if (isFileMissing(error)) {
+      return {
+        ok: false,
+        inspection: cleanUnknown("DSH 数据根目录不存在（目录缺失或路径不对），无法核实清净", [rootLoc]),
+      };
+    }
+    return { ok: false, inspection: unknownFromError("DSH 数据根目录不可读", error, [rootLoc]) };
+  }
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+    return { ok: false, inspection: cleanUnknown("DSH 数据根路径不是常规目录，无法核实清净", [rootLoc]) };
+  }
+
+  const sessionsRoot = path.join(root, "sessions");
+  const projcacheDir = path.join(root, "storages", "session_projcache", "sessions");
+  const sessionsLoc: ResidueView = { category: "dsh.sessions_root", location: "sessions/" };
+  const projcacheLoc: ResidueView = { category: "dsh.projcache_root", location: "storages/session_projcache/sessions/" };
+
+  // CL-F5: the optional SQLite session backend is NOT adapted. Its presence is
+  // terminal unknown and purge must refuse without deleting JSONL/projcache.
+  let sqliteBackend: string | null;
+  try {
+    sqliteBackend = await dshSqliteBackendPath(sessionsRoot);
+  } catch (error) {
+    return { ok: false, inspection: unknownFromError("DSH SQLite backend 探针失败", error, [sessionsLoc]) };
+  }
+  if (sqliteBackend) {
+    return {
+      ok: false,
+      inspection: cleanUnknown(
+        redactAbsolutePaths(
+          `DSH SQLite session backend detected at ${sqliteBackend}; refusing to judge/clean until the backend is adapted (fail-closed: JSONL/projcache probes cannot prove the SQLite session row is gone)`,
+        ),
+        [{ category: "dsh.sqlite_backend", location: "sessions/.segments/sessions.sqlite" }],
+      ),
+    };
+  }
+
+  const candidates = [...new Set([id, normalizeDshSessionId(id)])];
+  const sessionDirs: DshSessionDirectoryResidue[] = [];
+  const projcacheFiles: DshProjcacheFileResidue[] = [];
+  const blockers: ResidueView[] = [];
+
+  let sessionsInfo: Stats | null = null;
+  try {
+    sessionsInfo = await lstat(sessionsRoot);
+  } catch (error) {
+    if (!isFileMissing(error)) {
+      return { ok: false, inspection: unknownFromError("DSH sessions 根状态读取失败", error, [sessionsLoc]) };
+    }
+  }
+  if (sessionsInfo) {
+    if (sessionsInfo.isSymbolicLink() || !sessionsInfo.isDirectory()) {
+      return { ok: false, inspection: cleanUnknown("DSH sessions 根不是常规目录，无法核实清净", [sessionsLoc]) };
+    }
+    let realSessionsRoot: string;
+    let slugs: Dirent[];
+    try {
+      realSessionsRoot = await realpath(sessionsRoot);
+      slugs = await readdir(sessionsRoot, { withFileTypes: true });
+    } catch (error) {
+      return { ok: false, inspection: unknownFromError("DSH sessions 根读取失败", error, [sessionsLoc]) };
+    }
+    for (const slug of slugs) {
+      let slugDir: string;
+      if (slug.isDirectory()) {
+        slugDir = path.join(sessionsRoot, slug.name);
+      } else if (slug.isSymbolicLink()) {
+        const link = path.join(sessionsRoot, slug.name);
+        try {
+          const real = await realpath(link);
+          const dir = await stat(real);
+          if (!dir.isDirectory() || !real.startsWith(realSessionsRoot + path.sep)) {
+            return {
+              ok: false,
+              inspection: cleanUnknown(
+                "DSH sessions slug 是指向 sessions 根之外的符号链接或非目录目标，无法核实清净",
+                [{ category: "dsh.slug_symlink", location: `sessions/${slug.name}/` }],
+              ),
+            };
+          }
+        } catch (error) {
+          if (isTransientIoError(error)) {
+            return {
+              ok: false,
+              inspection: unknownFromError("DSH sessions slug 符号链接暂不可读", error, [
+                { category: "dsh.slug_symlink", location: `sessions/${slug.name}/` },
+              ]),
+            };
+          }
+          return {
+            ok: false,
+            inspection: cleanUnknown(
+              `DSH sessions slug "${slug.name}" 的符号链接无法解析，拒绝判定清净（fail-closed）`,
+              [{ category: "dsh.slug_symlink", location: `sessions/${slug.name}/` }],
+            ),
+          };
+        }
+        slugDir = link;
+      } else {
+        continue;
+      }
+      let entries: Dirent[];
+      try {
+        entries = await readdir(slugDir, { withFileTypes: true });
+      } catch (error) {
+        if (isFileMissing(error)) continue;
+        return { ok: false, inspection: unknownFromError("DSH sessions slug 读取失败", error, [sessionsLoc]) };
+      }
+      for (const entry of entries) {
+        if (!candidates.includes(entry.name)) continue;
+        const lexical = path.join(slugDir, entry.name);
+        const location = `sessions/${slug.name}/${entry.name}/`;
+        if (entry.isDirectory()) {
+          let real: string;
+          try {
+            real = await realpath(lexical);
+          } catch (error) {
+            return {
+              ok: false,
+              inspection: unknownFromError("DSH 会话目录无法解析", error, [
+                { category: "dsh.session_dir", location },
+              ]),
+            };
+          }
+          if (!real.startsWith(realSessionsRoot + path.sep)) {
+            return {
+              ok: false,
+              inspection: cleanUnknown("DSH 会话目录解析到 sessions 根之外，无法核实清净", [
+                { category: "dsh.session_dir", location },
+              ]),
+            };
+          }
+          sessionDirs.push({ path: lexical, location, kind: "dir" });
+          blockers.push({ category: "dsh.session_dir", location });
+        } else if (entry.isSymbolicLink()) {
+          let real: string;
+          try {
+            real = await realpath(lexical);
+            const target = await stat(real);
+            if (!target.isDirectory() || !real.startsWith(realSessionsRoot + path.sep)) {
+              return {
+                ok: false,
+                inspection: cleanUnknown(
+                  "DSH 会话目录符号链接指向 sessions 根之外或非目录，无法核实清净",
+                  [{ category: "dsh.session_symlink", location }],
+                ),
+              };
+            }
+          } catch (error) {
+            if (isTransientIoError(error)) {
+              return {
+                ok: false,
+                inspection: unknownFromError("DSH 会话目录符号链接暂不可读", error, [
+                  { category: "dsh.session_symlink", location },
+                ]),
+              };
+            }
+            return {
+              ok: false,
+              inspection: cleanUnknown(
+                `DSH 会话目录 "${entry.name}" 的符号链接无法解析，拒绝判定清净（fail-closed）`,
+                [{ category: "dsh.session_symlink", location }],
+              ),
+            };
+          }
+          sessionDirs.push({ path: lexical, location, kind: "symlink", real });
+          blockers.push({ category: "dsh.session_symlink", location: `${location}（与真实目录一并清理）` });
+        } else {
+          // Regular file / FIFO / other placeholder under a session-shaped name:
+          // never delete an unknown file type, never call it clean either.
+          return {
+            ok: false,
+            inspection: cleanUnknown(
+              "DSH 会话位置存在非常规条目（既非目录亦非可核实的符号链接），无法安全核实/清理",
+              [{ category: "dsh.session_entry", location: `${location}（非常规条目）` }],
+            ),
+          };
+        }
+      }
+    }
+  }
+
+  let projcacheInfo: Stats | null = null;
+  try {
+    projcacheInfo = await lstat(projcacheDir);
+  } catch (error) {
+    if (!isFileMissing(error)) {
+      return { ok: false, inspection: unknownFromError("DSH projcache 目录状态读取失败", error, [projcacheLoc]) };
+    }
+  }
+  if (projcacheInfo) {
+    if (projcacheInfo.isSymbolicLink() || !projcacheInfo.isDirectory()) {
+      return { ok: false, inspection: cleanUnknown("DSH projcache 路径不是常规目录，无法核实清净", [projcacheLoc]) };
+    }
+    let cacheEntries: Dirent[];
+    try {
+      cacheEntries = await readdir(projcacheDir, { withFileTypes: true });
+    } catch (error) {
+      return { ok: false, inspection: unknownFromError("DSH projcache 目录读取失败", error, [projcacheLoc]) };
+    }
+    for (const entry of cacheEntries) {
+      if (!dshCacheMatches(entry.name, candidates)) continue;
+      const location = `storages/session_projcache/sessions/${entry.name}`;
+      if (!entry.isFile()) {
+        return {
+          ok: false,
+          inspection: cleanUnknown(
+            "DSH projcache 存在与本会话同名的非常规条目（符号链接/目录/占位），无法安全清理",
+            [{ category: "dsh.projcache_entry", location: `${location}（非常规条目）` }],
+          ),
+        };
+      }
+      projcacheFiles.push({ path: path.join(projcacheDir, entry.name), location });
+      blockers.push({ category: "dsh.projcache", location });
+    }
+  }
+
+  return { ok: true, plan: { sessionDirs, projcacheFiles, blockers } };
+}
+
+async function inspectDshSession(
+  sessionIdInput: unknown,
+  dependencies: AdapterDependencies,
+): Promise<NativeInspection> {
+  try {
+    const probe = await probeDsh(sessionIdInput, dependencies);
+    if (!probe.ok) return probe.inspection;
+    return probe.plan.blockers.length > 0
+      ? { verdict: "present", residues: probe.plan.blockers }
+      : { verdict: "clean" };
+  } catch (error) {
+    return unknownFromError("DSH 只读核实异常", error, [
+      { category: "dsh.inspect_error", location: "dsh storage" },
+    ]);
+  }
+}
+
+/**
+ * DSH deletion only: removes the enumerated session directories (verified
+ * in-root symlinks: real directory first, then the link) and exact projcache
+ * files, verifying each deletion on disk. Any thrown filesystem error stays a
+ * failure (228-B) and the engine always re-runs `inspect` afterwards.
+ */
+async function purgeDshSession(
+  sessionIdInput: unknown,
+  dependencies: AdapterDependencies,
+): Promise<PurgeReport> {
+  let id: string;
+  try {
+    id = assertSafeDshSessionId(sessionIdInput);
+  } catch {
+    return invalidIdRefusal("DSH");
+  }
+  const probe = await probeDsh(id, dependencies);
+  if (!probe.ok) {
+    if (probe.inspection.verdict === "unknown" && !probe.inspection.terminal) {
+      throw new Error(probe.inspection.reason);
+    }
+    return { refused: { reason: probe.inspection.reason } };
+  }
+  const plan = probe.plan;
+  if (plan.blockers.length === 0) return {};
+  for (const dir of plan.sessionDirs) {
+    if (dir.kind === "dir") {
+      await rm(dir.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      if (await pathExists(dir.path)) {
+        throw new Error(`DSH session ${dir.location} deletion did not take effect on disk`);
+      }
+    } else {
+      const real = dir.real!;
+      await rm(real, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      await rm(dir.path, { force: true, maxRetries: 3, retryDelay: 50 });
+      if ((await pathExists(real)) || (await pathExists(dir.path))) {
+        throw new Error(`DSH session ${dir.location} deletion did not take effect on disk`);
+      }
+    }
+  }
+  for (const file of plan.projcacheFiles) {
+    await rm(file.path, { force: true, maxRetries: 3, retryDelay: 50 });
+    if (await pathExists(file.path)) {
+      throw new Error(`DSH projcache ${file.location} deletion did not take effect on disk`);
+    }
+  }
+  return {};
+}

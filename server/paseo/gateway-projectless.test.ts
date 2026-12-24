@@ -28,8 +28,10 @@ import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 
 import { cleanupArchivedSessions, listArchivedSessions } from "../service";
 import { runConsistencyRepair, type AuditDependencies } from "../audit/reconciler";
-import type { ProviderLifecycleAdapter } from "../adapters/types";
-import type { PendingNativeCleanupStore } from "../state/pending-native-cleanup-store";
+import type { ProviderLifecycleAdapter as EngineAdapter } from "../cleanup/types";
+import { createResidualLedger } from "../cleanup/ledger";
+import { createSessionEngine } from "../cleanup/runtime";
+import type { EphemeralExecutor } from "../cleanup/record-engine";
 import type { DeletionAuditEntry } from "../audit/audit-log";
 import {
   createPaseoGateway,
@@ -382,16 +384,29 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       persistence: { provider: "antigravity", sessionId: "shared-native" },
     });
     const { gateway, paseo } = makeAsymmetricGateway([target, projectlessSharer]);
-    const deleteProviderSession = vi.fn(async () => "deleted" as const);
-
-    const outcome = await cleanupArchivedSessions(["archived-target"], {
+    const purge = vi.fn(async () => ({}));
+    const adapter: EngineAdapter = {
+      id: "antigravity",
+      matches: (provider) => provider === "antigravity",
+      hardDelete: true,
+      inspect: async () => ({ verdict: "present", residues: [{ category: "antigravity.summary_row", location: "conversation_summaries.db" }] }),
+      purge,
+    };
+    const engine = createSessionEngine({
+      ledger: { load: async () => {}, committed: () => ({ version: 2, nextGeneration: 1, records: [] }) } as never,
       paseo,
       gateway,
-      deleteProviderSession,
+      getAdapter: () => adapter,
+    });
+    const outcome = await cleanupArchivedSessions(["archived-target"], {
+      gateway,
+      engine,
+      now: () => 0,
     });
 
     expect(outcome.results[0]).toMatchObject({ status: "provider_shared", agentId: "archived-target" });
-    expect(deleteProviderSession).not.toHaveBeenCalled();
+    expect(outcome.results[0]!.receipt).toMatchObject({ status: "skipped", reason: "provider_shared", providerDeleted: false, paseoDeleted: false });
+    expect(purge).not.toHaveBeenCalled();
     expect(gateway.deleteAgent).not.toHaveBeenCalled();
   });
 
@@ -405,68 +420,106 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
     const listed = await listArchivedSessions(paseo, gateway);
     expect(listed.map((item) => item.agentId)).toEqual(["pl-archived"]);
 
-    const deleteProviderSession = vi.fn(async () => "deleted" as const);
-    const outcome = await cleanupArchivedSessions(["pl-archived"], {
+    let purged = false;
+    const purge = vi.fn(async () => {
+      purged = true;
+      return {};
+    });
+    const adapter: EngineAdapter = {
+      id: "antigravity",
+      matches: (provider) => provider === "antigravity",
+      hardDelete: true,
+      inspect: async () =>
+        purged
+          ? { verdict: "clean" as const }
+          : { verdict: "present" as const, residues: [{ category: "antigravity.summary_row", location: "conversation_summaries.db" }] },
+      purge,
+    };
+    const engine = createSessionEngine({
+      ledger: { load: async () => {}, committed: () => ({ version: 2, nextGeneration: 1, records: [] }) } as never,
       paseo,
       gateway,
-      deleteProviderSession,
+      getAdapter: () => adapter,
     });
+    const outcome = await cleanupArchivedSessions(["pl-archived"], { gateway, engine, now: () => 0 });
     expect(outcome.results[0]).toMatchObject({ status: "deleted", agentId: "pl-archived" });
-    expect(deleteProviderSession).toHaveBeenCalledTimes(1);
+    expect(outcome.results[0]!.receipt).toMatchObject({ status: "deleted", providerDeleted: true, paseoDeleted: true });
+    expect(purge).toHaveBeenCalledTimes(1);
     expect(gateway.deleteAgent).toHaveBeenCalledWith("pl-archived");
   });
 
   test("repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)", async () => {
-    const residualEntry = {
-      agentId: "gone-agent",
-      provider: "antigravity",
-      nativeSessionId: "shared-native",
-      cwd: "C:\\project",
-      detectedAt: "2026-12-01T00:00:00.000Z",
-      lastError: null,
-    };
     const projectlessSharer = record("pl-sharer", {
       workspaceId: "ws-pl",
       persistence: { provider: "antigravity", sessionId: "shared-native" },
     });
     const { gateway, paseo } = makeAsymmetricGateway([projectlessSharer]);
-    const pendingStore = {
-      filePath: "synthetic-queue.json",
-      load: vi.fn(async () => {}),
-      list: () => [residualEntry],
-      get: vi.fn((id: string) => (id === "gone-agent" ? residualEntry : undefined)),
-      add: vi.fn(async () => {}),
-      remove: vi.fn(async () => true),
-      setError: vi.fn(async () => {}),
-    } as unknown as PendingNativeCleanupStore;
-    const deleteNative = vi.fn(async () => "deleted" as const);
-    const adapter: ProviderLifecycleAdapter = {
-      id: "antigravity",
-      matches: (provider) => provider === "antigravity",
-      capabilities: { hardDelete: true, detectEphemeral: true },
-      extractNativeSessionId: (r) => r.persistence?.sessionId ?? null,
-      deleteNative,
-    };
+    const dir = await mkdtemp(path.join(tmpdir(), "asc232-projectless-"));
+    const ledger = createResidualLedger({ filePath: path.join(dir, "residual-ledger.v2.json"), logger: { warn: () => {} } });
+    await ledger.load();
+    const created = await ledger.transact({
+      type: "enqueue",
+      item: {
+        agentId: "gone-agent",
+        provider: "antigravity",
+        nativeSessionId: "shared-native",
+        cwd: "C:\\project",
+        detectedAt: "2026-12-01T00:00:00.000Z",
+        lastError: null,
+      },
+    });
+    const ref = { recordId: created.recordId!, generation: created.generation! };
+    const cleanupResidual = vi.fn(async () => ({
+      targetId: "gone-agent",
+      ref,
+      status: "deleted" as const,
+      providerDeleted: true,
+      paseoDeleted: false,
+      nativeClean: true,
+      error: null,
+    }));
     const appendAudit = vi.fn(async (_entry: DeletionAuditEntry) => {});
-
-    const report = await runConsistencyRepair(
-      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["gone-agent"] },
-      {
-        paseo,
-        gateway,
-        pendingStore,
-        adapters: [adapter],
-        getAdapter: () => adapter,
-        appendAudit,
-        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
-      } as AuditDependencies,
-    );
-
-    // The opted-in snapshot sees the projectless sharer, so layer 2 withholds
-    // the residual before it ever becomes a target; the queue stays intact.
-    expect(report.results).toEqual([]);
-    expect(deleteNative).not.toHaveBeenCalled();
-    expect(pendingStore.remove).not.toHaveBeenCalled();
+    try {
+      // A dry-run preview of the audit (same layer-2 snapshot) must withhold it.
+      const auditOnly = await runConsistencyRepair(
+        { categories: ["uncleanedNativeResiduals"], dryRun: true },
+        {
+          paseo,
+          gateway,
+          ledger,
+          engine: { cleanupResidual, cleanupEphemeral: vi.fn() } as never,
+          adapters: [],
+          appendAudit,
+          collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+        },
+      );
+      expect(auditOnly.results).toEqual([]);
+      expect(auditOnly.residualGenerations).toBeUndefined();
+      const report = await runConsistencyRepair(
+        {
+          categories: ["uncleanedNativeResiduals"],
+          dryRun: false,
+          confirmTargetIds: ["gone-agent"],
+          confirmResidualRefs: [ref],
+        },
+        {
+          paseo,
+          gateway,
+          ledger,
+          engine: { cleanupResidual, cleanupEphemeral: vi.fn() } as never,
+          adapters: [],
+          appendAudit,
+          collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+        },
+      );
+      // The opted-in snapshot sees the projectless sharer, so layer 2 withholds
+      // the residual before it ever becomes a target; the ledger stays intact.
+      expect(report.results).toEqual([]);
+      expect(cleanupResidual).not.toHaveBeenCalled();
+      expect(ledger.committed().records).toMatchObject([{ recordId: ref.recordId, state: "pending" }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)", async () => {
@@ -476,22 +529,20 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       persistence: { provider: "dsh", sessionId: "header-shell" },
     });
     const { gateway, paseo } = makeAsymmetricGateway([projectlessSharer]);
-    const pendingStore = {
-      filePath: "synthetic-queue.json",
-      load: vi.fn(async () => {}),
-      list: () => [],
-      get: vi.fn(() => undefined),
-      add: vi.fn(async () => {}),
-      remove: vi.fn(async () => true),
-      setError: vi.fn(async () => {}),
-    } as unknown as PendingNativeCleanupStore;
-    const deleteNative = vi.fn(async () => "deleted" as const);
-    const adapter: ProviderLifecycleAdapter = {
+    const executor: EphemeralExecutor = {
+      inspect: async () => ({ verdict: "present", residues: [{ category: "dsh.session", location: "sessions/<slug>/<id>" }] }),
+      purge: vi.fn(async () => ({})),
+    };
+    const executionAdapter: EngineAdapter = {
       id: "dsh",
       matches: (provider) => provider === "dsh",
+      hardDelete: true,
+      inspect: async () => ({ verdict: "clean" }),
+      purge: async () => ({}),
+    };
+    const scanAdapter = {
+      id: "dsh",
       capabilities: { hardDelete: true, detectEphemeral: true },
-      extractNativeSessionId: (r) => r.persistence?.sessionId ?? null,
-      deleteNative,
       scanEphemeralOrphans: async () => ({
         items: [
           { provider: "dsh", nativeSessionId: "header-shell", reason: "header_only_session", detail: null },
@@ -500,25 +551,39 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       }),
     };
     const appendAudit = vi.fn(async (_entry: DeletionAuditEntry) => {});
-
-    const report = await runConsistencyRepair(
-      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
-      {
-        paseo,
+    const dir = await mkdtemp(path.join(tmpdir(), "asc232-projectless-eph-"));
+    const ledger = createResidualLedger({ filePath: path.join(dir, "residual-ledger.v2.json"), logger: { warn: () => {} } });
+    await ledger.load();
+    try {
+      const engine = createSessionEngine({
+        ledger,
         gateway,
-        pendingStore,
-        adapters: [adapter],
-        getAdapter: () => adapter,
-        appendAudit,
-        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
-      } as AuditDependencies,
-    );
+        getAdapter: () => executionAdapter,
+        ephemeral: executor,
+        persistentAudit: false,
+      });
+      const report = await runConsistencyRepair(
+        { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["header-shell"] },
+        {
+          paseo,
+          gateway,
+          ledger,
+          engine,
+          adapters: [scanAdapter as never],
+          appendAudit,
+          collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+        },
+      );
 
-    expect(report.results[0]).toMatchObject({
-      targetId: "header-shell",
-      status: "skipped",
-      error: "Native session is shared with another active Paseo agent",
-    });
-    expect(deleteNative).not.toHaveBeenCalled();
+      expect(report.results[0]).toMatchObject({
+        targetId: "header-shell",
+        status: "skipped",
+        receipt: { status: "skipped", reason: "provider_shared", providerDeleted: false, nativeClean: false },
+      });
+      expect(report.results[0]!.error).toContain("shared");
+      expect(executor.purge).not.toHaveBeenCalled();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

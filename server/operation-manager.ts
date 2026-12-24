@@ -42,6 +42,7 @@ import {
 import { sanitizeDisplayError } from "../shared/sanitize";
 import {
   HARD_DELETE_CONFIRM_ERROR,
+  RESIDUAL_CONFIRMATION_REQUIRED_ERROR,
   runConsistencyAudit,
   runConsistencyRepair,
   type AuditDependencies,
@@ -56,6 +57,9 @@ export const OPERATION_BUSY_ERROR =
   "已有任务正在运行，请等待当前任务完成或取消后再试";
 
 const OPERATION_TARGETS_ERROR = `单次任务目标数不能超过 ${MAX_OPERATION_TARGETS} 项`;
+
+/** 229-5: dispose waits at most this long for already-committed work to settle. */
+export const OPERATION_DISPOSE_WAIT_MS = 5_000;
 
 export interface OperationExecutionContext {
   paseo: PaseoApi;
@@ -135,6 +139,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
             dryRun: input.dryRun,
             confirmTargetIds: input.confirmTargetIds,
             confirmResidualGenerations: input.confirmResidualGenerations,
+            confirmResidualRefs: input.confirmResidualRefs,
           },
           {
             ...options.createAuditDependencies({ paseo, signal, onProgress }),
@@ -188,6 +193,14 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       }
       if ((input.confirmTargetIds?.length ?? 0) > MAX_OPERATION_TARGETS) {
         throw new Error(OPERATION_TARGETS_ERROR);
+      }
+      // 229-5: residual cleanup is confirmed only by recordId+generation refs.
+      if (
+        input.dryRun === false &&
+        input.categories.includes("uncleanedNativeResiduals") &&
+        (!input.confirmResidualRefs || input.confirmResidualRefs.length === 0)
+      ) {
+        throw new Error(RESIDUAL_CONFIRMATION_REQUIRED_ERROR);
       }
     }
     if (input.kind === "cleanup") {
@@ -256,9 +269,24 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       entry.snapshot.cancelRequested = true;
       entry.controller.abort();
     }
-    // Await settlement so no executor outlives the gateway disposal; execute
-    // catches every error internally, so this never throws.
-    await entry.settled;
+    // 229-5: cancellation never retracts work that already passed commitGate.
+    // Wait at most OPERATION_DISPOSE_WAIT_MS for it to settle; on timeout do
+    // NOT kill the child or write a fake terminal state — the durable intent
+    // (`purging`) stays on disk and read-only startup recovery converges it.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = await Promise.race([
+      entry.settled.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), OPERATION_DISPOSE_WAIT_MS);
+        (timer as { unref?: () => void }).unref?.();
+      }),
+    ]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (timedOut) {
+      console.warn(
+        "[archived-session-cleanup] operation dispose timed out after 5s; already-committed work keeps settling and its persisted intent stays recoverable",
+      );
+    }
   }
 
   return { start, status, cancel, dispose };

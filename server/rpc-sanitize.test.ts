@@ -31,6 +31,7 @@ import {
   consistencyRepairRpc,
   getOperationStatusRpc,
   listArchivedSessions,
+  recheckResidualRpc,
   startOperationRpc,
 } from "../shared/contracts";
 
@@ -141,6 +142,153 @@ describe("redactDiagnosticFields: diagnostic redacted, FUNCTIONAL fields preserv
     expect((out.nested as Record<string, unknown>).message).not.toContain("privuser");
     expect((out.nested as Record<string, unknown>).targetId).toBe("t-1");
   });
+
+  test("229-5 redacts reason at the top level and nested in receipts, repair rows and residual audit rows; machine tokens stay intact", () => {
+    const winReason = `refused to clean ${WIN_MARKER}\\state_5.sqlite PGPASSWORD=reason-pg-secret-77 token=reason-token-88`;
+    const posixReason = `adapter refusal at ${POSIX_MARKER}/session.db password=reason-pass-55 contact reason@example.invalid`;
+    const value = {
+      reason: winReason,
+      // Top-level residual audit row (ConsistencyAuditReport.uncleanedNativeResiduals[]).
+      uncleanedNativeResiduals: [
+        {
+          agentId: "attention-agent",
+          provider: "codex",
+          nativeSessionId: "native-1",
+          detectedAt: "2026-12-24T00:00:00.000Z",
+          lastError: null,
+          ref: { recordId: "r-000001-11111111-1111-4111-8111-111111111111", generation: 1 },
+          state: "needs_attention",
+          reason: winReason,
+          residueLocations: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+        },
+      ],
+      // Authoritative engine receipt nested in a cleanup result row.
+      results: [
+        {
+          agentId: "ag-1",
+          status: "provider_failed",
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: null,
+          provider: "codex",
+          nativeSessionId: "native-1",
+          receipt: {
+            targetId: "ag-1",
+            status: "needs_attention",
+            providerDeleted: false,
+            paseoDeleted: false,
+            nativeClean: false,
+            error: null,
+            reason: posixReason,
+            residues: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+          },
+        },
+      ],
+      // RepairResult rows for residuals (preview/executed) carry both a
+      // top-level reason and a nested receipt.reason.
+      repair: {
+        results: [
+          {
+            category: "uncleanedNativeResiduals",
+            targetId: "attention-agent",
+            action: "清理原生会话残余",
+            status: "skipped",
+            error: null,
+            reason: posixReason,
+            receipt: {
+              targetId: "attention-agent",
+              status: "needs_attention",
+              providerDeleted: false,
+              paseoDeleted: false,
+              nativeClean: false,
+              error: null,
+              reason: winReason,
+            },
+          },
+        ],
+      },
+      // A nested diagnostic message/summary is still redacted as before.
+      summary: { reason: `nested summary ${POSIX_MARKER} token=reason-summary-token-66`, targetId: "functional-id" },
+      // Credential-only / e-mail-only diagnostic reasons (no path prefix that
+      // could absorb the remainder) prove the positive placeholders too.
+      credentialReason: { reason: "upload failed PGPASSWORD=reason-pg-secret-77 token=reason-token-88" },
+      emailReason: { reason: "notify reason@example.invalid failed" },
+    };
+    const out = redactDiagnosticFields(value) as {
+      reason: string;
+      uncleanedNativeResiduals: Array<Record<string, unknown>>;
+      results: Array<{ receipt: Record<string, unknown> }>;
+      repair: { results: Array<{ reason: string; receipt: Record<string, unknown> }> };
+      summary: { reason: string; targetId: string };
+      credentialReason: { reason: string };
+      emailReason: { reason: string };
+    };
+    const secrets = [
+      "privuser",
+      "secret-dir",
+      "reason-pg-secret-77",
+      "reason-token-88",
+      "reason-pass-55",
+      "reason@example.invalid",
+      "reason-summary-token-66",
+    ];
+    const topReason = out.reason;
+    const residualReason = String(out.uncleanedNativeResiduals[0]!.reason);
+    const resultReceiptReason = String(out.results[0]!.receipt.reason);
+    const repairReason = out.repair.results[0]!.reason;
+    const repairReceiptReason = String(out.repair.results[0]!.receipt.reason);
+    const summaryReason = out.summary.reason;
+    for (const text of [topReason, residualReason, resultReceiptReason, repairReason, repairReceiptReason, summaryReason]) {
+      for (const secret of secrets) expect(text).not.toContain(secret);
+      expect(text).toContain("〔路径已脱敏〕");
+    }
+    // The path-bearing reasons above are already fully absorbed at the path
+    // placeholder (so no trailing credential survives either).
+    const credentialReason = out.credentialReason.reason;
+    expect(credentialReason).not.toContain("reason-pg-secret-77");
+    expect(credentialReason).not.toContain("reason-token-88");
+    expect(credentialReason).toContain("<REDACTED>");
+    const emailReason = out.emailReason.reason;
+    expect(emailReason).not.toContain("reason@example.invalid");
+    expect(emailReason).toContain("<EMAIL>");
+    // FUNCTIONAL fields nested beside the redacted reasons stay intact.
+    expect(out.uncleanedNativeResiduals[0]).toMatchObject({
+      agentId: "attention-agent",
+      state: "needs_attention",
+      ref: { recordId: "r-000001-11111111-1111-4111-8111-111111111111", generation: 1 },
+      residueLocations: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+    });
+    expect(out.results[0]!.receipt).toMatchObject({
+      targetId: "ag-1",
+      status: "needs_attention",
+      residues: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+    });
+    expect(out.summary.targetId).toBe("functional-id");
+    // Machine tokens / plain Chinese reasons are not mangled by adding `reason`
+    // to the diagnostic key set.
+    for (const token of [
+      "provider_shared",
+      "provider_unsupported",
+      "not_found",
+      "not_archived",
+      "persistence",
+      "pending",
+      "purging",
+      "needs_attention",
+      "residue_present",
+      "inspect_retryable",
+      "not_needs_attention",
+      "stale",
+      "state",
+      "guard",
+      "cancelled",
+      "not_allowed",
+      "SQLITE_BUSY",
+      "没有可用的 transcript 锚点，拒绝破坏性删除",
+    ]) {
+      expect((redactDiagnosticFields({ reason: token }) as { reason: string }).reason).toBe(token);
+    }
+  });
 });
 
 describe("handleSanitized: the registration boundary wraps throws and returns", () => {
@@ -188,10 +336,44 @@ describe("handleSanitized: the registration boundary wraps throws and returns", 
     expect(out.results[0]!.status).toBe("provider_failed");
     expect(out.results[0]!.error).not.toContain("privuser");
   });
+
+  test("229-5 handler boundary: reason inside recheck receipt / cleanup result / repair row is redacted before leaving the RPC", async () => {
+    const server = fakeServer();
+    handleSanitized(server as never, recheckResidualRpc, async (input) => ({
+      receipt: {
+        targetId: "attention-agent",
+        ref: { recordId: input.recordId, generation: input.generation },
+        status: "needs_attention" as const,
+        providerDeleted: false,
+        paseoDeleted: false,
+        nativeClean: false,
+        error: null,
+        reason: `schema refusal at ${WIN_MARKER}\\state_5.sqlite PGPASSWORD=handler-reason-secret-77`,
+        residues: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+      },
+    }));
+    const { handler } = server.registered[0]!;
+    const out = (await handler(
+      { recordId: "r-000001-11111111-1111-4111-8111-111111111111", generation: 1 },
+      ctx,
+    )) as { receipt: Record<string, unknown> };
+    const reason = String(out.receipt.reason);
+    expect(reason).not.toContain("privuser");
+    expect(reason).not.toContain("secret-dir");
+    expect(reason).not.toContain("handler-reason-secret-77");
+    expect(reason).toContain("〔路径已脱敏〕");
+    // Functional receipt identity/residue labels are preserved.
+    expect(out.receipt).toMatchObject({
+      targetId: "attention-agent",
+      ref: { recordId: "r-000001-11111111-1111-4111-8111-111111111111", generation: 1 },
+      status: "needs_attention",
+      residues: [{ category: "codex.state_db", location: "state_5.sqlite:threads(id)" }],
+    });
+  });
 });
 
 describe("ASC-A2 structural lock: every RPC registration goes through handleSanitized", () => {
-  test("index.server.ts has no bare server.handle and wraps all seven RPCs", () => {
+  test("index.server.ts has no bare server.handle and wraps all eight RPCs", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const src = readFileSync(path.join(here, "..", "index.server.ts"), "utf8");
     // A future bare server.handle( registration (an unwrapped new RPC) fails here.
@@ -204,6 +386,7 @@ describe("ASC-A2 structural lock: every RPC registration goes through handleSani
       "startOperationRpc",
       "getOperationStatusRpc",
       "cancelOperationRpc",
+      "recheckResidualRpc",
     ];
     for (const name of contracts) {
       expect(src).toContain(`handleSanitized(server, ${name}`);
@@ -219,6 +402,7 @@ describe("ASC-A2 structural lock: every RPC registration goes through handleSani
       startOperationRpc.name,
       getOperationStatusRpc.name,
       cancelOperationRpc.name,
-    ]).toHaveLength(7);
+      recheckResidualRpc.name,
+    ]).toHaveLength(8);
   });
 });

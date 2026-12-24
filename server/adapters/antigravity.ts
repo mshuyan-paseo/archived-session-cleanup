@@ -8,17 +8,30 @@ import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeId } from "../safe-id";
 import { redactAbsolutePaths } from "../../shared/sanitize";
 import { extractNativeSessionId } from "./extract";
+import {
+  cleanUnknown,
+  invalidIdInspection,
+  invalidIdRefusal,
+  isAbsentError,
+  isBusySqliteError,
+  isValidUuid,
+  retryableUnknown,
+  textOf,
+  unknownFromError,
+} from "./lifecycle";
 import { allRows, openReadOnlySqlite } from "./sqlite";
 import type {
   AdapterDependencies,
   EphemeralScanContext,
   EphemeralScanResult,
-  NativeTarget,
-  ProviderLifecycleAdapter,
+  LifecycleAdapter,
+  LifecycleNativeTarget,
+  NativeInspection,
+  PurgeReport,
+  ResidueView,
 } from "./types";
 import {
   errorMessage,
-  isMissingSessionError,
   isRetryableLockError,
   runProviderCommand,
   sleep,
@@ -158,7 +171,6 @@ export const ANTIGRAVITY_PROVIDER_IDS = ["antigravity"] as const;
 const LOCK_RETRY_DELAYS_MS = [100, 300, 900];
 
 /** Fix-ASC-Speedup §1: max ids per `agy conversations clean --yes <id...>` call. */
-export const ANTIGRAVITY_CLI_BATCH_SIZE = 25;
 
 /** Fix-ASC-Speedup §2: bounded concurrency for independent brain orphan deletes. */
 export const BRAIN_DELETE_CONCURRENCY = 4;
@@ -223,160 +235,37 @@ export function resolveAntigravityRoot(options: AntigravityRootOptions = {}): st
  * soft-archive sync: archiving keeps the underlying data; hard delete goes
  * through `agy conversations clean --yes <id>`.
  */
-export const antigravityAdapter: ProviderLifecycleAdapter = {
+export const antigravityAdapter: LifecycleAdapter = {
   id: "antigravity",
   matches: (provider) => (ANTIGRAVITY_PROVIDER_IDS as readonly string[]).includes(provider),
   capabilities: { hardDelete: true, detectEphemeral: true },
+  hardDelete: true,
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return extractNativeSessionId(record);
   },
-  async deleteNative(
-    target: NativeTarget,
+  async inspect(
+    target: LifecycleNativeTarget,
     dependencies: AdapterDependencies = {},
-  ): Promise<"deleted" | "missing" | "unsupported"> {
-    const record = target.record;
-    // Validate before touching the CLI: safe identifier first, then UUID shape.
-    const id = assertSafeId(target.nativeSessionId, "Antigravity conversation");
-    if (!UUID_PATTERN.test(id)) {
-      throw new Error(
-        `Refusing non-UUID Antigravity conversation ID: ${JSON.stringify(id).slice(0, 80)}`,
-      );
-    }
-
-    // CL-F4: brain/jetbox orphans have NO conversation_summaries row, so
-    // `agy conversations clean` would answer "not found" and never remove
-    // them. The manual repair flow marks them through record.metadata; route
-    // them to the guarded root-contained rm path, which RE-VERIFIES the full
-    // orphan signature before deleting anything. This marker is only ever set
-    // by the consistency repair's confirmed manual flow — never by an
-    // automatic sweep.
-    const orphanReason = (record.metadata as Record<string, unknown> | null | undefined)
-      ?.cleanupOrphanReason;
-    if (orphanReason === "brain_orphan") {
-      return deleteBrainOrphan(id, dependencies);
-    }
-    if (orphanReason === "jetbox_tmp_orphan") {
-      return deleteJetboxTmpOrphan(id, dependencies);
-    }
-
-    const maxAttempts = LOCK_RETRY_DELAYS_MS.length + 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      try {
-        const result = await runProviderCommand(
-          dependencies,
-          ANTIGRAVITY_PROVIDER_IDS,
-          "agy",
-          ["conversations", "clean", "--yes", id],
-          record.cwd,
-        );
-        const output = `${result.stdout}\n${result.stderr}`.toLowerCase();
-        return output.includes("not found") ? "missing" : "deleted";
-      } catch (error) {
-        if (isMissingSessionError(error)) return "missing";
-        const isLastAttempt = attempt === maxAttempts - 1;
-        if (!isRetryableLockError(error) || isLastAttempt) throw error;
-        await sleep(LOCK_RETRY_DELAYS_MS[attempt]!);
-      }
-    }
-    // Unreachable: the final attempt always returns or throws above.
-    throw new Error("Antigravity deletion retry loop exhausted");
+  ): Promise<NativeInspection> {
+    const root = resolveAntigravityRoot({
+      home: dependencies.home,
+      env: dependencies.env,
+      platform: dependencies.platform,
+    });
+    return inspectAntigravitySession(target.nativeSessionId, root);
   },
-  /**
-   * Fix-ASC-Speedup §1: batch CLI deletion for regular / zero-step sessions.
-   * Verified CLI behavior (read-only probe with two absent UUIDs): the command
-   * accepts `[id...]` but FAILS FAST at the first absent id (exit 1, stderr
-   * `Error: conversation "<id>" not found`, empty stdout). Therefore this:
-   *  - isolates manual-only brain/jetbox orphans to the guarded per-item path
-   *    (they NEVER enter the CLI batch);
-   *  - validates every id (assertSafeId + UUID shape) and slices into <=25;
-   *  - pre-checks existence with ONE read-only query (absent ids -> "missing");
-   *  - issues ONE batch CLI call for the existing ids;
-   *  - post-verifies every id with ONE read-only query (store + disk); only
-   *    confirmed-gone ids are "deleted";
-   *  - leaves every target the batch could not confirm-gone UNSETTLED on any
-   *    batch error, residual, or unverifiable result — never a false "deleted".
-   * M2 (dispatch 137-A, audit-136-z1): the adapter NEVER physically deletes in
-   * an internal fallback. Unsettled targets return to the caller's single-source
-   * authoritative live re-check (service.ts recheckLiveBeforeDelete /
-   * reconciler.ts deleteAndAudit → verifyLiveBeforeHardDelete), which runs
-   * IMMEDIATELY before the per-item deleteNative (with the lock backoff). A
-   * sharer claiming a native id during the batch window is refused there.
-   */
-  async deleteNativeBatch(
-    targets: NativeTarget[],
+  async purge(
+    target: LifecycleNativeTarget,
     dependencies: AdapterDependencies = {},
-  ): Promise<Map<string, "deleted" | "missing" | "unsupported">> {
-    const out = new Map<string, "deleted" | "missing" | "unsupported">();
-    const perItem = (target: NativeTarget, deps?: AdapterDependencies) =>
-      this.deleteNative(target, deps);
-    const regular: NativeTarget[] = [];
-    for (const target of targets) {
-      const reason = (target.record.metadata as Record<string, unknown> | null | undefined)
-        ?.cleanupOrphanReason;
-      if (reason === "brain_orphan" || reason === "jetbox_tmp_orphan") {
-        await settleAntigravityBatchItem(out, target, dependencies, perItem);
-        continue;
-      }
-      regular.push(target);
-    }
-    for (let start = 0; start < regular.length; start += ANTIGRAVITY_CLI_BATCH_SIZE) {
-      const slice = regular.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
-      const valid: Array<{ target: NativeTarget; id: string }> = [];
-      for (const target of slice) {
-        let id: string;
-        try {
-          id = assertSafeId(target.nativeSessionId, "Antigravity conversation");
-          if (!UUID_PATTERN.test(id)) throw new Error("non-UUID Antigravity conversation ID");
-        } catch {
-          await settleAntigravityBatchItem(out, target, dependencies, perItem);
-          continue;
-        }
-        valid.push({ target, id });
-      }
-      if (valid.length === 0) continue;
-      let existing: Set<string> | null = null;
-      try {
-        existing = await probeAntigravityExisting(valid.map((entry) => entry.id), dependencies);
-      } catch {
-        existing = null;
-      }
-      const toClean: Array<{ target: NativeTarget; id: string }> = [];
-      for (const entry of valid) {
-        if (existing && !existing.has(entry.id)) out.set(entry.id, "missing");
-        else toClean.push(entry);
-      }
-      if (toClean.length === 0) continue;
-      let batchOk = true;
-      try {
-        await runProviderCommand(
-          dependencies,
-          ANTIGRAVITY_PROVIDER_IDS,
-          "agy",
-          ["conversations", "clean", "--yes", ...toClean.map((entry) => entry.id)],
-          toClean[0]!.target.record.cwd,
-        );
-      } catch {
-        batchOk = false;
-      }
-      let residual: Set<string> | null = null;
-      try {
-        residual = await probeAntigravityExisting(toClean.map((entry) => entry.id), dependencies);
-      } catch {
-        residual = null;
-      }
-      for (const entry of toClean) {
-        if (batchOk && residual !== null && !residual.has(entry.id)) {
-          out.set(entry.id, "deleted");
-          continue;
-        }
-        // M2 (dispatch 137-A): do NOT delete + settle here. The batch CLI failed,
-        // left a residual, or is unverifiable: leave the target UNSETTLED so the
-        // caller's live re-check runs immediately before the fallback delete.
-        // The old internal per-item fallback bypassed that re-check and could
-        // physically delete a native session a late sharer had just claimed.
-      }
-    }
-    return out;
+  ): Promise<PurgeReport> {
+    const root = resolveAntigravityRoot({
+      home: dependencies.home,
+      env: dependencies.env,
+      platform: dependencies.platform,
+    });
+    return purgeAntigravitySession(target.nativeSessionId, root, (uuid) =>
+      runOfficialAntigravityClean(uuid, dependencies, target.cwd),
+    );
   },
   async scanEphemeralOrphans(context: EphemeralScanContext): Promise<EphemeralScanResult> {
     const baseDir = resolveAntigravityRoot({ home: context.home, env: context.env, platform: context.platform });
@@ -670,7 +559,7 @@ async function deleteBrainOrphan(
  * regular-file + staleness signature, removes the exact root-level file and
  * verifies it is gone. NEVER calls the agy CLI.
  */
-async function deleteJetboxTmpOrphan(
+export async function deleteJetboxTmpOrphan(
   id: string,
   dependencies: AdapterDependencies,
 ): Promise<"deleted" | "missing"> {
@@ -700,61 +589,7 @@ async function deleteJetboxTmpOrphan(
   return "deleted";
 }
 
-/**
- * Fix-ASC-Speedup §1: read-only existence probe for a batch of conversation ids.
- * An id EXISTS when it has a conversation_summaries row OR a conversations/<id>
- * .db|.pb file. Opens the SQLite store read-only ONCE per call; a missing /
- * locked / unreadable store throws so the caller falls back instead of guessing.
- */
-async function probeAntigravityExisting(
-  ids: readonly string[],
-  dependencies: AdapterDependencies,
-): Promise<Set<string>> {
-  const baseDir = resolveAntigravityRoot({ home: dependencies.home, env: dependencies.env, platform: dependencies.platform });
-  const conversationsDir = path.join(baseDir, "conversations");
-  const existing = new Set<string>();
-  for (const id of ids) {
-    if (
-      existsSync(path.join(conversationsDir, `${id}.db`)) ||
-      existsSync(path.join(conversationsDir, `${id}.pb`))
-    ) {
-      existing.add(id);
-    }
-  }
-  const db = await openReadOnlySqlite(path.join(baseDir, "conversation_summaries.db"));
-  try {
-    const summaryIds = new Set<string>();
-    for (const row of allRows(db.prepare("SELECT conversation_id FROM conversation_summaries"))) {
-      if (typeof row.conversation_id === "string") summaryIds.add(row.conversation_id);
-    }
-    for (const id of ids) if (summaryIds.has(id)) existing.add(id);
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // Best-effort close.
-    }
-  }
-  return existing;
-}
 
-/** Settle one batch target through per-item deleteNative; omit on hard error. */
-async function settleAntigravityBatchItem(
-  out: Map<string, "deleted" | "missing" | "unsupported">,
-  target: NativeTarget,
-  dependencies: AdapterDependencies,
-  perItem: (target: NativeTarget, deps?: AdapterDependencies) => Promise<"deleted" | "missing" | "unsupported">,
-): Promise<void> {
-  const id = target.nativeSessionId;
-  if (id == null) return;
-  try {
-    out.set(id, await perItem(target, dependencies));
-  } catch (error) {
-    if (isMissingSessionError(error)) out.set(id, "missing");
-    // Otherwise omit: the caller falls back to per-item deleteNative and
-    // surfaces the real error (never a fabricated outcome).
-  }
-}
 
 /**
  * Fix-ASC-Speedup §2: ONE shared read-only SQLite verification for a whole
@@ -840,4 +675,331 @@ export async function deleteBrainOrphanBatch(
   }
   const workerCount = Math.min(BRAIN_DELETE_CONCURRENCY, ids.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
+}
+
+// ── 229-5 lifecycle inspect/purge (dispatch 232-A, r2-1/r2-4 + r3-1/r3-2) ────
+
+export interface AntigravityAdapterOptions {
+  /** Fixed data root override. When omitted, resolve from dependencies/env per call. */
+  root?: string;
+  /** Injected official `agy conversations clean --yes <UUID>` execution. */
+  runOfficialClean?: (uuid: string) => Promise<void>;
+}
+
+export type AntigravityLifecycleAdapter = Pick<
+  LifecycleAdapter,
+  "id" | "matches" | "hardDelete" | "inspect" | "purge"
+>;
+
+const ANTIGRAVITY_BLOCKING_FILE_SUFFIXES: ReadonlyArray<{ suffix: string; category: string }> = [
+  { suffix: ".db", category: "antigravity.conversations.db" },
+  { suffix: ".pb", category: "antigravity.conversations.pb" },
+  { suffix: ".db-wal", category: "antigravity.conversations.db-wal" },
+  { suffix: ".db-shm", category: "antigravity.conversations.db-shm" },
+];
+
+const ANTIGRAVITY_ANCILLARY_SPECS: ReadonlyArray<{
+  category: string;
+  rel: (uuid: string) => string;
+  directory?: boolean;
+}> = [
+  { category: "antigravity.brain", rel: (uuid) => `brain/${uuid}/`, directory: true },
+  { category: "antigravity.annotations", rel: (uuid) => `annotations/${uuid}.pbtxt` },
+  { category: "antigravity.implicit", rel: (uuid) => `implicit/${uuid}.pb` },
+  { category: "antigravity.presence", rel: (uuid) => `presence/${uuid}.lock` },
+  { category: "antigravity.jetbox_tmp", rel: (uuid) => `jetbox_summaries_proto.pb.${uuid}.tmp` },
+];
+
+async function antigravityEntryExists(target: string): Promise<boolean> {
+  try {
+    await lstat(target);
+    return true;
+  } catch (error) {
+    if (isAbsentError(error)) return false;
+    throw error;
+  }
+}
+
+async function probeAntigravitySummaryRow(
+  dbPath: string,
+  uuid: string,
+): Promise<{ present: boolean; inspection?: NativeInspection }> {
+  let db: DatabaseSync | null = null;
+  const loc: ResidueView[] = [
+    { category: "antigravity.summary_row", location: "conversation_summaries.db (conversation_id)" },
+  ];
+  try {
+    db = await openReadOnlySqlite(dbPath);
+    const table = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'")
+      .get();
+    if (!table) {
+      return {
+        present: false,
+        inspection: cleanUnknown("Antigravity 汇总库结构不认识：缺少 conversation_summaries 表", [
+          { category: "antigravity.summary_schema", location: "conversation_summaries.db" },
+        ]),
+      };
+    }
+    const columns = db.prepare('PRAGMA table_info("conversation_summaries")').all();
+    if (!columns.some((column) => (column as { name?: unknown }).name === "conversation_id")) {
+      return {
+        present: false,
+        inspection: cleanUnknown("Antigravity 汇总库结构不认识：缺少 conversation_id 列", [
+          { category: "antigravity.summary_schema", location: "conversation_summaries.db" },
+        ]),
+      };
+    }
+    const row = db
+      .prepare("SELECT conversation_id FROM conversation_summaries WHERE conversation_id = ?")
+      .get(uuid);
+    return { present: Boolean(row) };
+  } catch (error) {
+    if (isBusySqliteError(error)) {
+      return {
+        present: false,
+        inspection: retryableUnknown(
+          `Antigravity 汇总库暂被占用（可重试）: ${textOf(error)}`,
+          loc,
+        ),
+      };
+    }
+    return {
+      present: false,
+      inspection: cleanUnknown(`Antigravity 汇总库无法只读核实: ${textOf(error)}`, loc),
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // best-effort close
+    }
+  }
+}
+
+/**
+ * Read-only Antigravity inspection (r2-1 blocking/ancillary split):
+ *  - BLOCKING: `conversation_summaries` row for the UUID, plus
+ *    `conversations/<UUID>.db/.pb/.db-wal/.db-shm`.
+ *  - ANCILLARY (reported, never blocking, never auto-deleted):
+ *    `brain/<UUID>/`, `annotations/<UUID>.pbtxt`, `implicit/<UUID>.pb`,
+ *    `presence/<UUID>.lock`, root `jetbox_summaries_proto.pb.<UUID>.tmp`.
+ *  - `crashes/*<UUID>*.log` are diagnostic logs and deliberately not probed.
+ * r3-1/r3-2: invalid id, missing/unreadable root, or a root that has neither
+ * the summary DB nor `conversations/` is terminal unknown — never clean.
+ */
+async function inspectAntigravitySession(
+  uuidInput: unknown,
+  root: string,
+): Promise<NativeInspection> {
+  if (!isValidUuid(uuidInput)) {
+    return invalidIdInspection("Antigravity", "antigravity.invalid_id", "conversation_id");
+  }
+  const uuid = uuidInput;
+  const rootLoc: ResidueView = { category: "antigravity.root", location: "antigravity-cli data root" };
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    if (isAbsentError(error)) {
+      return cleanUnknown(
+        "Antigravity 数据根目录不存在（目录缺失或路径不对），无法核实清净",
+        [rootLoc],
+      );
+    }
+    return unknownFromError("Antigravity 数据根目录不可读", error, [rootLoc]);
+  }
+  if (!rootInfo.isDirectory()) {
+    return cleanUnknown("Antigravity 数据根路径不是常规目录，无法核实清净", [rootLoc]);
+  }
+
+  const dbPath = path.join(root, "conversation_summaries.db");
+  const conversationsDir = path.join(root, "conversations");
+  let dbExists: boolean;
+  let conversationsExists: boolean;
+  try {
+    dbExists = await antigravityEntryExists(dbPath);
+    conversationsExists = await antigravityEntryExists(conversationsDir);
+  } catch (error) {
+    return unknownFromError("Antigravity 数据根不可读", error, [
+      { category: "antigravity.root", location: "conversation_summaries.db / conversations/" },
+    ]);
+  }
+  if (!dbExists && !conversationsExists) {
+    return cleanUnknown(
+      "Antigravity 数据根缺少 conversation_summaries.db 与 conversations/（结构不认识或路径不对），无法核实清净",
+      [rootLoc],
+    );
+  }
+  if (conversationsExists) {
+    let conversationsInfo;
+    try {
+      conversationsInfo = await lstat(conversationsDir);
+    } catch (error) {
+      return unknownFromError("Antigravity conversations 路径不可读", error, [
+        { category: "antigravity.conversations", location: "conversations/" },
+      ]);
+    }
+    if (conversationsInfo.isSymbolicLink() || !conversationsInfo.isDirectory()) {
+      return cleanUnknown(
+        "Antigravity conversations 路径不是常规目录（符号链接/非目录），无法核实清净",
+        [{ category: "antigravity.conversations", location: "conversations/" }],
+      );
+    }
+  }
+
+  const blockers: ResidueView[] = [];
+  if (dbExists) {
+    const summary = await probeAntigravitySummaryRow(dbPath, uuid);
+    if (summary.inspection) return summary.inspection;
+    if (summary.present) {
+      blockers.push({
+        category: "antigravity.summary_row",
+        location: "conversation_summaries.db (conversation_id)",
+      });
+    }
+  }
+  try {
+    for (const spec of ANTIGRAVITY_BLOCKING_FILE_SUFFIXES) {
+      const name = `${uuid}${spec.suffix}`;
+      if (await antigravityEntryExists(path.join(conversationsDir, name))) {
+        blockers.push({ category: spec.category, location: `conversations/${name}` });
+      }
+    }
+  } catch (error) {
+    return unknownFromError("Antigravity conversations 残留检查失败", error, [
+      { category: "antigravity.conversations", location: "conversations/" },
+    ]);
+  }
+
+  const ancillary: ResidueView[] = [];
+  try {
+    for (const spec of ANTIGRAVITY_ANCILLARY_SPECS) {
+      const rel = spec.rel(uuid);
+      const diskPath = spec.directory ? rel.slice(0, -1) : rel;
+      if (await antigravityEntryExists(path.join(root, ...diskPath.split("/")))) {
+        ancillary.push({ category: spec.category, location: rel });
+      }
+    }
+  } catch (error) {
+    return unknownFromError("Antigravity 附属数据检查失败", error, [
+      { category: "antigravity.ancillary", location: "antigravity-cli data root" },
+    ]);
+  }
+
+  if (blockers.length > 0) {
+    return ancillary.length > 0
+      ? { verdict: "present", residues: blockers, ancillary }
+      : { verdict: "present", residues: blockers };
+  }
+  return ancillary.length > 0 ? { verdict: "clean", ancillary } : { verdict: "clean" };
+}
+
+/** Official CLI deletion with the historical lock backoff; output text is never a verdict. */
+async function runOfficialAntigravityClean(
+  uuid: string,
+  dependencies: AdapterDependencies,
+  cwd: string,
+): Promise<void> {
+  const maxAttempts = LOCK_RETRY_DELAYS_MS.length + 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await runProviderCommand(
+        dependencies,
+        ANTIGRAVITY_PROVIDER_IDS,
+        "agy",
+        ["conversations", "clean", "--yes", uuid],
+        cwd,
+      );
+      return;
+    } catch (error) {
+      const isLastAttempt = attempt === maxAttempts - 1;
+      if (!isRetryableLockError(error) || isLastAttempt) throw error;
+      await sleep(LOCK_RETRY_DELAYS_MS[attempt]!);
+    }
+  }
+  throw new Error("Antigravity deletion retry loop exhausted");
+}
+
+/**
+ * Delete ONLY the official conversation through `agy conversations clean`.
+ * Never interprets stdout/stderr/exit code as clean or missing, and never
+ * touches ancillary data. The engine always follows with a fresh `inspect`.
+ */
+async function purgeAntigravitySession(
+  uuidInput: unknown,
+  root: string,
+  runner: ((uuid: string) => Promise<void>) | undefined,
+): Promise<PurgeReport> {
+  if (!isValidUuid(uuidInput)) return invalidIdRefusal("Antigravity");
+  if (!runner) return { refused: { reason: "未配置官方 agy 清理执行器" } };
+  const uuid = uuidInput;
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    return {
+      refused: {
+        reason: isAbsentError(error)
+          ? "Antigravity 数据根目录不存在，拒绝执行 CLI 清理"
+          : redactAbsolutePaths(`Antigravity 数据根目录不可读（${textOf(error)}），拒绝执行 CLI 清理`),
+      },
+    };
+  }
+  if (!rootInfo.isDirectory()) {
+    return { refused: { reason: "Antigravity 数据根路径不是常规目录，拒绝执行 CLI 清理" } };
+  }
+  let dbExists: boolean;
+  let conversationsExists: boolean;
+  try {
+    dbExists = await antigravityEntryExists(path.join(root, "conversation_summaries.db"));
+    conversationsExists = await antigravityEntryExists(path.join(root, "conversations"));
+  } catch {
+    return { refused: { reason: "Antigravity 数据根不可读，拒绝执行 CLI 清理" } };
+  }
+  if (!dbExists && !conversationsExists) {
+    return { refused: { reason: "Antigravity 数据根缺少 conversation_summaries.db 与 conversations/，拒绝执行 CLI 清理" } };
+  }
+  await runner(uuid);
+  return {};
+}
+
+/**
+ * Factory used by the core tests and by composition roots that need a fixed
+ * data root or an injected official clean runner. It shares the exact same
+ * implementation as the singleton `antigravityAdapter`.
+ */
+export function createAntigravityAdapter(
+  options: AntigravityAdapterOptions = {},
+): AntigravityLifecycleAdapter {
+  const fixedRoot = options.root;
+  const injectedRunner = options.runOfficialClean;
+  const rootFor = (dependencies: AdapterDependencies): string =>
+    fixedRoot ??
+    resolveAntigravityRoot({
+      home: dependencies.home,
+      env: dependencies.env,
+      platform: dependencies.platform,
+    });
+  return {
+    id: "antigravity",
+    matches: (provider) => (ANTIGRAVITY_PROVIDER_IDS as readonly string[]).includes(provider),
+    hardDelete: true,
+    async inspect(
+      target: LifecycleNativeTarget,
+      dependencies: AdapterDependencies = {},
+    ): Promise<NativeInspection> {
+      return inspectAntigravitySession(target.nativeSessionId, rootFor(dependencies));
+    },
+    async purge(
+      target: LifecycleNativeTarget,
+      dependencies: AdapterDependencies = {},
+    ): Promise<PurgeReport> {
+      return purgeAntigravitySession(
+        target.nativeSessionId,
+        rootFor(dependencies),
+        injectedRunner ? (uuid) => injectedRunner(uuid) : undefined,
+      );
+    },
+  };
 }

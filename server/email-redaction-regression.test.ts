@@ -10,8 +10,8 @@ import {
   sanitizeErrorForLog,
 } from "../shared/sanitize";
 import { appendDeletionAuditEntry, sanitizeAuditError } from "./audit/audit-log";
+import { createResidualLedger } from "./cleanup/ledger";
 import { handleSanitized } from "./rpc-sanitize";
-import { createPendingNativeCleanupStore } from "./state/pending-native-cleanup-store";
 
 /**
  * Dispatch 207-D (ASC-04 / REQ-04 production email funnel regression):
@@ -53,7 +53,7 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
     expect(sanitizeDisplayError(new Error(MESSAGE), "fallback")).toContain("sync failed for");
   });
 
-  test("a durable audit entry and the residual queue setError redact alice@example.com before persisting", async () => {
+  test("a durable audit entry and persisted residual lastError redact alice@example.com before persisting", async () => {
     expect(sanitizeAuditError(MESSAGE)).toBe("sync failed for <EMAIL> while saving notes");
     await appendDeletionAuditEntry(
       {
@@ -75,19 +75,22 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
     expect(auditRaw).not.toContain(ADDRESS);
     expect(JSON.parse(auditRaw.trim()).error).toContain("<EMAIL>");
 
-    const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: () => {} } });
-    await store.load();
-    await store.add({
-      agentId: "agent-2",
-      provider: "codex",
-      nativeSessionId: "native-2",
-      cwd: "C:\\project",
-      detectedAt: "2026-12-23T00:00:00.000Z",
-      lastError: null,
+    const ledgerPath = path.join(home, "plugin-data", "archived-session-cleanup", "residual-ledger.v2.json");
+    const ledger = createResidualLedger({ filePath: ledgerPath, logger: { warn: () => {} } });
+    await ledger.load();
+    await ledger.transact({
+      type: "enqueue",
+      item: {
+        agentId: "agent-2",
+        provider: "codex",
+        nativeSessionId: "native-2",
+        cwd: "C:\\project",
+        detectedAt: "2026-12-23T00:00:00.000Z",
+        lastError: MESSAGE,
+      },
     });
-    await store.setError("agent-2", MESSAGE);
-    expect(store.get("agent-2")?.lastError).toBe("sync failed for <EMAIL> while saving notes");
-    const queueRaw = await readFile(store.filePath, "utf8");
+    expect(ledger.committed().records[0]?.lastError).toBe("sync failed for <EMAIL> while saving notes");
+    const queueRaw = await readFile(ledgerPath, "utf8");
     expect(queueRaw).not.toContain(ADDRESS);
     expect(queueRaw).toContain("<EMAIL>");
   });
@@ -136,17 +139,20 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
     const longLocal = `${"a".repeat(36)}@example.com`;
     const longLabel = `alice@${"d".repeat(40)}.example.com`;
     const cases: Array<[string, string]> = [
-      ["contact alice@example.com.", "contact <EMAIL>."],
-      ["contact alice@example.com-", "contact <EMAIL>-"],
-      ["contact alice@example.com...", "contact <EMAIL>..."],
-      ["**alice@example.com.**", "**<EMAIL>.**"],
-      ["`alice@example.com.`", "`<EMAIL>.`"],
-      ["联系 alice@example.com.谢谢", "联系 <EMAIL>.谢谢"],
-      ['"alice@example.com."', '"<EMAIL>."'],
-      ["first alice@example.com. second bob@example.org- done", "first <EMAIL>. second <EMAIL>- done"],
-      ["numeric domain user@163.com.", "numeric domain <EMAIL>."],
-      [`contact ${longLocal}.`, "contact <EMAIL>."],
-      [`contact ${longLabel}.`, "contact <EMAIL>."],
+      // 229-1 U1/U2: the closed delimiter set does not include ".", "-", "*"
+      // or a left backtick, so those tails are swallowed with the whole span
+      // (privacy is stronger; accepted consequences are recorded in the docs).
+      ["contact alice@example.com.", "contact <EMAIL>"],
+      ["contact alice@example.com-", "contact <EMAIL>"],
+      ["contact alice@example.com...", "contact <EMAIL>"],
+      ["**alice@example.com.**", "<EMAIL>"],
+      ["`alice@example.com.`", "<EMAIL>`"],
+      ["联系 alice@example.com.谢谢", "联系 <EMAIL>"],
+      ['"alice@example.com."', '"<EMAIL>"'],
+      ["first alice@example.com. second bob@example.org- done", "first <EMAIL> second <EMAIL> done"],
+      ["numeric domain user@163.com.", "numeric domain <EMAIL>"],
+      [`contact ${longLocal}.`, "contact <EMAIL>"],
+      [`contact ${longLabel}.`, "contact <EMAIL>"],
     ];
     for (const [raw, expected] of cases) {
       expect(sanitizeDisplayText(raw)).toBe(expected);
@@ -176,15 +182,23 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
         }
       }
     }
-    expect(sanitizeDisplayText("SMTP rejected alice@example.com.")).toBe("SMTP rejected <EMAIL>.");
+    expect(sanitizeDisplayText("SMTP rejected alice@example.com.")).toBe("SMTP rejected <EMAIL>");
   });
 
-  test("EMAIL-01 (215-A): asset multipliers and semver coordinates are not misread as email by the shared funnel", () => {
+  test("229-1 U2/P2: asset multipliers and clip@2x.mov mask whole by default; package coordinates with numeric final labels stay readable", () => {
+    for (const [raw, expected] of [
+      ["Cannot decode icon@2x.webp or sprite@3x.png", "Cannot decode <EMAIL> or <EMAIL>"],
+      ["Cannot decode assets/icon@2x.png", "Cannot decode <EMAIL>"],
+    ] as const) {
+      expect(sanitizeDisplayText(raw)).toBe(expected);
+      expect(sanitizeErrorForLog(new Error(raw))).toBe(expected);
+      expect(sanitizeDisplayText(raw)).not.toContain("icon@2x");
+      expect(sanitizeDisplayText(raw)).not.toContain("sprite@3x");
+    }
     for (const raw of [
-      "Cannot decode icon@2x.webp or sprite@3x.png",
-      "Cannot decode assets/icon@2x.png",
       "Cannot resolve package left-pad@1.3.0-rc from registry",
       "mypkg@1.2.3-rc.1",
+      "semver+meta pkg@1.2.3+build.5",
     ]) {
       expect(sanitizeDisplayText(raw)).toBe(raw);
       expect(sanitizeErrorForLog(new Error(raw))).toBe(raw);

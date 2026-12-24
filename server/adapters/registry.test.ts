@@ -3,7 +3,6 @@ import { describe, expect, test } from "vitest";
 import type { ArchivedAgentRecord } from "../cleanup";
 import {
   allAdapters,
-  deleteProviderSession,
   extractNativeSessionId,
   getAdapter,
   normalizeNativeSessionId,
@@ -68,19 +67,6 @@ describe("adapter registry", () => {
     expect(extractNativeSessionId(record)).toBe("05f43260-986e-46bc-b8dd-7ca9ca9d073b");
   });
 
-  test("deleteProviderSession keeps the legacy unsupported semantics", async () => {
-    const base = { id: "agent-1", cwd: "C:\\project", archivedAt: null };
-    expect(
-      await deleteProviderSession({ ...base, provider: "codex", persistence: null }),
-    ).toBe("unsupported");
-    expect(
-      await deleteProviderSession({
-        ...base,
-        provider: "unknown-provider",
-        persistence: { provider: "unknown-provider", sessionId: "x" },
-      }),
-    ).toBe("unsupported");
-  });
 });
 
 describe("native session id normalization (F2: one authoritative sharing comparison)", () => {

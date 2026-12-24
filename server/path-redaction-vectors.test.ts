@@ -5,24 +5,28 @@
  * into this repo. Dispatch 144-M synced the fleet fixture; dispatch 215-A (213-M
  * master) advanced it, and dispatch 220-A stage 2 (220-M master) advanced it to 444; dispatch
  * 224-M advanced it to 475 (31 new d224-* e-mail/IDN/version-prefix vectors); dispatch
- * 228-B stage 2 synced the 228-M master and advanced it to the current 487 (12 new
- * d228m-* PEM private-key whole-block / preserved public-block vectors) and made
- * `shared/private-text-redaction.ts` the single authority for path, credential and
+ * 228-B stage 2 synced the 228-M master and advanced it to 487 (12 new d228m-* PEM
+ * private-key whole-block / preserved public-block vectors). The 232 final closeout
+ * synced the approved 229-1 master (`70c3f6ab…`) and its 560-vector fixture (73 new
+ * d229-* U1/U2/P2/network/cap vectors); every privacy mustNotContain assertion is kept
+ * verbatim and shared parity additionally checks each vector's `expectedOutput`.
+ * `shared/private-text-redaction.ts` is the single authority for path, credential and
  * e-mail redaction (including whole PEM private-key blocks). This repo's funnels
- * (`shared/sanitize.ts`) delegate to it with the repo's own placeholders:
+ * (`shared/sanitize.ts`) delegate to it with the repo's own placeholders and no
+ * `network` declaration (network masking stays default-off for this repo):
  *   path → `〔路径已脱敏〕` (home-class paths included), credential → `<REDACTED>`,
  *   e-mail → `<EMAIL>`, strict 500 cap with `…[truncated]`.
  *
  * Coverage:
- *  1. fixture integrity (487 unique vectors copied inside the repo);
+ *  1. fixture integrity (560 unique vectors copied inside the repo);
  *  2. shared-authority parity: `redactPrivateText(input, vector.options)` satisfies
- *     every vector's mustNotContain / mustContain / idempotency verbatim;
+ *     every vector's mustNotContain / mustContain / expectedOutput / idempotency;
  *  3. repo pure `redactAbsolutePaths` over the path-only vectors;
  *  4. repo display funnel (`sanitizeDisplayText`), log funnel (`sanitizeErrorForLog`)
- *     and RPC diagnostic boundary (`redactDiagnosticFields`) over ALL 487 vectors,
- *     with the fixture's expected placeholders mapped to this repo's placeholders
- *     (`email-default-kept` is the one vector whose expectation changes because
- *     this repo ALWAYS redacts e-mail addresses);
+ *     and RPC diagnostic boundary (`redactDiagnosticFields`) over the vectors that do
+ *     not require an explicit non-default `network` policy or a custom e-mail
+ *     placeholder (those stay covered by shared parity above); fixture placeholders
+ *     map to this repo's placeholders, and this repo ALWAYS redacts e-mail addresses;
  *  5. long prefixes pushing the input across the 500-char cap leave no fragment
  *     (redact BEFORE cap), plus the literal anchor tests bound by REQUIREMENTS.
  *
@@ -45,13 +49,14 @@ interface Vector {
   input: string;
   mustNotContain: string[];
   mustContain: string[];
+  expectedOutput?: string;
   options?: RedactPrivateTextOptions;
 }
 const fixture = JSON.parse(
   readFileSync(new URL("./__fixtures__/path-redaction-vectors.json", import.meta.url), "utf8"),
 ) as { vectors: Vector[] };
 const vectors = fixture.vectors;
-const EXPECTED_VECTORS = 487;
+const EXPECTED_VECTORS = 560;
 
 // This repo's placeholders differ from the shared defaults used in the fixture's
 // mustContain expectations. Only placeholder spellings are mapped; secret/path
@@ -62,24 +67,28 @@ const REPO_PLACEHOLDER_MAP: ReadonlyArray<readonly [string, string]> = [
 ];
 
 function repoMustContain(vector: Vector): string[] {
-  if (vector.id === "email-default-kept") {
-    // Repo funnels always enable redactEmails (former redactSecretText contract).
-    return ["<EMAIL>", "ok"];
-  }
   return vector.mustContain.map((fragment) =>
     REPO_PLACEHOLDER_MAP.reduce((text, [from, to]) => text.split(from).join(to), fragment),
   );
 }
+
+// 229-1: declarative network identifiers are per-repo opt-in and this repo keeps
+// them OFF; custom e-mail placeholders are likewise a caller option the repo
+// funnels do not pass. Those vectors are exercised verbatim in shared parity.
+const REPO_FUNNEL_VECTORS = vectors.filter(
+  (vector) => !vector.options?.network && vector.options?.emailPlaceholder === undefined,
+);
 
 // Vectors that are EXCLUSIVELY credentials / e-mail / mixed sentinels (not pure
 // path samples) are out of scope for the path-only `redactAbsolutePaths`.
 // Dispatch 218-A / 217-M added 61 exclusively-email `d217-*` vectors, dispatch 220-M added 91
 // exclusively-email/resource `d220m-*` vectors, and dispatch 224-M added 31 exclusively-email
 // `d224-*` vectors (mixed-script IDN, punycode, version-prefixed labels, rollbacks), and
-// dispatch 228-M added 12 `d228m-*` PEM credential/public-material vectors; they are
-// covered by the shared authority parity, display/log/RPC funnels below, never by the
-// path-only function.
-const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-|d217-|d220m-|d224-|d228m-)/;
+// dispatch 228-M added 12 `d228m-*` PEM credential/public-material vectors, and
+// 229-1 added 73 `d229-*` e-mail/network/cap vectors plus reversed the d213-nonemail
+// asset expectations to masking; they are covered by shared parity and the applicable
+// display/log/RPC funnels, never by the path-only function.
+const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-|d213-nonemail-|d217-|d220m-|d224-|d228m-|d229-)/;
 
 // A long CJK prefix (not a secret-like ASCII run, no path start) so the path
 // straddles the 500-char display cap. Two offsets bracket the boundary.
@@ -97,7 +106,7 @@ function expectKept(text: string, expected: string[], vector: Vector, label = ""
 }
 
 describe("path-redaction vectors: fixture integrity", () => {
-test("the copied fixture carries all 487 shared vectors", () => {
+test("the copied fixture carries all 560 shared vectors", () => {
     expect(vectors).toHaveLength(EXPECTED_VECTORS);
     expect(new Set(vectors.map((vector) => vector.id)).size).toBe(EXPECTED_VECTORS);
     // The first 20 synthetic samples from dispatch 139/140-B are the stable prefix.
@@ -133,6 +142,7 @@ describe("path-redaction vectors: shared authority parity (redactPrivateText + v
       const once = redactPrivateText(vector.input, options);
       expectNoFragments(once, vector);
       expectKept(once, vector.mustContain, vector);
+      if (vector.expectedOutput !== undefined) expect(once).toBe(vector.expectedOutput);
       expect(redactPrivateText(once, options)).toBe(once);
     });
   }
@@ -155,7 +165,7 @@ describe("path-redaction vectors: repo pure redactAbsolutePaths over path vector
 });
 
 describe("path-redaction vectors: display funnel (UI) redact-then-cap", () => {
-  for (const vector of vectors) {
+  for (const vector of REPO_FUNNEL_VECTORS) {
     const mustContain = repoMustContain(vector);
     test(`${vector.id}: display funnel keeps detail, redacts, idempotent`, () => {
       const once = sanitizeDisplayText(vector.input);
@@ -174,7 +184,7 @@ describe("path-redaction vectors: display funnel (UI) redact-then-cap", () => {
 });
 
 describe("path-redaction vectors: log funnel (all absolute paths + credentials + e-mail)", () => {
-  for (const vector of vectors) {
+  for (const vector of REPO_FUNNEL_VECTORS) {
     const mustContain = repoMustContain(vector);
     test(`${vector.id}: log funnel redacts, keeps detail and stays idempotent`, () => {
       const once = sanitizeErrorForLog(new Error(vector.input));
@@ -186,7 +196,7 @@ describe("path-redaction vectors: log funnel (all absolute paths + credentials +
 });
 
 describe("path-redaction vectors: RPC diagnostic boundary", () => {
-  for (const vector of vectors) {
+  for (const vector of REPO_FUNNEL_VECTORS) {
     const mustContain = repoMustContain(vector);
     test(`${vector.id}: RPC error/warning diagnostic fields are redacted; functional id survives`, () => {
       const out = redactDiagnosticFields({

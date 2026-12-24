@@ -14,16 +14,22 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { ArchivedCleanupScreen, CLIENT_BATCH_SIZE } from "./cleanup-screen";
+import { presentCleanupResult } from "./outcome";
 import { PLUGIN_VERSION } from "../shared/version";
 import {
   MAX_BATCH_SIZE,
   MAX_OPERATION_TARGETS,
+  type ArchivedSessionItem,
   type AuditCategory,
   type CleanupResult,
+  type ConsistencyAuditReport,
   type ConsistencyRepairReport,
   type OperationSnapshot,
   type OperationStartInput,
+  type RecordReceipt,
   type RepairResult,
+  type ResidualRef,
+  type UncleanedNativeResidual,
 } from "../shared/contracts";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
@@ -187,9 +193,10 @@ const harness = vi.hoisted(() => {
     return snapshot;
   }
 
-  const opStart = vi.fn(async (input: OperationStartInput) => ({
+  const opStartImpl = async (input: OperationStartInput) => ({
     operation: makeSnapshot(input),
-  }));
+  });
+  const opStart = vi.fn(opStartImpl);
   // The real server answers every poll with a FRESH snapshot copy; returning
   // the same mutable object would let React bail out on identical reference.
   const opStatus = vi.fn(async (input?: { operationId?: string }) => {
@@ -205,6 +212,18 @@ const harness = vi.hoisted(() => {
     if (snapshot && snapshot.status === "running") snapshot.cancelRequested = true;
     return { operation: snapshot ? structuredClone(snapshot) : null };
   });
+  // 229-5: read-only 重新检查 RPC double. Tests install their own implementation;
+  // the default answers a verified-absent receipt so an accidental click never hangs.
+  const recheck = vi.fn(async (_input: { recordId: string; generation: number }): Promise<{ receipt: RecordReceipt }> => ({
+    receipt: {
+      targetId: "agent-1",
+      status: "verified_absent" as const,
+      providerDeleted: false,
+      paseoDeleted: false,
+      nativeClean: true,
+      error: null,
+    },
+  }));
 
   const subscription = {
     release: async () => {},
@@ -225,8 +244,10 @@ const harness = vi.hoisted(() => {
     state,
     listRpc,
     opStart,
+    opStartImpl,
     opStatus,
     opCancel,
+    recheck,
     toastShow,
     toastError,
     paseo,
@@ -244,6 +265,7 @@ vi.mock("@getpaseo/plugin/client", () => {
       if (contract.name === "archived-cleanup.op.start") return harness.opStart;
       if (contract.name === "archived-cleanup.op.status") return harness.opStatus;
       if (contract.name === "archived-cleanup.op.cancel") return harness.opCancel;
+      if (contract.name === "archived-cleanup.residual.recheck") return harness.recheck;
       throw new Error(`unexpected rpc: ${contract.name}`);
     },
   };
@@ -280,7 +302,8 @@ beforeEach(() => {
   harness.state.hardTargets = ["shell-1", "shell-2"];
   harness.state.operations = new Map();
   harness.state.opSeq = 0;
-  harness.opStart.mockClear();
+  harness.opStart.mockReset();
+  harness.opStart.mockImplementation(harness.opStartImpl);
   harness.opStatus.mockClear();
   // Earlier polling tests install a persistent rejected implementation; always start each test
   // from the real default op.status behavior (latest stored snapshot / by operationId).
@@ -294,6 +317,17 @@ beforeEach(() => {
     return { operation: latest ? structuredClone(latest) : null };
   });
   harness.opCancel.mockClear();
+  harness.recheck.mockReset();
+  harness.recheck.mockImplementation(async (_input: { recordId: string; generation: number }): Promise<{ receipt: RecordReceipt }> => ({
+    receipt: {
+      targetId: "agent-1",
+      status: "verified_absent" as const,
+      providerDeleted: false,
+      paseoDeleted: false,
+      nativeClean: true,
+      error: null,
+    },
+  }));
   harness.toastShow.mockReset();
   harness.toastError.mockReset();
 });
@@ -768,7 +802,7 @@ test("119 brain_orphan targets are confirmed in ONE op.start (no 25-id splitting
   await act(async () => renderer.unmount());
 });
 
-test("L7: not_found is an idempotent success, not a deletion failure", async () => {
+test("L7 (229-5): not_found is neutral, not a deletion failure and never claims 已清理", async () => {
   harness.state.items = [archivedSession];
   harness.opStart.mockImplementationOnce(async () => ({
     operation: {
@@ -793,7 +827,20 @@ test("L7: not_found is an idempotent success, not a deletion failure", async () 
     confirm.props.onPress();
   });
   expect(harness.toastError).not.toHaveBeenCalled();
-  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话（1 项此前已被清理）", { variant: "success" });
+  expect(harness.toastShow).toHaveBeenCalledWith("未找到对应记录（1 项已不存在），未执行删除", { variant: "info" });
+  for (const [message] of harness.toastShow.mock.calls) {
+    expect(String(message)).not.toMatch(/已清理|已删除|已移除/);
+  }
+  // The neutral label is also what the outcome mapper renders for the row.
+  expect(presentCleanupResult({
+    agentId: "archived-agent",
+    status: "not_found",
+    providerDeleted: false,
+    paseoDeleted: false,
+    error: null,
+    provider: null,
+    nativeSessionId: null,
+  })).toMatchObject({ label: "记录已不存在", tone: "neutral", detail: null });
   await act(async () => renderer.unmount());
 });
 
@@ -1300,5 +1347,995 @@ test("ASC-Z2-03 (218-A): rerender with a new host.id clears the old running oper
   expect(renderer.root.findAllByProps({ testID: "cleanup-operation-cancel" })).toHaveLength(0);
   expect(renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.disabled).toBe(false);
   expect(harness.toastShow).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
+});
+
+// ---------------------------------------------------------------------------
+// 229-5 / dispatch 232 route C: residual ledger refs, needs_attention list +
+// read-only 重新检查, truthful notices, neutral not_found, busy/failure recovery.
+// ---------------------------------------------------------------------------
+
+const REF_A: ResidualRef = { recordId: "r-000007-aaaaaaaa-1111-4222-8333-944455556666", generation: 7 };
+const REF_B: ResidualRef = { recordId: "r-000008-bbbbbbbb-2222-4333-8444-a55566667777", generation: 8 };
+const REF_C: ResidualRef = { recordId: "r-000009-cccccccc-3333-4444-8555-b66677778888", generation: 9 };
+
+function receiptOf(overrides: Partial<RecordReceipt> & Pick<RecordReceipt, "status">): RecordReceipt {
+  return {
+    targetId: "res-1",
+    providerDeleted: false,
+    paseoDeleted: false,
+    nativeClean: false,
+    error: null,
+    ...overrides,
+  };
+}
+
+function residualItem(overrides: Partial<UncleanedNativeResidual> = {}): UncleanedNativeResidual {
+  return {
+    agentId: "res-1",
+    provider: "claude",
+    nativeSessionId: "native-res-1",
+    detectedAt: "2026-12-20T00:00:00.000Z",
+    lastError: null,
+    ...overrides,
+  };
+}
+
+function auditReportWith(
+  residuals: UncleanedNativeResidual[],
+  overrides: Partial<ConsistencyAuditReport> = {},
+): ConsistencyAuditReport {
+  return {
+    generatedAt: "2026-12-24T00:00:00.000Z",
+    counts: {
+      orphanWorkspaceAgents: 0,
+      crossHostOrphanChildren: 0,
+      ephemeralOrphans: 0,
+      uncleanedNativeResiduals: residuals.length,
+    },
+    orphanWorkspaceAgents: [],
+    crossHostOrphanChildren: [],
+    ephemeralOrphans: [],
+    uncleanedNativeResiduals: residuals,
+    warnings: [],
+    ...overrides,
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+interface LedgerFixtureEntry {
+  ref: ResidualRef;
+  agentId: string;
+  provider?: string;
+  nativeSessionId?: string;
+  state?: "pending" | "purging" | "needs_attention";
+  lastError?: string | null;
+  reason?: string | null;
+  residueLocations?: Array<{ category: string; location: string }>;
+  /** Custom receipt returned when this pending entry is confirmed. */
+  onConfirm?: (entry: LedgerFixtureEntry) => RecordReceipt | null;
+  notice?: RecordReceipt["notice"];
+}
+
+interface ResidualDouble {
+  entries: LedgerFixtureEntry[];
+  auditRuns: number;
+  previewRuns: number;
+  executions: Array<{ targets: string[]; refs: ResidualRef[]; legacyGenerations?: unknown }>;
+  previewRows?: () => RepairResult[];
+}
+
+/**
+ * Faithful in-test double of the 229-5 residual server: the audit lists every
+ * ledger entry with ref/state/reason/locations, the preview marks pending
+ * entries as planned (carrying their refs), and execution only acts on the
+ * exact `{recordId, generation}` refs it was sent. A missing/stale ref is
+ * answered with `skipped + not_found` — never with a legacy agentId delete.
+ */
+function installResidualDouble(entries: LedgerFixtureEntry[]): ResidualDouble {
+  const double: ResidualDouble = { entries, auditRuns: 0, previewRuns: 0, executions: [] };
+  harness.opStart.mockImplementation(async (input: OperationStartInput) => {
+    const base = harness.makeSnapshot(input);
+    if (input.kind === "audit") {
+      double.auditRuns += 1;
+      return {
+        operation: {
+          ...base,
+          auditReport: auditReportWith(
+            double.entries.map((entry) =>
+              residualItem({
+                agentId: entry.agentId,
+                provider: entry.provider ?? "claude",
+                nativeSessionId: entry.nativeSessionId ?? `native-${entry.agentId}`,
+                ref: entry.ref,
+                state: entry.state ?? "pending",
+                reason: entry.reason ?? null,
+                residueLocations: entry.residueLocations ?? [],
+                lastError: entry.lastError ?? null,
+              }),
+            ),
+          ),
+        },
+      };
+    }
+    if (input.kind === "repair" && input.categories.includes("uncleanedNativeResiduals")) {
+      const dryRun = input.dryRun ?? true;
+      if (dryRun) {
+        double.previewRuns += 1;
+        const results: RepairResult[] = double.previewRows
+          ? double.previewRows()
+          : double.entries.map((entry) => {
+              const state = entry.state ?? "pending";
+              if (state === "pending") {
+                return {
+                  category: "uncleanedNativeResiduals" as const,
+                  targetId: entry.agentId,
+                  action: "清理原生残留（只读核实后执行）",
+                  status: "planned" as const,
+                  error: null,
+                  ref: entry.ref,
+                  state,
+                };
+              }
+              return {
+                category: "uncleanedNativeResiduals" as const,
+                targetId: entry.agentId,
+                action: "清理原生残留（只读核实后执行）",
+                status: "skipped" as const,
+                error: "需先重新检查或等待清理完成",
+                ref: entry.ref,
+                state,
+                reason: entry.reason ?? undefined,
+                residues: entry.residueLocations,
+              };
+            });
+        return { operation: { ...base, repairReport: { dryRun: true, results } } };
+      }
+      double.executions.push({
+        targets: [...(input.confirmTargetIds ?? [])],
+        refs: [...(input.confirmResidualRefs ?? [])],
+        legacyGenerations: input.confirmResidualGenerations,
+      });
+      const results: RepairResult[] = (input.confirmResidualRefs ?? []).map((ref) => {
+        const index = double.entries.findIndex((entry) => entry.ref.recordId === ref.recordId);
+        const entry = index >= 0 ? double.entries[index]! : null;
+        let receipt: RecordReceipt;
+        if (!entry || entry.ref.generation !== ref.generation) {
+          receipt = receiptOf({ targetId: ref.recordId, ref, status: "skipped", reason: "not_found", error: "记录已不存在或已被处理" });
+        } else if (entry.onConfirm) {
+          receipt = entry.onConfirm(entry)!;
+          double.entries.splice(index, 1);
+        } else if ((entry.state ?? "pending") === "purging") {
+          receipt = receiptOf({ targetId: entry.agentId, ref: entry.ref, status: "skipped", reason: "purging", error: "记录正在清理中" });
+        } else if ((entry.state ?? "pending") === "needs_attention") {
+          receipt = receiptOf({
+            targetId: entry.agentId,
+            ref: entry.ref,
+            status: "needs_attention",
+            error: entry.reason ?? "需先重新检查",
+            reason: entry.reason ?? undefined,
+            residues: entry.residueLocations,
+          });
+        } else {
+          double.entries.splice(index, 1);
+          receipt = receiptOf({
+            targetId: entry.agentId,
+            ref: entry.ref,
+            status: "deleted",
+            providerDeleted: true,
+            nativeClean: true,
+            ...(entry.notice ? { notice: entry.notice } : {}),
+          });
+        }
+        const legacyStatus =
+          receipt.status === "deleted" || receipt.status === "verified_absent"
+            ? ("repaired" as const)
+            : receipt.status === "failed"
+              ? ("failed" as const)
+              : ("skipped" as const);
+        return {
+          category: "uncleanedNativeResiduals" as const,
+          targetId: entry?.agentId ?? ref.recordId,
+          action: "清理原生残留（只读核实后执行）",
+          status: legacyStatus,
+          error: receipt.error,
+          receipt,
+        };
+      });
+      return { operation: { ...base, repairReport: { dryRun: false, results } } };
+    }
+    return { operation: base };
+  });
+  return double;
+}
+
+async function runAudit(renderer: ReactTestRenderer) {
+  await pressButton(renderer, "运行一致性体检");
+}
+
+test("229-5: residual confirmation sends recordId+generation refs (never legacy fingerprints)", async () => {
+  const double = installResidualDouble([{ ref: REF_A, agentId: "res-1" }]);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.label).toBe("待清理 · claude");
+  expect(harness.recheck).not.toHaveBeenCalled();
+
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  // Preview only: nothing executed, no ref sent yet.
+  expect(double.executions).toHaveLength(0);
+  const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
+  expect(confirm.props.hint).toContain("res-1");
+
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(double.executions).toHaveLength(1);
+  expect(double.executions[0]).toEqual({
+    targets: ["res-1"],
+    refs: [REF_A],
+    legacyGenerations: undefined,
+  });
+  const sent = startCallsOfKind("repair").filter((input) => input.kind === "repair" && input.dryRun === false);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({
+    kind: "repair",
+    categories: ["uncleanedNativeResiduals"],
+    dryRun: false,
+    confirmTargetIds: ["res-1"],
+    confirmResidualRefs: [REF_A],
+  });
+  expect(sent[0]).not.toHaveProperty("confirmResidualGenerations");
+  expect(double.entries).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
+  // Auto re-audit refreshed the list: the residual row is gone.
+  expect(renderer.root.findAllByProps({ testID: "residual-item-0" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: stale confirmation (preview A, ledger now B) is refused softly, never resent; B's own ref then works", async () => {
+  const double = installResidualDouble([{ ref: REF_A, agentId: "same-agent" }]);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  expect(renderer.root.findByProps({ testID: "hard-delete-confirm" })).toBeTruthy();
+
+  // The ledger was rebuilt/superseded between preview and confirm: A is gone, B is pending for the SAME agentId.
+  double.entries.splice(0, double.entries.length, { ref: REF_B, agentId: "same-agent" });
+  await pressTestID(renderer, "hard-delete-confirm");
+
+  // Exactly one execution request with the OLD ref: the client does not silently resend with B.
+  expect(double.executions).toHaveLength(1);
+  expect(double.executions[0]!.refs).toEqual([REF_A]);
+  expect(harness.toastShow).toHaveBeenCalledWith("确认已失效，记录已变化，请刷新后重新预览确认", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", expect.anything());
+  expect(harness.toastError).not.toHaveBeenCalled();
+  // B is untouched and the auto re-audit lists it as pending again.
+  expect(double.entries.map((entry) => entry.ref)).toEqual([REF_B]);
+  const row = renderer.root.findByProps({ testID: "residual-item-0" });
+  expect(row.props.label).toBe("待清理 · claude");
+  expect(row.props.hint).toContain("same-agent");
+  // The user previews again: the fresh preview carries B, and confirming it executes B.
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(double.executions).toHaveLength(2);
+  expect(double.executions[1]!.refs).toEqual([REF_B]);
+  expect(double.entries).toHaveLength(0);
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成", { variant: "success" });
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: two live records sharing one agentId are both confirmed by their own refs", async () => {
+  // purging old generation A (not confirmable) + new pending generation B for the same agentId.
+  const double = installResidualDouble([
+    { ref: REF_A, agentId: "dup-agent", state: "purging" },
+    { ref: REF_B, agentId: "dup-agent", state: "pending" },
+  ]);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.label).toBe("清理中 · claude");
+  expect(renderer.root.findByProps({ testID: "residual-item-1" }).props.label).toBe("待清理 · claude");
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  const confirm = renderer.root.findByProps({ testID: "hard-delete-confirm" });
+  expect(confirm.props.hint).toContain("将永久删除 1 项");
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(double.executions).toHaveLength(1);
+  expect(double.executions[0]!.refs).toEqual([REF_B]);
+  // Old purging generation A stays in the ledger untouched.
+  expect(double.entries.map((entry) => entry.ref)).toEqual([REF_A]);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: a preview row without recordId+generation refs (old server) is refused and never confirmed by agentId", async () => {
+  const double = installResidualDouble([{ ref: REF_A, agentId: "res-1" }]);
+  // Old server: legacy audit rows without ref/state and legacy preview rows without refs.
+  double.previewRows = () => [
+    { category: "uncleanedNativeResiduals", targetId: "res-1", action: "delete", status: "planned", error: null },
+  ];
+  harness.opStart.mockImplementationOnce(async (input) => ({
+    operation: {
+      ...harness.makeSnapshot(input),
+      auditReport: auditReportWith([residualItem()]),
+    },
+  }));
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  // Old-server rows still render truthfully as pending, but there is no recheck button (no ref).
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.label).toBe("待清理 · claude");
+  expect(renderer.root.findAllByProps({ testID: "residual-recheck-0" })).toHaveLength(0);
+
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  expect(harness.toastError).toHaveBeenCalledWith("确认缺少记录引用，未执行；请刷新页面或升级插件后重新预览");
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  expect(double.executions).toHaveLength(0);
+  expect(startCallsOfKind("repair").filter((input) => input.kind === "repair" && input.dryRun === false)).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: one planned row missing a valid ref blocks the whole residual confirmation", async () => {
+  const double = installResidualDouble([{ ref: REF_A, agentId: "res-1" }]);
+  double.previewRows = () => [
+    { category: "uncleanedNativeResiduals", targetId: "res-1", action: "delete", status: "planned", error: null, ref: REF_A, state: "pending" },
+    { category: "uncleanedNativeResiduals", targetId: "res-2", action: "delete", status: "planned", error: null },
+  ];
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  expect(harness.toastError).toHaveBeenCalledWith("确认缺少记录引用，未执行；请刷新页面或升级插件后重新预览");
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  expect(double.executions).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: server-side stale rejection of the start call is surfaced and not retried silently", async () => {
+  const double = installResidualDouble([{ ref: REF_A, agentId: "res-1" }]);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  const before = harness.opStart.mock.calls.length;
+  harness.opStart.mockRejectedValueOnce(new Error("确认已失效，请刷新后重新预览"));
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(harness.toastError).toHaveBeenCalledWith("确认已失效，请刷新后重新预览");
+  expect(harness.opStart.mock.calls.length).toBe(before + 1);
+  const executions = startCallsOfKind("repair").filter((input) => input.kind === "repair" && input.dryRun === false);
+  expect(executions).toHaveLength(1);
+  expect(executions[0]).toMatchObject({ confirmResidualRefs: [REF_A] });
+  // Recovery: the confirmation card is gone and the preview action is usable again.
+  expect(renderer.root.findAllByProps({ testID: "hard-delete-confirm" })).toHaveLength(0);
+  expect(renderer.root.findByProps({ testID: "audit-repair-uncleanedNativeResiduals" }).props.disabled).toBe(false);
+  expect(double.executions).toHaveLength(0);
+  // No unreported success: the entry is still pending server-side.
+  expect(double.entries.map((entry) => entry.ref)).toEqual([REF_A]);
+  await act(async () => renderer.unmount());
+});
+
+const LONG_REASON =
+  "Provider 状态数据库的 schema 与当前适配器不一致，无法确认会话行是否已删除；请刷新后重试或升级适配器" .repeat(3);
+const LONG_LOCATION = `conversations/${"very-long-redacted-segment/".repeat(8)}<UUID>.db-wal`;
+
+test("229-5: needs_attention list shows redacted reason + residue locations, offers 重新检查, never auto-purges", async () => {
+  installResidualDouble([
+    {
+      ref: REF_A,
+      agentId: "res-u",
+      provider: "antigravity",
+      state: "needs_attention",
+      reason: LONG_REASON,
+      residueLocations: [
+        { category: "antigravity.conversation_file", location: LONG_LOCATION },
+        { category: "antigravity.summary_row", location: "conversation_summaries.db" },
+      ],
+      lastError: LONG_REASON,
+    },
+    { ref: REF_B, agentId: "res-p", state: "pending", lastError: "上次清理失败：文件被占用，可重试" },
+    { ref: REF_C, agentId: "res-q", provider: "codex", state: "purging" },
+  ]);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+
+  const summary = renderer.root.findByProps({ testID: "residual-list-summary" });
+  expect(summary.props.label).toBe("原生残留（3）");
+  expect(summary.props.hint).toContain("不会自动删除");
+
+  const needsAttention = renderer.root.findByProps({ testID: "residual-item-0" });
+  expect(needsAttention.props.label).toBe("需处理 · antigravity");
+  expect(needsAttention.props.error).toContain(LONG_REASON);
+  expect(needsAttention.props.error).toContain(LONG_LOCATION);
+  expect(needsAttention.props.error).toContain("[antigravity.conversation_file]");
+  expect(needsAttention.props.error).toContain("conversation_summaries.db");
+  expect(needsAttention.props.hint).toContain("res-u");
+
+  const pending = renderer.root.findByProps({ testID: "residual-item-1" });
+  expect(pending.props.label).toBe("待清理 · claude");
+  expect(pending.props.hint).toContain("上次清理失败：文件被占用，可重试");
+
+  const purging = renderer.root.findByProps({ testID: "residual-item-2" });
+  expect(purging.props.label).toBe("清理中 · codex");
+  expect(purging.props.hint).toContain("自动更新");
+
+  // Only the needs_attention row offers 重新检查; others never do. Nothing is deleted.
+  expect(renderer.root.findAllByProps({ testID: "residual-recheck-0" })).toHaveLength(1);
+  expect(renderer.root.findAllByProps({ testID: "residual-recheck-1" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: "residual-recheck-2" })).toHaveLength(0);
+  const recheck = renderer.root.findByProps({ testID: "residual-recheck-0" });
+  expect(recheck.props.label).toBe("重新检查");
+  expect(recheck.props.actionLabel).toBe("重新检查");
+  expect(recheck.props.hint).toContain("不会自动删除");
+  expect(recheck.props.disabled).toBe(false);
+  // The needs_attention row itself carries no action button (no hard delete).
+  expect(needsAttention.props.children).toBeUndefined();
+  expect(harness.recheck).not.toHaveBeenCalled();
+  expect(startCallsOfKind("repair")).toHaveLength(0);
+  expect(harness.toastError).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: 重新检查 is busy while in flight, then reports verified_absent and silently refreshes the list", async () => {
+  const double = installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因", residueLocations: [{ category: "claude.transcript", location: "projects/p/<id>.jsonl" }] },
+  ]);
+  const pending = deferred<{ receipt: RecordReceipt }>();
+  harness.recheck.mockImplementationOnce(() => pending.promise);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  harness.toastShow.mockClear();
+  const auditsBefore = double.auditRuns;
+
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.recheck).toHaveBeenCalledTimes(1);
+  expect(harness.recheck).toHaveBeenCalledWith(REF_A);
+  // Busy: the active button shows progress and is disabled; every other action is locked too.
+  const active = renderer.root.findByProps({ testID: "residual-recheck-0" });
+  expect(active.props.actionLabel).toBe("正在检查…");
+  expect(active.props.disabled).toBe(true);
+  expect(active.props.label).toBe("正在重新检查…");
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ testID: "audit-repair-uncleanedNativeResiduals" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ accessibilityLabel: "刷新已归档会话" }).props.disabled).toBe(true);
+  // A second click while busy is ignored (single flight).
+  await act(async () => {
+    active.props.onPress();
+  });
+  expect(harness.recheck).toHaveBeenCalledTimes(1);
+  // Nothing was purged while rechecking.
+  expect(double.executions).toHaveLength(0);
+  expect(double.auditRuns).toBe(auditsBefore);
+
+  // The record was found clean: verified_absent removes it; no purge happened.
+  double.entries.splice(0, double.entries.length);
+  await act(async () => {
+    pending.resolve({ receipt: receiptOf({ targetId: "res-u", ref: REF_A, status: "verified_absent", nativeClean: true }) });
+  });
+  expect(harness.toastShow).toHaveBeenCalledWith("重新检查完成：残留已不在，记录已移除", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(double.executions).toHaveLength(0);
+  // Read-only audit refresh ran silently and the row is gone; controls are usable again.
+  expect(double.auditRuns).toBe(auditsBefore + 1);
+  expect(renderer.root.findAllByProps({ testID: "residual-item-0" })).toHaveLength(0);
+  expect(renderer.root.findAllByProps({ testID: "residual-list-summary" })).toHaveLength(0);
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(false);
+  expect(harness.toastShow).not.toHaveBeenCalledWith("体检完成", expect.anything());
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: 重新检查 with residue present reopens to pending but never deletes anything", async () => {
+  const double = installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "可重试", residueLocations: [{ category: "claude.transcript", location: "projects/p/<id>.jsonl" }] },
+  ]);
+  harness.recheck.mockImplementationOnce(async () => {
+    double.entries[0]!.state = "pending";
+    return {
+      receipt: receiptOf({
+        targetId: "res-u",
+        ref: REF_A,
+        status: "reopened",
+        reason: "residue_present",
+        error: null,
+        residues: double.entries[0]!.residueLocations,
+      }),
+    };
+  });
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastShow).toHaveBeenCalledWith("残留仍在，已转为待清理；需重新预览并确认清理", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", expect.anything());
+  expect(harness.toastShow).not.toHaveBeenCalledWith(expect.stringMatching(/已删除|已清理/), expect.anything());
+  // Zero purge/dry-run executions: the recheck only inspected and reopened.
+  expect(double.executions).toHaveLength(0);
+  expect(startCallsOfKind("repair").filter((input) => input.kind === "repair")).toHaveLength(0);
+  // The refreshed list now shows the record as pending (confirmable via preview).
+  const row = renderer.root.findByProps({ testID: "residual-item-0" });
+  expect(row.props.label).toBe("待清理 · claude");
+  expect(renderer.root.findAllByProps({ testID: "residual-recheck-0" })).toHaveLength(0);
+  expect(double.entries).toHaveLength(1);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: 重新检查 that stays blocked updates reason/locations; retryable unknown reopens with retry wording; notice is truthful", async () => {
+  const double = installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因", residueLocations: [{ category: "old.cat", location: "old-location" }] },
+  ]);
+  harness.recheck.mockImplementationOnce(async () => {
+    double.entries[0]!.reason = "新的原因：数据库结构不认识";
+    double.entries[0]!.residueLocations = [{ category: "codex.state_db", location: "state_5.sqlite" }];
+    return {
+      receipt: receiptOf({
+        targetId: "res-u",
+        ref: REF_A,
+        status: "needs_attention",
+        error: "新的原因：数据库结构不认识",
+        reason: "新的原因：数据库结构不认识",
+        residues: [{ category: "codex.state_db", location: "state_5.sqlite" }],
+      }),
+    };
+  });
+  let renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastShow).toHaveBeenCalledWith("仍需处理，已更新原因与残留位置", { variant: "info" });
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.error).toContain("新的原因：数据库结构不认识");
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.error).toContain("[codex.state_db] state_5.sqlite");
+  await act(async () => renderer.unmount());
+
+  // retryable unknown: reopened with inspect_retryable, pending again, no purge.
+  const second = installResidualDouble([
+    { ref: REF_B, agentId: "res-r", state: "needs_attention", reason: "旧原因" },
+  ]);
+  harness.recheck.mockImplementationOnce(async () => {
+    second.entries[0]!.state = "pending";
+    second.entries[0]!.lastError = "数据库暂时被锁，可重试";
+    return {
+      receipt: receiptOf({
+        targetId: "res-r",
+        ref: REF_B,
+        status: "reopened",
+        reason: "inspect_retryable",
+        error: "数据库暂时被锁，可重试",
+      }),
+    };
+  });
+  renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastShow).toHaveBeenCalledWith("暂时无法核实，已转为待清理，可稍后重试", { variant: "info" });
+  const pendingRow = renderer.root.findByProps({ testID: "residual-item-0" });
+  expect(pendingRow.props.label).toBe("待清理 · claude");
+  expect(pendingRow.props.hint).toContain("数据库暂时被锁，可重试");
+  expect(second.executions).toHaveLength(0);
+  await act(async () => renderer.unmount());
+
+  // verified_absent with ancillary data: the notice message is shown verbatim.
+  installResidualDouble([
+    { ref: REF_C, agentId: "res-n", state: "needs_attention", reason: "x" },
+  ]);
+  const notice = {
+    code: "deleted_with_ancillary_residue" as const,
+    message: "会话已删除，仍有附属数据",
+    hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+    categories: ["brain"],
+    residues: [{ category: "brain", location: "brain/<UUID>/" }],
+  };
+  harness.recheck.mockImplementationOnce(async () => ({
+    receipt: receiptOf({ targetId: "res-n", ref: REF_C, status: "verified_absent", nativeClean: true, notice }),
+  }));
+  renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastShow).toHaveBeenCalledWith("会话已删除，仍有附属数据", { variant: "info" });
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: 重新检查 transport failure re-enables the button for retry, then succeeds", async () => {
+  const double = installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因" },
+  ]);
+  harness.recheck.mockRejectedValueOnce(new Error("relay down"));
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  const auditsBefore = double.auditRuns;
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastError).toHaveBeenCalledWith("重新检查失败：relay down");
+  expect(double.auditRuns).toBe(auditsBefore);
+  // Recovered: button is idle again and can be pressed a second time.
+  const retry = renderer.root.findByProps({ testID: "residual-recheck-0" });
+  expect(retry.props.disabled).toBe(false);
+  expect(retry.props.actionLabel).toBe("重新检查");
+  expect(retry.props.label).toBe("重新检查");
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(false);
+  harness.recheck.mockImplementationOnce(async () => {
+    double.entries.splice(0, double.entries.length);
+    return { receipt: receiptOf({ targetId: "res-u", ref: REF_A, status: "verified_absent", nativeClean: true }) };
+  });
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.recheck).toHaveBeenCalledTimes(2);
+  expect(harness.toastShow).toHaveBeenCalledWith("重新检查完成：残留已不在，记录已移除", { variant: "success" });
+  expect(renderer.root.findAllByProps({ testID: "residual-item-0" })).toHaveLength(0);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: 重新检查 receipt failed reports the error, clears busy and refreshes; neutral not_found wording never claims cleanup", async () => {
+  installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因" },
+    { ref: REF_B, agentId: "res-v", state: "needs_attention", reason: "旧原因" },
+  ]);
+  harness.recheck.mockImplementationOnce(async () => ({
+    receipt: receiptOf({ targetId: "res-u", ref: REF_A, status: "failed", error: "重新检查写盘失败: disk full" }),
+  }));
+  harness.recheck.mockImplementationOnce(async () => ({
+    receipt: receiptOf({ targetId: "res-v", ref: REF_B, status: "skipped", reason: "not_found", error: "记录不存在或代次不匹配" }),
+  }));
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(harness.toastError).toHaveBeenCalledWith("重新检查失败：重新检查写盘失败: disk full");
+  expect(renderer.root.findByProps({ testID: "residual-recheck-0" }).props.disabled).toBe(false);
+  await pressTestID(renderer, "residual-recheck-1");
+  expect(harness.toastShow).toHaveBeenCalledWith("记录已不存在或已变化，请刷新后查看", { variant: "info" });
+  for (const [message] of harness.toastShow.mock.calls) {
+    expect(String(message)).not.toMatch(/已清理|已删除|已移除/);
+  }
+  expect(renderer.root.findByProps({ testID: "residual-recheck-1" }).props.disabled).toBe(false);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: host switch during an in-flight 重新检查 clears busy state and ignores the stale answer", async () => {
+  vi.useFakeTimers();
+  installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因" },
+  ]);
+  const pending = deferred<{ receipt: RecordReceipt }>();
+  harness.recheck.mockImplementationOnce(() => pending.promise);
+  const renderer = await renderScreen({ compact: false, platform: "web" }, { id: "host-a", label: "Host A" });
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  expect(renderer.root.findByProps({ testID: "residual-recheck-0" }).props.disabled).toBe(true);
+
+  const auditsBefore = startCallsOfKind("audit").length;
+  harness.toastShow.mockClear();
+  harness.toastError.mockClear();
+  // New host: mount probe answers null and its list is empty.
+  harness.opStatus.mockImplementationOnce(async () => ({ operation: null }));
+  harness.opStart.mockImplementation(async (input) => {
+    if (input.kind === "audit") return { operation: { ...harness.makeSnapshot(input), auditReport: auditReportWith([]) } };
+    return { operation: harness.makeSnapshot(input) };
+  });
+  await act(async () => {
+    renderer.update(
+      <ArchivedCleanupScreen
+        theme={theme}
+        host={{ id: "host-b", label: "Host B" }}
+        layout={{ compact: false, platform: "web" } as never}
+      />,
+    );
+  });
+  // New host is idle: nothing from host A lingers as busy.
+  expect(renderer.root.findAllByProps({ testID: "residual-item-0" })).toHaveLength(0);
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(false);
+  expect(renderer.root.findByProps({ accessibilityLabel: "刷新已归档会话" }).props.disabled).toBe(false);
+  // Host A's late answer must not toast, refresh or unlock anything.
+  await act(async () => {
+    pending.resolve({ receipt: receiptOf({ targetId: "res-u", ref: REF_A, status: "verified_absent", nativeClean: true }) });
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(harness.toastShow).not.toHaveBeenCalled();
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(startCallsOfKind("audit").length).toBe(auditsBefore);
+  expect(renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.disabled).toBe(false);
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: unmount during an in-flight 重新检查 suppresses its late toast and refresh", async () => {
+  installResidualDouble([
+    { ref: REF_A, agentId: "res-u", state: "needs_attention", reason: "旧原因" },
+  ]);
+  const pending = deferred<{ receipt: RecordReceipt }>();
+  harness.recheck.mockImplementationOnce(() => pending.promise);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "residual-recheck-0");
+  harness.toastShow.mockClear();
+  harness.toastError.mockClear();
+  const auditsBefore = startCallsOfKind("audit").length;
+  await act(async () => renderer.unmount());
+  await act(async () => {
+    pending.resolve({ receipt: receiptOf({ targetId: "res-u", ref: REF_A, status: "verified_absent", nativeClean: true }) });
+    await Promise.resolve();
+  });
+  expect(harness.toastShow).not.toHaveBeenCalled();
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(startCallsOfKind("audit").length).toBe(auditsBefore);
+});
+
+test("229-5: archived cleanup that deleted the session but left ancillary data shows a persistent truthful notice", async () => {
+  harness.state.items = [
+    { ...archivedSession, agentId: "ag-anti", title: "Antigravity session" },
+    { ...archivedSession, agentId: "ag-plain", title: "Plain session" },
+  ];
+  const notice = {
+    code: "deleted_with_ancillary_residue" as const,
+    message: "会话已删除，仍有附属数据",
+    hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+    categories: ["brain", "annotations"],
+    residues: [
+      { category: "brain", location: "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/" },
+      { category: "annotations", location: "annotations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.pbtxt" },
+    ],
+  };
+  harness.opStart.mockImplementationOnce(async (input) => {
+    const snapshot = harness.makeSnapshot(input);
+    harness.state.items = harness.state.items.filter((item) => item.agentId !== "ag-anti");
+    return {
+      operation: {
+        ...snapshot,
+        cleanupResults: [
+          {
+            ...deletedResult("ag-anti"),
+            provider: "antigravity",
+            receipt: receiptOf({
+              targetId: "ag-anti",
+              status: "deleted",
+              providerDeleted: true,
+              paseoDeleted: true,
+              nativeClean: true,
+              notice,
+            }),
+          },
+          deletedResult("ag-plain"),
+        ],
+      },
+    };
+  });
+  const renderer = await renderScreen();
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除已归档会话，1 项仍有附属数据", { variant: "info" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+  // The deleted row is gone from the refreshed list, but the notice stays visible.
+  expect(renderer.root.findAllByProps({ testID: "archived-session-ag-anti" })).toHaveLength(0);
+  const notices = renderer.root.findByProps({ testID: "cleanup-notices" });
+  expect(notices.props.label).toBe("清理结果提示（1）");
+  const noticeRow = renderer.root.findByProps({ testID: "cleanup-notice-0" });
+  expect(noticeRow.props.label).toBe("会话已删除，仍有附属数据");
+  expect(noticeRow.props.hint).toContain("一致性体检");
+  expect(noticeRow.props.hint).toContain("brain、annotations");
+  expect(noticeRow.props.hint).toContain("brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/");
+  expect(noticeRow.props.hint).toContain("annotations/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.pbtxt");
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: archived cleanup needs_attention shows reason + blocking locations and is not toasted as failure or success", async () => {
+  harness.state.items = [{ ...archivedSession, agentId: "ag-codex", title: "Codex session" }];
+  harness.opStart.mockImplementationOnce(async (input) => ({
+    operation: {
+      ...harness.makeSnapshot(input),
+      cleanupResults: [
+        {
+          agentId: "ag-codex",
+          status: "provider_failed" as const,
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: "状态数据库结构不认识",
+          provider: "codex",
+          nativeSessionId: "native-codex-1",
+          receipt: receiptOf({
+            targetId: "ag-codex",
+            status: "needs_attention",
+            error: "状态数据库结构不认识",
+            reason: "状态数据库结构不认识",
+            residues: [{ category: "codex.state_db", location: "state_5.sqlite" }],
+          }),
+        },
+      ],
+    },
+  }));
+  const renderer = await renderScreen();
+  await pressButton(renderer, "永久删除 Codex session");
+  const confirm = renderer.root.findByProps({ label: "确认永久删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  expect(harness.toastShow).toHaveBeenCalledWith("1 项需处理，请查看原因与残留位置", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("已删除已归档会话", expect.anything());
+  expect(harness.toastError).not.toHaveBeenCalled();
+  // The row stays in the list with the redacted reason and residue location.
+  const row = renderer.root.findByProps({ testID: "archived-session-ag-codex" });
+  expect(row.props.error).toContain("状态数据库结构不认识");
+  expect(row.props.error).toContain("[codex.state_db] state_5.sqlite");
+  expect(row.props.error).toContain("需处理");
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: mixed deleted + not_found summary stays truthful and neutral", async () => {
+  harness.state.items = [{ ...archivedSession, agentId: "ag-1", title: "One" }, { ...archivedSession, agentId: "ag-2", title: "Two" }];
+  harness.opStart.mockImplementationOnce(async (input) => ({
+    operation: {
+      ...harness.makeSnapshot(input),
+      cleanupResults: [
+        deletedResult("ag-1"),
+        {
+          agentId: "ag-2",
+          status: "not_found" as const,
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: null,
+          provider: null,
+          nativeSessionId: null,
+          receipt: receiptOf({ targetId: "ag-2", status: "skipped", reason: "not_found", error: "记录已不存在" }),
+        },
+      ],
+    },
+  }));
+  const renderer = await renderScreen();
+  await pressButton(renderer, "全选已归档会话");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  expect(harness.toastShow).toHaveBeenCalledWith("已删除 1 项，另有 1 项记录已不存在，未执行删除", { variant: "success" });
+  expect(harness.toastError).not.toHaveBeenCalled();
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: executed residual repair results keep the notice visible (even past the preview limit) and surface needs_attention", async () => {
+  const notice = {
+    code: "deleted_with_ancillary_residue" as const,
+    message: "会话已删除，仍有附属数据",
+    hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+    categories: ["brain"],
+    residues: [{ category: "brain", location: "brain/<UUID>/" }],
+  };
+  // Seven pending records; the 7th gets the ancillary notice (would be hidden by the 5-row preview limit).
+  const entries: LedgerFixtureEntry[] = Array.from({ length: 7 }, (_, index) => ({
+    ref: { recordId: `r-${String(index + 1).padStart(6, "0")}-uuid-${index}`, generation: index + 1 },
+    agentId: `res-${index + 1}`,
+    provider: "antigravity",
+    ...(index === 6 ? { notice } : {}),
+  }));
+  installResidualDouble(entries);
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  expect(renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.hint).toContain("将永久删除 7 项");
+  await pressTestID(renderer, "hard-delete-confirm");
+  expect(harness.toastShow).toHaveBeenCalledWith("修复完成，1 项仍有附属数据", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", expect.anything());
+  const detailRows = renderer.root.findAll(
+    (node) => typeof node.props.testID === "string" && /^repair-result-\d+$/.test(node.props.testID),
+  );
+  // 1 important notice row + first 5 other rows = 6 visible (7 total, collapsed).
+  expect(detailRows).toHaveLength(6);
+  const noticeRow = detailRows.find((node) => String(node.props.hint).includes("会话已删除，仍有附属数据"));
+  expect(noticeRow).toBeTruthy();
+  expect(noticeRow!.props.hint).toContain("一致性体检");
+  expect(noticeRow!.props.hint).toContain("附属类别：brain");
+  expect(noticeRow!.props.hint).toContain("brain/<UUID>/");
+  expect(String(noticeRow!.props.label)).toContain("已删除");
+  expect(renderer.root.findByProps({ testID: "repair-results-toggle" }).props.label).toContain("还有 1 项明细未展开");
+  await act(async () => renderer.unmount());
+
+  // needs_attention receipt: honest info toast + reason/locations on the row, never "修复完成".
+  installResidualDouble([
+    {
+      ref: REF_A,
+      agentId: "res-blocked",
+      provider: "claude",
+      state: "pending",
+      onConfirm: () =>
+        receiptOf({
+          targetId: "res-blocked",
+          ref: REF_A,
+          status: "needs_attention",
+          error: "没有可删的锚点，残留需手工处理",
+          reason: "没有可删的锚点，残留需手工处理",
+          residues: [{ category: "claude.sibling", location: "projects/<project>/<id>/" }],
+        }),
+    },
+  ]);
+  const renderer2 = await renderScreen();
+  await runAudit(renderer2);
+  await pressTestID(renderer2, "audit-repair-uncleanedNativeResiduals");
+  await pressTestID(renderer2, "hard-delete-confirm");
+  expect(harness.toastShow).toHaveBeenCalledWith("1 项需处理，请查看原因与残留位置", { variant: "info" });
+  const row = renderer2.root.findByProps({ testID: "repair-result-0" });
+  expect(row.props.label).toContain("需处理");
+  expect(row.props.error).toContain("没有可删的锚点，残留需手工处理");
+  expect(row.props.error).toContain("[claude.sibling] projects/<project>/<id>/");
+  await act(async () => renderer2.unmount());
+});
+
+test("229-5: polling refresh during a running cleanup keeps the user's selection (compact mobile layout)", async () => {
+  vi.useFakeTimers();
+  harness.state.items = makeItems(3);
+  const ids = harness.state.items.map((item) => item.agentId);
+  const running = seedRunning("cleanup", {
+    agentIds: ids,
+    progress: { phase: "running", processed: 0, total: 3, succeeded: 0, skipped: 0, failed: 0, detail: null },
+  });
+  harness.opStart.mockImplementationOnce(async () => ({ operation: running }));
+  const renderer = await renderScreen({ compact: true, platform: "ios" });
+  await pressButton(renderer, "选择 Title 0 以清理");
+  await pressButton(renderer, "选择 Title 1 以清理");
+  expect(renderer.root.findByProps({ label: "全选" }).props.hint).toBe("已选择 2 / 3 项");
+  await pressButton(renderer, "永久删除已选会话");
+  const confirm = renderer.root.findByProps({ label: "确认批量删除" });
+  await act(async () => {
+    confirm.props.onPress();
+  });
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 0 / 3…");
+
+  // A subscription update triggers a debounced list refresh while the task is still running.
+  await act(async () => {
+    harness.state.emitUpdate?.(removeMessage("some-other-removed-agent"));
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(200);
+  });
+  expect(harness.state.listCalls).toBeGreaterThanOrEqual(2);
+  expect(renderer.root.findByProps({ label: "全选" }).props.hint).toBe("已选择 2 / 3 项");
+  expect(renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.disabled).toBe(true);
+
+  // Poll update: progress moves, selection is still intact.
+  running.progress = { phase: "running", processed: 1, total: 3, succeeded: 1, skipped: 0, failed: 0, detail: null };
+  await advancePoll();
+  expect(renderer.root.findByProps({ testID: "batch-progress" }).props.label).toBe("正在清理 1 / 3…");
+  expect(renderer.root.findByProps({ label: "全选" }).props.hint).toBe("已选择 2 / 3 项");
+
+  // Another refresh after the poll still keeps the selection.
+  await act(async () => {
+    harness.state.emitUpdate?.(removeMessage("another-ghost"));
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(200);
+  });
+  expect(renderer.root.findByProps({ label: "全选" }).props.hint).toBe("已选择 2 / 3 项");
+  await act(async () => renderer.unmount());
+});
+
+test("229-5: compact mobile layout renders long needs_attention text and notice rows through host components only", async () => {
+  const notice = {
+    code: "deleted_with_ancillary_residue" as const,
+    message: "会话已删除，仍有附属数据",
+    hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+    categories: ["brain"],
+    residues: [{ category: "brain", location: `brain/${"long-uuid-segment-".repeat(10)}/` }],
+  };
+  installResidualDouble([
+    {
+      ref: REF_A,
+      agentId: `res-${"long-agent-id-".repeat(6)}`,
+      provider: "antigravity",
+      state: "needs_attention",
+      reason: LONG_REASON,
+      residueLocations: [{ category: "antigravity.conversation_file", location: LONG_LOCATION }],
+    },
+    { ref: REF_B, agentId: "res-pending", state: "pending" },
+    { ref: REF_C, agentId: "res-purging", provider: "codex", state: "purging" },
+  ]);
+  const renderer = await renderScreen({ compact: true, platform: "android" });
+  await runAudit(renderer);
+  const row = renderer.root.findByProps({ testID: "residual-item-0" });
+  expect(row.props.label).toBe("需处理 · antigravity");
+  expect(row.props.error).toContain(LONG_REASON);
+  expect(row.props.error).toContain(LONG_LOCATION);
+  // No nested ScrollView and only host primitives (no self-drawn Text/box components).
+  expect(renderer.root.findAllByType("ScrollView" as never)).toHaveLength(0);
+  expect(renderer.root.findAllByType("Text" as never)).toHaveLength(0);
+  const recheck = renderer.root.findByProps({ testID: "residual-recheck-0" });
+  expect(recheck.type).toBe("SettingsAction");
+  expect(row.type).toBe("SettingsRow");
+  // The notice hint also survives long paths intact (rendered by the archived-list notice row).
+  expect(notice.residues[0]!.location.length).toBeGreaterThan(80);
   await act(async () => renderer.unmount());
 });

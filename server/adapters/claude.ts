@@ -5,13 +5,22 @@ import path from "node:path";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { readEnvValue } from "../env";
-import { assertSafeId } from "../safe-id";
 import { unwrapNativeSessionId } from "./extract";
+import {
+  cleanUnknown,
+  invalidIdInspection,
+  invalidIdRefusal,
+  isAbsentError,
+  isPlainSessionId,
+  unknownFromError,
+} from "./lifecycle";
 import type {
   AdapterDependencies,
-  DirectoryIndex,
-  NativeTarget,
-  ProviderLifecycleAdapter,
+  LifecycleAdapter,
+  LifecycleNativeTarget,
+  NativeInspection,
+  PurgeReport,
+  ResidueView,
 } from "./types";
 
 /** Two copies already prove ambiguity; a third adds nothing to the decision. */
@@ -41,124 +50,89 @@ const TRANSCRIPT_SUFFIX = ".jsonl";
  * unresolvable or outside-root link makes a zero-match lookup fail closed
  * (throw) instead of silently reporting "missing".
  */
-export const claudeAdapter: ProviderLifecycleAdapter = {
+export const claudeAdapter: LifecycleAdapter = {
   id: "claude",
   matches: (provider) => provider === "claude",
   capabilities: { hardDelete: true, detectEphemeral: false },
+  hardDelete: true,
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return unwrapNativeSessionId(record.persistence?.sessionId);
   },
-  async deleteNative(
-    target: NativeTarget,
+  async inspect(
+    target: LifecycleNativeTarget,
     dependencies: AdapterDependencies = {},
-  ): Promise<"deleted" | "missing" | "unsupported"> {
-    const record = target.record;
-    const persistence = record.persistence ?? null;
-    if (!persistence) return "unsupported";
-
-    const sessionId = assertSafeId(persistence.sessionId, "Claude session");
-    const env = dependencies.env ?? process.env;
-    const configDir =
-      readEnvValue(env, "CLAUDE_CONFIG_DIR") ?? path.join(dependencies.home ?? homedir(), ".claude");
-    const projectsRoot = path.join(configDir, "projects");
-
-    let matches: readonly string[];
-    let unverified: readonly string[];
-    if (dependencies.claudeProjects) {
-      matches = await dependencies.claudeProjects.transcriptsFor(projectsRoot, sessionId);
-      unverified =
-        matches.length === 0 && dependencies.claudeProjects.unverifiedProjectEntries
-          ? await dependencies.claudeProjects.unverifiedProjectEntries(projectsRoot)
-          : [];
-    } else {
-      const located = await findTranscripts(projectsRoot, sessionId);
-      matches = located.matches;
-      unverified = located.unverified;
+  ): Promise<NativeInspection> {
+    try {
+      const probe = await probeClaude(target.nativeSessionId, dependencies);
+      if (!probe.ok) return probe.inspection;
+      return probe.findings.blockers.length > 0
+        ? { verdict: "present", residues: probe.findings.blockers }
+        : { verdict: "clean" };
+    } catch (error) {
+      return unknownFromError("Claude 只读核实异常", error, [
+        { category: "claude.inspect_error", location: "claude config" },
+      ]);
     }
-    if (matches.length === 0) {
-      // CL-F10: a transcript may hide behind a project symlink that could not
-      // be verified. Reporting "missing" here would delete the Paseo record
-      // and leave the native data invisible — fail closed instead.
-      if (unverified.length > 0) {
-        throw new Error(
-          `Refusing to report Claude session ${sessionId} missing: ${unverified.length} project entry(ies) under ${projectsRoot} could not be verified (symlink resolution failed or target outside the projects root); fail-closed`,
-        );
+  },
+  async purge(
+    target: LifecycleNativeTarget,
+    dependencies: AdapterDependencies = {},
+  ): Promise<PurgeReport> {
+    const sessionId = target.nativeSessionId;
+    if (!isPlainSessionId(sessionId)) return invalidIdRefusal("Claude");
+    const probe = await probeClaude(sessionId, dependencies);
+    if (!probe.ok) {
+      if (probe.inspection.verdict === "unknown" && !probe.inspection.terminal) {
+        throw new Error(probe.inspection.reason);
       }
-      return "missing";
+      return { refused: { reason: probe.inspection.reason } };
     }
-    if (matches.length > 1) {
-      // Ambiguous target: never guess which copy to delete. The caller audits
-      // this thrown failure (status "failed") so the ambiguity stays visible.
-      // Scanning stops at the second copy, so the count is a lower bound.
-      throw new Error(
-        `Refusing to delete Claude session ${sessionId}: multiple transcripts (at least ${matches.length}) found under ${projectsRoot}; expected exactly one`,
-      );
+    const findings = probe.findings;
+    if (findings.blockers.length === 0) return {};
+    if (findings.transcript === null) {
+      return {
+        refused: {
+          reason: `Claude 会话 ${sessionId} 没有唯一 transcript 锚点，拒绝删除孤立残留（需人工核实处理）`,
+        },
+      };
     }
-
-    const transcriptPath = matches[0]!;
-    const siblingDir = path.join(path.dirname(transcriptPath), sessionId);
-    // 218-A / ASC-Z2-04: the unique transcript `<sid>.jsonl` is the ONLY anchor that lets a
-    // later retry locate this session. Delete the sibling + UUID-keyed byproducts FIRST (each
-    // verified on disk) and remove the anchor transcript LAST. A failure in any ancillary step
-    // therefore keeps the transcript present, so the retry still finds it and can finish the
-    // remaining directories instead of reporting "missing" and stranding them forever.
-    await rm(siblingDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    if (await pathExists(siblingDir)) {
-      throw new Error(
-        `Claude session ${sessionId} deletion did not take effect on disk`,
-      );
-    }
-
-    // CL-F2: session-UUID-keyed byproducts (Claude Code 2.1.348+). Delete only
-    // when present, never through a symlink, strictly inside each byproduct
-    // root, and verify the deletion really took effect — otherwise throw
-    // instead of reporting a false success. No global/shared directory is
-    // ever touched.
-    for (const byproductRootName of ["file-history", "tasks"]) {
-      const byproductRoot = path.join(configDir, byproductRootName);
-      const victim = path.join(byproductRoot, sessionId);
-      let info;
-      try {
-        info = await lstat(victim);
-      } catch (error) {
-        if (isFileMissing(error)) continue; // nothing to clean for this session
-        throw error;
-      }
-      if (info.isSymbolicLink()) {
-        throw new Error(
-          `Refusing to delete Claude ${byproductRootName}/${sessionId}: entry is a symlink`,
-        );
-      }
-      if (!info.isDirectory()) {
-        throw new Error(
-          `Refusing to delete Claude ${byproductRootName}/${sessionId}: entry is not a directory`,
-        );
-      }
-      const realRoot = await realpath(byproductRoot);
-      const realVictim = await realpath(victim);
-      if (!realVictim.startsWith(realRoot + path.sep)) {
-        throw new Error(
-          `Refusing to delete Claude ${byproductRootName}/${sessionId}: resolved path escapes its root`,
-        );
-      }
-      await rm(victim, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-      if (await pathExists(victim)) {
-        throw new Error(
-          `Claude ${byproductRootName}/${sessionId} deletion did not take effect on disk`,
-        );
+    for (const sibling of findings.siblings) {
+      if (sibling.kind !== "dir") {
+        return {
+          refused: {
+            reason: `Claude sibling ${sibling.location} 不是常规目录（符号链接/非常规条目），拒绝删除`,
+          },
+        };
       }
     }
-
-    // All ancillary data is gone and verified: only now remove the unique anchor transcript.
-    // A destructive operation must be verified against real on-disk state — anything still
-    // present throws instead of reporting a false success.
-    await rm(transcriptPath, { force: true, maxRetries: 3, retryDelay: 50 });
-    if (await pathExists(transcriptPath)) {
-      throw new Error(
-        `Claude session ${sessionId} deletion did not take effect on disk`,
-      );
+    for (const byproduct of findings.byproducts) {
+      if (byproduct.kind !== "dir") {
+        return {
+          refused: {
+            reason: `Claude ${byproduct.location} 不是常规目录（符号链接/非常规条目），拒绝删除`,
+          },
+        };
+      }
     }
-    return "deleted";
+    const rmOptions = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 } as const;
+    for (const sibling of findings.siblings) {
+      await rm(sibling.path, rmOptions);
+      if (await pathExists(sibling.path)) {
+        throw new Error(`Claude session ${sessionId} sibling deletion did not take effect on disk`);
+      }
+    }
+    for (const byproduct of findings.byproducts) {
+      await rm(byproduct.path, rmOptions);
+      if (await pathExists(byproduct.path)) {
+        throw new Error(`Claude ${byproduct.location} deletion did not take effect on disk`);
+      }
+    }
+    // The unique transcript is the anchor: always removed LAST.
+    await rm(findings.transcript, { force: true, maxRetries: 3, retryDelay: 50 });
+    if (await pathExists(findings.transcript)) {
+      throw new Error(`Claude session ${sessionId} deletion did not take effect on disk`);
+    }
+    return {};
   },
 };
 
@@ -264,76 +238,346 @@ async function findTranscripts(
   return { matches, unverified: root.unverified };
 }
 
+
+// ── 229-5 lifecycle probe (dispatch 232-A) ────────────────────────────────
+
+type ClaudeEntryKind = "dir" | "symlink" | "other";
+
+interface ClaudeSiblingFinding {
+  path: string;
+  location: string;
+  kind: ClaudeEntryKind;
+}
+
+interface ClaudeByproductFinding {
+  path: string;
+  location: string;
+  kind: ClaudeEntryKind;
+}
+
+interface ClaudeFindings {
+  transcript: string | null;
+  blockers: ResidueView[];
+  siblings: ClaudeSiblingFinding[];
+  byproducts: ClaudeByproductFinding[];
+}
+
+type ClaudeProbeResult =
+  | { ok: true; findings: ClaudeFindings }
+  | { ok: false; inspection: Extract<NativeInspection, { verdict: "unknown" }> };
+
+function claudeLocation(fromDir: string, targetPath: string, directory = false): string {
+  const relative = path.relative(fromDir, targetPath).split(path.sep).join("/");
+  return directory ? `${relative}/` : relative;
+}
+
 /**
- * Per-batch index (see `DirectoryIndex`): every project directory is listed
- * ONCE to map each `<sessionId>.jsonl` name to its location(s), turning a
- * batch from O(items x directories) stats into O(directories + items) reads.
- * The map is a snapshot: `transcriptsFor` re-verifies each candidate with a
- * real stat, so a transcript removed after indexing is reported missing and
- * nothing outside the projects root can ever be selected.
+ * Read-only enumeration of ALL Claude residue classes for one session:
+ *   ① unique transcript `projects/<project>/<sid>.jsonl` (≥2 = ambiguous);
+ *   ② sibling `projects/<project>/<sid>/` under every project directory;
+ *   ③ `file-history/<sid>/`; ④ `tasks/<sid>/`.
+ * Never derives a project directory from cwd and never writes to disk.
  */
-export function createClaudeProjectsIndex(): DirectoryIndex {
-  const indexes = new Map<
-    string,
-    Promise<{ index: Map<string, string[]>; unverified: string[] }>
-  >();
+async function probeClaude(
+  sessionIdInput: unknown,
+  dependencies: AdapterDependencies,
+): Promise<ClaudeProbeResult> {
+  if (!isPlainSessionId(sessionIdInput)) {
+    return {
+      ok: false,
+      inspection: invalidIdInspection("Claude", "claude.invalid_id", "sessionId"),
+    };
+  }
+  const sessionId = sessionIdInput;
+  const env = dependencies.env ?? process.env;
+  const configDir =
+    readEnvValue(env, "CLAUDE_CONFIG_DIR") ?? path.join(dependencies.home ?? homedir(), ".claude");
+  const configLoc: ResidueView = { category: "claude.config_dir", location: "Claude config dir" };
 
-  const build = async (
-    projectsRoot: string,
-  ): Promise<{ index: Map<string, string[]>; unverified: string[] }> => {
-    const index = new Map<string, string[]>();
-    const root = await listProjectDirectories(projectsRoot);
-    if (!root) return { index, unverified: [] };
-    for (const dir of root.dirs) {
-      let names: string[];
-      try {
-        names = await readdir(dir);
-      } catch (error) {
-        if (isFileMissing(error)) continue; // Removed since the root listing.
-        throw error;
-      }
-      for (const name of names) {
-        if (!name.endsWith(TRANSCRIPT_SUFFIX)) continue;
-        const candidate = path.join(dir, name);
-        if (!path.resolve(candidate).startsWith(root.resolvedRoot + path.sep)) continue;
-        const sessionId = name.slice(0, -TRANSCRIPT_SUFFIX.length);
-        const locations = index.get(sessionId);
-        if (locations) locations.push(candidate);
-        else index.set(sessionId, [candidate]);
-      }
+  let configInfo;
+  try {
+    configInfo = await stat(configDir);
+  } catch (error) {
+    if (isAbsentError(error)) {
+      return {
+        ok: false,
+        inspection: cleanUnknown("Claude 配置目录不存在（找不到 Claude 数据目录，无法核实清净）", [
+          configLoc,
+        ]),
+      };
     }
-    return { index, unverified: root.unverified };
-  };
+    return { ok: false, inspection: unknownFromError("Claude 配置目录不可读", error, [configLoc]) };
+  }
+  if (!configInfo.isDirectory()) {
+    return { ok: false, inspection: cleanUnknown("Claude 配置路径不是目录，无法核实清净", [configLoc]) };
+  }
+  let realConfigDir: string;
+  try {
+    realConfigDir = await realpath(configDir);
+  } catch (error) {
+    return { ok: false, inspection: unknownFromError("Claude 配置目录无法解析", error, [configLoc]) };
+  }
 
-  return {
-    async transcriptsFor(projectsRoot, sessionId) {
-      let built = indexes.get(projectsRoot);
-      if (!built) {
-        // A failed walk is not cached: the next lookup retries it.
-        built = build(projectsRoot).catch((error: unknown) => {
-          indexes.delete(projectsRoot);
-          throw error;
-        });
-        indexes.set(projectsRoot, built);
+  const projectsRoot = path.join(configDir, "projects");
+  const projectsLoc: ResidueView = { category: "claude.projects_root", location: "projects/" };
+  let projectsInfo;
+  try {
+    projectsInfo = await stat(projectsRoot);
+  } catch (error) {
+    if (isAbsentError(error)) {
+      return {
+        ok: false,
+        inspection: cleanUnknown("Claude projects 目录不存在，无法核实 transcript 与项目残留", [
+          projectsLoc,
+        ]),
+      };
+    }
+    return { ok: false, inspection: unknownFromError("Claude projects 目录不可读", error, [projectsLoc]) };
+  }
+  if (!projectsInfo.isDirectory()) {
+    return { ok: false, inspection: cleanUnknown("Claude projects 路径不是目录，无法核实清净", [projectsLoc]) };
+  }
+  let realProjectsRoot: string;
+  try {
+    realProjectsRoot = await realpath(projectsRoot);
+  } catch (error) {
+    return { ok: false, inspection: unknownFromError("Claude projects 目录无法解析", error, [projectsLoc]) };
+  }
+  if (!realProjectsRoot.startsWith(realConfigDir + path.sep)) {
+    return {
+      ok: false,
+      inspection: cleanUnknown("Claude projects 目录解析到配置目录之外，无法核实清净", [projectsLoc]),
+    };
+  }
+
+  let root: Awaited<ReturnType<typeof listProjectDirectories>>;
+  try {
+    root = await listProjectDirectories(projectsRoot);
+  } catch (error) {
+    return { ok: false, inspection: unknownFromError("Claude projects 目录读取失败", error, [projectsLoc]) };
+  }
+  if (!root) {
+    return { ok: false, inspection: cleanUnknown("Claude projects 目录不存在，无法核实清净", [projectsLoc]) };
+  }
+  if (root.unverified.length > 0) {
+    return {
+      ok: false,
+      inspection: cleanUnknown(
+        `Claude projects 目录下存在 ${root.unverified.length} 个无法验证的符号链接条目（解析失败或指向 projects 根之外），无法核实清净`,
+        [{ category: "claude.unverified_project_entry", location: "projects/" }],
+      ),
+    };
+  }
+
+  const blockers: ResidueView[] = [];
+  const siblings: ClaudeSiblingFinding[] = [];
+  const byproducts: ClaudeByproductFinding[] = [];
+
+  // ① transcript — enumerate opaque project directories, never derive from cwd.
+  const transcriptName = `${sessionId}${TRANSCRIPT_SUFFIX}`;
+  const matches: string[] = [];
+  try {
+    for (const dir of root.dirs) {
+      const candidate = path.join(dir, transcriptName);
+      if (await isTranscriptFile(candidate, root.resolvedRoot)) matches.push(candidate);
+      if (matches.length >= MATCHES_NEEDED_TO_DECIDE) break;
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      inspection: unknownFromError("Claude transcript 只读扫描失败", error, [
+        { category: "claude.transcript", location: "projects/" },
+      ]),
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      ok: false,
+      inspection: cleanUnknown(
+        `Claude 会话 ${sessionId} 存在多份 transcript（至少 ${matches.length} 份），无法确定唯一目标`,
+        [{ category: "claude.transcript_ambiguous", location: `projects/*/${transcriptName}` }],
+      ),
+    };
+  }
+  let transcript: string | null = null;
+  if (matches.length === 1) {
+    const candidate = matches[0]!;
+    const location = claudeLocation(configDir, candidate);
+    let info;
+    try {
+      info = await lstat(candidate);
+    } catch (error) {
+      if (!isAbsentError(error)) {
+        return {
+          ok: false,
+          inspection: unknownFromError("Claude transcript 状态读取失败", error, [
+            { category: "claude.transcript", location },
+          ]),
+        };
       }
-      const candidates = (await built).index.get(sessionId) ?? [];
-      const resolvedRoot = path.resolve(projectsRoot);
-      const matches: string[] = [];
-      for (const candidate of candidates) {
-        if (await isTranscriptFile(candidate, resolvedRoot)) matches.push(candidate);
+      info = null;
+    }
+    if (info) {
+      if (info.isSymbolicLink()) {
+        return {
+          ok: false,
+          inspection: cleanUnknown("Claude transcript 是符号链接，无法确认/拒绝删除", [
+            { category: "claude.transcript", location: `${location}（符号链接，拒绝删除）` },
+          ]),
+        };
       }
-      return matches;
-    },
-    async unverifiedProjectEntries(projectsRoot) {
-      let built = indexes.get(projectsRoot);
-      if (!built) {
-        built = build(projectsRoot).catch((error: unknown) => {
-          indexes.delete(projectsRoot);
-          throw error;
-        });
-        indexes.set(projectsRoot, built);
+      if (!info.isFile()) {
+        return {
+          ok: false,
+          inspection: cleanUnknown("Claude transcript 路径不是常规文件，无法确认", [
+            { category: "claude.transcript", location: `${location}（非常规文件）` },
+          ]),
+        };
       }
-      return (await built).unverified;
-    },
-  };
+      transcript = candidate;
+      blockers.push({ category: "claude.transcript", location });
+    }
+  }
+
+  // ② sibling directories under EVERY verified project directory (even with zero transcript).
+  for (const dir of root.dirs) {
+    const candidate = path.join(dir, sessionId);
+    let info;
+    try {
+      info = await lstat(candidate);
+    } catch (error) {
+      if (isAbsentError(error)) continue;
+      return {
+        ok: false,
+        inspection: unknownFromError("Claude sibling 目录检查失败", error, [
+          { category: "claude.sibling", location: claudeLocation(configDir, candidate, true) },
+        ]),
+      };
+    }
+    let kind: ClaudeEntryKind;
+    let location = claudeLocation(configDir, candidate, true);
+    if (info.isSymbolicLink()) {
+      kind = "symlink";
+      location = `${location}（符号链接，拒绝删除）`;
+    } else if (info.isDirectory()) {
+      kind = "dir";
+      try {
+        const realVictim = await realpath(candidate);
+        if (!realVictim.startsWith(realProjectsRoot + path.sep)) {
+          return {
+            ok: false,
+            inspection: cleanUnknown("Claude sibling 目录解析到 projects 根之外，无法核实", [
+              { category: "claude.sibling", location },
+            ]),
+          };
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          inspection: unknownFromError("Claude sibling 目录无法解析", error, [
+            { category: "claude.sibling", location },
+          ]),
+        };
+      }
+    } else {
+      kind = "other";
+      location = `${location}（非目录条目，拒绝删除）`;
+    }
+    siblings.push({ path: candidate, location, kind });
+    blockers.push({ category: "claude.sibling", location });
+  }
+
+  // ③ file-history/<sid>/ and ④ tasks/<sid>/ (UUID-keyed byproducts).
+  const byproductRoots = [
+    { root: "file-history", category: "claude.file_history" },
+    { root: "tasks", category: "claude.tasks" },
+  ] as const;
+  for (const spec of byproductRoots) {
+    const rootPath = path.join(configDir, spec.root);
+    let rootInfo;
+    try {
+      rootInfo = await lstat(rootPath);
+    } catch (error) {
+      if (isAbsentError(error)) continue;
+      return {
+        ok: false,
+        inspection: unknownFromError(`Claude ${spec.root} 目录检查失败`, error, [
+          { category: spec.category, location: `${spec.root}/` },
+        ]),
+      };
+    }
+    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+      return {
+        ok: false,
+        inspection: cleanUnknown(`Claude ${spec.root} 根不是常规目录（符号链接/非目录），无法核实`, [
+          { category: spec.category, location: `${spec.root}/` },
+        ]),
+      };
+    }
+    let realRoot: string;
+    try {
+      realRoot = await realpath(rootPath);
+    } catch (error) {
+      return {
+        ok: false,
+        inspection: unknownFromError(`Claude ${spec.root} 目录无法解析`, error, [
+          { category: spec.category, location: `${spec.root}/` },
+        ]),
+      };
+    }
+    if (!realRoot.startsWith(realConfigDir + path.sep)) {
+      return {
+        ok: false,
+        inspection: cleanUnknown(`Claude ${spec.root} 目录解析到配置目录之外，无法核实`, [
+          { category: spec.category, location: `${spec.root}/` },
+        ]),
+      };
+    }
+    const victim = path.join(rootPath, sessionId);
+    let info;
+    try {
+      info = await lstat(victim);
+    } catch (error) {
+      if (isAbsentError(error)) continue;
+      return {
+        ok: false,
+        inspection: unknownFromError(`Claude ${spec.root}/${sessionId} 检查失败`, error, [
+          { category: spec.category, location: `${spec.root}/${sessionId}/` },
+        ]),
+      };
+    }
+    let kind: ClaudeEntryKind;
+    let location = `${spec.root}/${sessionId}/`;
+    if (info.isSymbolicLink()) {
+      kind = "symlink";
+      location = `${location}（符号链接，拒绝删除）`;
+    } else if (info.isDirectory()) {
+      kind = "dir";
+      try {
+        const realVictim = await realpath(victim);
+        if (!realVictim.startsWith(realRoot + path.sep)) {
+          return {
+            ok: false,
+            inspection: cleanUnknown(`Claude ${spec.root}/${sessionId} 解析到所属根之外，无法核实`, [
+              { category: spec.category, location: `${spec.root}/${sessionId}/` },
+            ]),
+          };
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          inspection: unknownFromError(`Claude ${spec.root}/${sessionId} 无法解析`, error, [
+            { category: spec.category, location: `${spec.root}/${sessionId}/` },
+          ]),
+        };
+      }
+    } else {
+      kind = "other";
+      location = `${location}（非目录条目，拒绝删除）`;
+    }
+    byproducts.push({ path: victim, location, kind });
+    blockers.push({ category: spec.category, location });
+  }
+
+  return { ok: true, findings: { transcript, blockers, siblings, byproducts } };
 }

@@ -1,19 +1,18 @@
 /**
- * Dispatch 224-B / ASC-03: bounded per-generation warning throttle for repeated
- * persistence failures of one queued residual.
+ * Dispatch 224-B / ASC-03 (migrated to the v2 ledger): bounded per-key warning
+ * throttle for repeated persistence failures of one ledger command (e.g. the
+ * observer's resurrection revocation).
  *
- * State is keyed by session (agentId) and carries the exact queued generation it
- * belongs to (the store's opaque generation token when present, otherwise the
- * immutable generation-bearing fields). The first failure warns immediately; further
- * failures of the same generation are emitted at most once per interval (60s) and
- * carry how many were suppressed; a successful dequeue or a newer generation resets
- * the state. The key table is an LRU bounded at maxKeys (64) so long-running failures
- * across many sessions cannot grow memory without bound.
+ * State is keyed by session (agentId) and the exact ledger identity the failure
+ * belongs to (recordId/generation or a stable command key). The first failure
+ * warns immediately; further failures of the same key are emitted at most once
+ * per interval (60s) and carry how many were suppressed. A success (or a newer
+ * key) resets the state. The key table is an LRU bounded at maxKeys (64) so
+ * long-running failures across many sessions cannot grow memory without bound.
+ *
+ * The v1 store's opaque in-memory generation tokens are gone; this module no
+ * no longer imports anything from the removed v1 queue store.
  */
-import {
-  isSamePendingCleanupGeneration,
-  type PendingNativeCleanupItem,
-} from "./pending-native-cleanup-store";
 
 export const WARNING_THROTTLE_INTERVAL_MS = 60_000;
 export const WARNING_THROTTLE_MAX_KEYS = 64;
@@ -21,21 +20,24 @@ export const WARNING_THROTTLE_MAX_KEYS = 64;
 export interface WarningThrottleDecision {
   /** True when this failure should be logged now. */
   emit: boolean;
-  /** Failures suppressed since the previous emitted warning of this generation. */
+  /** Failures suppressed since the previous emitted warning of this key. */
   suppressedSinceLast: number;
-  /** Total failures observed for this generation in the current streak. */
+  /** Total failures observed for this key in the current streak. */
   total: number;
 }
 
+/** Identity of one ledger failure streak. Plain value; no hidden memory token. */
+export type WarningThrottleKey = string | number;
+
 export interface GenerationWarningThrottle {
-  record(agentId: string, expected: PendingNativeCleanupItem, nowMs: number): WarningThrottleDecision;
-  /** Clear the state when this exact generation was dequeued or is no longer current. */
-  resolve(agentId: string, expected: PendingNativeCleanupItem): void;
+  record(agentId: string, key: WarningThrottleKey, nowMs: number): WarningThrottleDecision;
+  /** Clear the state when this exact key succeeded or is no longer current. */
+  resolve(agentId: string, key: WarningThrottleKey): void;
   clear(agentId?: string): void;
 }
 
 interface ThrottleState {
-  expected: PendingNativeCleanupItem;
+  key: WarningThrottleKey;
   lastEmittedAt: number;
   suppressed: number;
   total: number;
@@ -66,10 +68,10 @@ export function createGenerationWarningThrottle(options: {
   };
 
   return {
-    record(agentId, expected, nowMs) {
+    record(agentId, key, nowMs) {
       const existing = states.get(agentId);
-      if (!existing || !isSamePendingCleanupGeneration(existing.expected, expected)) {
-        const fresh: ThrottleState = { expected, lastEmittedAt: nowMs, suppressed: 0, total: 1 };
+      if (!existing || existing.key !== key) {
+        const fresh: ThrottleState = { key, lastEmittedAt: nowMs, suppressed: 0, total: 1 };
         touch(agentId, fresh);
         return { emit: true, suppressedSinceLast: 0, total: 1 };
       }
@@ -84,9 +86,9 @@ export function createGenerationWarningThrottle(options: {
       existing.suppressed += 1;
       return { emit: false, suppressedSinceLast: 0, total: existing.total };
     },
-    resolve(agentId, expected) {
+    resolve(agentId, key) {
       const existing = states.get(agentId);
-      if (existing && isSamePendingCleanupGeneration(existing.expected, expected)) {
+      if (existing && existing.key === key) {
         states.delete(agentId);
       }
     },

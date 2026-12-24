@@ -1,16 +1,35 @@
 import type { ArchivedAgentRecord } from "../cleanup";
+import type { ProviderLifecycleAdapter as FrozenLifecycleAdapter } from "../cleanup/types";
 import { antigravityAdapter } from "./antigravity";
 import { claudeAdapter } from "./claude";
 import { codexAdapter } from "./codex";
 import { dshAdapter } from "./dsh";
 import { extractNativeSessionId as extractGeneric } from "./extract";
 import { opencodeAdapter } from "./opencode";
-import type { AdapterDependencies, NativeSessionOwnership, ProviderLifecycleAdapter } from "./types";
+import type {
+  AdapterDependencies,
+  LifecycleAdapter,
+  NativeSessionOwnership,
+} from "./types";
 
-export type { AdapterDependencies, ProviderLifecycleAdapter } from "./types";
+export type { AdapterDependencies, LifecycleAdapter } from "./types";
+
+/**
+ * Compile-time lock (dispatch 232-A): every real adapter must stay assignable
+ * to the frozen 229-5 lifecycle contract consumed by the record engine. The
+ * former tri-state compatibility surface has been removed.
+ */
+type AssignableToFrozen<T extends FrozenLifecycleAdapter> = T;
+export type RegistryLifecycleAssignability = [
+  AssignableToFrozen<typeof codexAdapter>,
+  AssignableToFrozen<typeof opencodeAdapter>,
+  AssignableToFrozen<typeof claudeAdapter>,
+  AssignableToFrozen<typeof dshAdapter>,
+  AssignableToFrozen<typeof antigravityAdapter>,
+];
 
 /** Every provider adapter, independent and self-contained. */
-export const allAdapters: readonly ProviderLifecycleAdapter[] = [
+export const allAdapters: readonly LifecycleAdapter[] = [
   codexAdapter,
   opencodeAdapter,
   claudeAdapter,
@@ -18,8 +37,38 @@ export const allAdapters: readonly ProviderLifecycleAdapter[] = [
   antigravityAdapter,
 ];
 
-export function getAdapter(provider: string): ProviderLifecycleAdapter | null {
+export function getAdapter(provider: string): LifecycleAdapter | null {
   return allAdapters.find((adapter) => adapter.matches(provider)) ?? null;
+}
+
+/**
+ * Dispatch 232-A production bridge: bind the optional dependency bag
+ * (launchResolver/env/home/runCommand/...) and expose the frozen one-argument
+ * `ProviderLifecycleAdapter` consumed by `RecordEngineDeps.getAdapter`.
+ * Without binding, the real adapters default to process.env / user home and
+ * bare PATH command resolution (legacy fallback), which is only appropriate
+ * for tests or a direct host invocation.
+ */
+export function bindLifecycleAdapter(
+  adapter: LifecycleAdapter,
+  dependencies: AdapterDependencies = {},
+): FrozenLifecycleAdapter {
+  return {
+    id: adapter.id,
+    matches: (provider) => adapter.matches(provider),
+    hardDelete: adapter.hardDelete,
+    inspect: (target) => adapter.inspect(target, dependencies),
+    purge: (target) => adapter.purge(target, dependencies),
+  };
+}
+
+/** Engine-ready adapter lookup with the composition root's dependency bag. */
+export function getLifecycleAdapter(
+  provider: string,
+  dependencies: AdapterDependencies = {},
+): FrozenLifecycleAdapter | null {
+  const adapter = getAdapter(provider);
+  return adapter ? bindLifecycleAdapter(adapter, dependencies) : null;
 }
 
 /**
@@ -104,28 +153,4 @@ export function ownershipOfIds(ids: Iterable<string>): NativeSessionOwnership {
       forFamily(provider).has(normalizeNativeSessionId(provider, nativeSessionId)),
     forFamily,
   };
-}
-
-/**
- * Delete a provider's native session. The one entry point used by the cleanup
- * service and the consistency repair (the former `server/provider-delete.ts`
- * facade was removed in v0.6.0).
- */
-export async function deleteProviderSession(
-  record: ArchivedAgentRecord,
-  dependencies: AdapterDependencies = {},
-): Promise<"deleted" | "missing" | "unsupported"> {
-  const persistence = record.persistence ?? null;
-  if (!persistence) return "unsupported";
-  const adapter = getAdapter(record.provider);
-  if (!adapter || !adapter.capabilities.hardDelete) return "unsupported";
-  // 228-B / ASC-1 sweep: the adapter is the ONLY classifier of its provider's
-  // "not found" answer. A thrown error is a FAILURE and must propagate — never
-  // be re-typed from free error text here, because a post-delete residue
-  // cleanup failure could otherwise be turned into a final "missing" and
-  // delete the Paseo record while native residue is stranded.
-  return adapter.deleteNative(
-    { record, nativeSessionId: adapter.extractNativeSessionId(record) },
-    dependencies,
-  );
 }

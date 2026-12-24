@@ -19,6 +19,7 @@ import { appendFile, mkdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { sanitizeErrorForLog } from "../../shared/sanitize";
+import type { ReceiptStatus, RecordNotice, ResidueView } from "../cleanup/types";
 import { resolvePaseoHome } from "../storage";
 
 export type DeletionAuditSource =
@@ -45,6 +46,17 @@ export interface DeletionAuditEntry {
   workspaceId?: string | null;
   status: DeletionAuditStatus;
   error: string | null;
+  /**
+   * 229-5: optional ledger identity / attempt / engine verdict. Old lines keep
+   * loading without them; new engine receipts carry the full CAS identity so
+   * the append-only trail explains exactly which generation was settled.
+   */
+  recordId?: string;
+  generation?: number;
+  attemptId?: string;
+  verdict?: ReceiptStatus;
+  notice?: RecordNotice;
+  residues?: ResidueView[];
 }
 
 export interface AppendDeletionAuditOptions {

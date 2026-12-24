@@ -9,12 +9,25 @@ import { resolveCommand } from "../command-resolution";
 import { readEnvValue } from "../env";
 import { assertSafeId } from "../safe-id";
 import { unwrapNativeSessionId } from "./extract";
+import {
+  cleanUnknown,
+  invalidIdInspection,
+  invalidIdRefusal,
+  isBusySqliteError,
+  isPlainSessionId,
+  retryableUnknown,
+  textOf,
+  unknownFromError,
+} from "./lifecycle";
 import { openReadOnlySqlite } from "./sqlite";
 import type {
   AdapterDependencies,
-  NativeTarget,
+  LifecycleAdapter,
+  LifecycleNativeTarget,
+  NativeInspection,
   OpenCodeVersionProbe,
-  ProviderLifecycleAdapter,
+  PurgeReport,
+  ResidueView,
 } from "./types";
 import { errorMessage, isMissingSessionError, runProviderCommand } from "./util";
 
@@ -44,50 +57,43 @@ import { errorMessage, isMissingSessionError, runProviderCommand } from "./util"
  * Any surviving row, unverifiable DB or failed storage cleanup throws, keeping
  * the Paseo record and the residual cleanup queue retryable.
  */
-export const opencodeAdapter: ProviderLifecycleAdapter = {
+export const opencodeAdapter: LifecycleAdapter = {
   id: "opencode",
   matches: (provider) => provider === "opencode",
   capabilities: { hardDelete: true, detectEphemeral: false },
+  hardDelete: true,
   extractNativeSessionId(record: ArchivedAgentRecord): string | null {
     return unwrapNativeSessionId(record.persistence?.sessionId);
   },
-  async deleteNative(
-    target: NativeTarget,
+  async inspect(
+    target: LifecycleNativeTarget,
     dependencies: AdapterDependencies = {},
-  ): Promise<"deleted" | "missing" | "unsupported"> {
-    const record = target.record;
-    const persistence = record.persistence ?? null;
-    if (!persistence) return "unsupported";
-    const sessionId = assertSafeId(persistence.sessionId, "OpenCode session");
-    let cliOutcome: "deleted" | "missing" = "deleted";
+  ): Promise<NativeInspection> {
+    return inspectOpenCodeSession(target.nativeSessionId, dependencies);
+  },
+  async purge(
+    target: LifecycleNativeTarget,
+    dependencies: AdapterDependencies = {},
+  ): Promise<PurgeReport> {
+    const sessionId = target.nativeSessionId;
+    if (!isPlainSessionId(sessionId)) return invalidIdRefusal("OpenCode");
     try {
       const args = ["session", "delete", sessionId];
-      if (await openCodeSupportsStandalone(dependencies, record.cwd)) args.push("--standalone");
-      await runProviderCommand(dependencies, ["opencode"], "opencode", args, record.cwd);
+      if (await openCodeSupportsStandalone(dependencies, target.cwd)) args.push("--standalone");
+      await runProviderCommand(dependencies, ["opencode"], "opencode", args, target.cwd);
     } catch (error) {
       if (isMissingSessionError(error)) {
-        // The CLI says the session no longer exists. That is a CLAIM to verify,
-        // never permission to skip the DB proof or the residue cleanup below.
-        cliOutcome = "missing";
-      } else if (isCliSpawnMissing(error) && await openCodeDbAbsent(dependencies)) {
-        // The CLI may be uninstalled while its database was already removed:
-        // openCodeDbAbsent proves every candidate DB is absent AND the storage
-        // tree is empty, so there is nothing left to delete.
-        return "missing";
+        // A CLI "not found" answer is only a claim. Deletion may continue to
+        // the storage cleanup below; whether the session is clean is decided
+        // exclusively by a fresh read-only `inspect` in the engine.
       } else {
+        // Launch errors (including spawn ENOENT / TIMEOUT) and other failures
+        // are real failures; never re-type free error text into a verdict.
         throw error;
       }
     }
-    // CL-F6: independent read-only proof that the row is really gone from every
-    // existing candidate DB. A surviving row on either path, or an unverifiable
-    // DB, throws → provider_failed keeps the Paseo record; "missing" is never
-    // reported for a session that still exists.
-    await verifyOpenCodeSessionRowGone(dependencies, sessionId, cliOutcome);
-    // CL-F3: session-keyed storage residue the CLI never removes. Runs on the
-    // CLI-success AND the CLI-not-found retry path; a failure here keeps
-    // throwing so the record and its residual queue stay retryable.
-    await cleanupOpenCodeSessionStorage(dependencies, sessionId);
-    return cliOutcome;
+    const cleanup = await purgeOpenCodeStorage(sessionId, dependencies);
+    return cleanup.refused ? { refused: { reason: cleanup.refused } } : {};
   },
 };
 
@@ -143,12 +149,6 @@ async function openCodeSupportsStandalone(
   return probe.supportsStandalone(dependencies, cwd);
 }
 
-function isCliSpawnMissing(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ENOENT") return true;
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  return message.includes("enoent");
-}
 
 function isFileMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -219,89 +219,7 @@ export async function resolveOpenCodeDbCandidates(dependencies: AdapterDependenc
   return [...new Set(candidates)];
 }
 
-/**
- * A2-ASC-3: the database file alone is NOT proof of a clean uninstall —
- * OpenCode also persists session data under `storage/` (e.g.
- * `storage/session_diff/ses_*.json`). A "missing" verdict requires BOTH the
- * db to be absent AND the storage tree to be absent or provably free of any
- * file/symlink residue. Fail-closed: any residue, or any scan error other
- * than ENOENT/ENOTDIR, keeps the Paseo record and surfaces the launch error.
- * CL-F7: "the db" now means EVERY candidate DB (override + standard +
- * channel variants) under the env-resolved data root — never just the
- * hardcoded default path.
- */
-async function openCodeDbAbsent(dependencies: AdapterDependencies): Promise<boolean> {
-  let candidates: string[];
-  try {
-    candidates = await resolveOpenCodeDbCandidates(dependencies);
-  } catch {
-    return false; // cannot enumerate: fail closed
-  }
-  for (const dbPath of candidates) {
-    try {
-      await stat(dbPath);
-      return false;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") return false;
-    }
-  }
-  return openCodeStorageAbsent(path.join(resolveOpenCodeDataRoot(dependencies), "storage"));
-}
 
-/**
- * CL-F6: read-only proof that the session row is gone from EVERY existing
- * candidate DB. A still-present row means the upstream fail-open remove lied;
- * an unopenable/unqueryable DB (locked, corrupt, missing node:sqlite, schema
- * drift) means the deletion is UNVERIFIED. Both throw so the caller keeps the
- * Paseo record — never a false "deleted".
- */
-async function verifyOpenCodeSessionRowGone(
-  dependencies: AdapterDependencies,
-  sessionId: string,
-  cliOutcome: "deleted" | "missing" = "deleted",
-): Promise<void> {
-  const candidates = await resolveOpenCodeDbCandidates(dependencies);
-  for (const dbPath of candidates) {
-    try {
-      await stat(dbPath);
-    } catch (error) {
-      if (isFileMissing(error)) continue;
-      throw error;
-    }
-    let db: DatabaseSync;
-    try {
-      db = await openReadOnlySqlite(dbPath);
-    } catch (error) {
-      throw new Error(
-        `OpenCode session ${sessionId} deletion unverified: cannot open ${dbPath} read-only (${errorMessage(error, "unknown error")}); keeping the Paseo record (fail-closed)`,
-      );
-    }
-    try {
-      let rows: unknown[];
-      try {
-        rows = db.prepare("SELECT id FROM session WHERE id = ?").all(sessionId);
-      } catch (error) {
-        throw new Error(
-          `OpenCode session ${sessionId} deletion unverified: cannot query ${dbPath} (${errorMessage(error, "unknown error")}); keeping the Paseo record (fail-closed)`,
-        );
-      }
-      if (rows.length > 0) {
-        throw new Error(
-          cliOutcome === "missing"
-            ? `OpenCode CLI claimed the session was missing but session ${sessionId} is still present in ${dbPath}; refusing to report missing and keeping the Paseo record (fail-closed)`
-            : `OpenCode CLI reported success but session ${sessionId} is still present in ${dbPath} (upstream remove swallows errors); keeping the Paseo record`,
-        );
-      }
-    } finally {
-      try {
-        db.close();
-      } catch {
-        // Best-effort close; never mask the verification result.
-      }
-    }
-  }
-}
 
 /** Containment guard: every storage victim must stay inside the storage root. */
 function assertInsideStorageRoot(filePath: string, storageRoot: string): void {
@@ -346,102 +264,7 @@ async function removeStorageDirectoryIfExists(dirPath: string, storageRoot: stri
   }
 }
 
-/**
- * CL-F3: clean the session-keyed storage residue the CLI leaves behind:
- * `session_diff/<sid>.json`, `session/<layout>/<sid>.json` (legacy layouts),
- * `message/<sid>/` and the `part/<msgId>/` directories keyed by the message
- * ids enumerated READ-ONLY from `message/<sid>/` before it is removed.
- * Only entries clearly belonging to this session id are touched, every path
- * is contained in the storage root, and every deletion is disk-verified.
- */
-async function cleanupOpenCodeSessionStorage(
-  dependencies: AdapterDependencies,
-  sessionId: string,
-): Promise<void> {
-  const sid = assertSafeId(sessionId, "OpenCode session");
-  const storageRoot = path.join(resolveOpenCodeDataRoot(dependencies), "storage");
 
-  await removeStorageEntryIfExists(path.join(storageRoot, "session_diff", `${sid}.json`), storageRoot);
-
-  const sessionDir = path.join(storageRoot, "session");
-  let layoutDirs: Dirent[] = [];
-  try {
-    layoutDirs = await readdir(sessionDir, { withFileTypes: true });
-  } catch (error) {
-    if (!isFileMissing(error)) throw error;
-  }
-  for (const entry of layoutDirs) {
-    if (!entry.isDirectory()) continue; // never follow symlinked layout dirs
-    await removeStorageEntryIfExists(path.join(sessionDir, entry.name, `${sid}.json`), storageRoot);
-  }
-
-  const messageDir = path.join(storageRoot, "message", sid);
-  let messageEntries: Dirent[] | null = null;
-  try {
-    messageEntries = await readdir(messageDir, { withFileTypes: true });
-  } catch (error) {
-    if (!isFileMissing(error)) throw error;
-  }
-  if (messageEntries) {
-    const info = await lstat(messageDir);
-    if (info.isSymbolicLink()) {
-      throw new Error(`Refusing OpenCode storage cleanup: ${messageDir} is a symlink`);
-    }
-    // Read-only enumeration FIRST: part records are keyed by message id.
-    const msgIds: string[] = [];
-    for (const entry of messageEntries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-      const msgId = entry.name.slice(0, -".json".length);
-      try {
-        msgIds.push(assertSafeId(msgId, "OpenCode message"));
-      } catch {
-        // Malformed message file name: never build a delete path from it.
-      }
-    }
-    // 228-B / ASC-1: delete the message-keyed part directories FIRST and the
-    // `message/<sid>/` directory LAST. It is the only index that maps this
-    // session to its part ids: if any part deletion fails (lock, permission,
-    // refused symlink), the message directory survives so the next retry can
-    // enumerate the same ids again instead of stranding orphan part residue.
-    for (const msgId of msgIds) {
-      await removeStorageDirectoryIfExists(path.join(storageRoot, "part", msgId), storageRoot);
-    }
-    await removeStorageDirectoryIfExists(messageDir, storageRoot);
-  }
-}
-
-/**
- * Recursive emptiness probe for OpenCode's `storage/` tree. Absent
- * (ENOENT/ENOTDIR) or containing ONLY empty directories counts as absent;
- * any regular file, symlink or other non-directory entry is residue, and any
- * unexpected scan error fails closed (returns false). Symlinks are never
- * followed: a symlink entry itself is residue, which also avoids cycles.
- */
-async function openCodeStorageAbsent(storagePath: string): Promise<boolean> {
-  let storageStat: Stats;
-  try {
-    storageStat = await lstat(storagePath);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR";
-  }
-  // A file (or symlink) named `storage` is itself residue, not absence.
-  if (!storageStat.isDirectory()) return false;
-  let entries: Dirent[];
-  try {
-    entries = await readdir(storagePath, { withFileTypes: true });
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ENOTDIR";
-  }
-  for (const entry of entries) {
-    // Anything that is not a real directory (file, symlink, fifo, ...) is
-    // residue; empty directories recurse.
-    if (!entry.isDirectory()) return false;
-    if (!(await openCodeStorageAbsent(path.join(storagePath, entry.name)))) return false;
-  }
-  return true;
-}
 
 /** One `opencode --version` subprocess; `ok: false` when the CLI could not run. */
 async function probeOpenCodeVersion(
@@ -455,4 +278,427 @@ async function probeOpenCodeVersion(
   } catch {
     return { ok: false };
   }
+}
+
+// ── 229-5 lifecycle inspect/purge (dispatch 232-A, keeps 228-B protections) ──
+
+/**
+ * Read-only inspection of every OpenCode residue class for one session:
+ *   - every existing candidate DB (`OPENCODE_DB`, `opencode.db`, channel DBs)
+ *     queried read-only for `session.id = sid` (unopenable/unqueryable is
+ *     unknown; busy/locked is retryable, corrupt/schema drift is terminal);
+ *   - `storage/session_diff/<sid>.json`;
+ *   - `storage/session/<layout>/<sid>.json` for every real layout directory;
+ *   - `storage/message/<sid>/` and the `storage/part/<msgId>/` directories
+ *     enumerated read-only from that message index.
+ * No write connection, no inventory is persisted. A missing data root / empty
+ * wrong directory (no candidate DB and no storage) is terminal unknown.
+ */
+async function inspectOpenCodeSession(
+  sessionIdInput: unknown,
+  dependencies: AdapterDependencies,
+): Promise<NativeInspection> {
+  if (!isPlainSessionId(sessionIdInput)) {
+    return invalidIdInspection("OpenCode", "opencode.invalid_id", "sessionId");
+  }
+  const sessionId = sessionIdInput;
+  const dataLocs: ResidueView[] = [{ category: "opencode.data_root", location: "opencode data root" }];
+  let candidates: string[];
+  try {
+    candidates = await resolveOpenCodeDbCandidates(dependencies);
+  } catch (error) {
+    return unknownFromError("OpenCode 数据库候选枚举失败", error, dataLocs);
+  }
+
+  const blockers: ResidueView[] = [];
+  let anyDb = false;
+  for (const dbPath of candidates) {
+    try {
+      await lstat(dbPath);
+    } catch (error) {
+      if (isFileMissing(error)) continue;
+      return unknownFromError("OpenCode 候选数据库状态读取失败", error, dataLocs);
+    }
+    anyDb = true;
+    const dbLoc = `opencode data: ${path.basename(dbPath)}`;
+    let db: DatabaseSync;
+    try {
+      db = await openReadOnlySqlite(dbPath);
+    } catch (error) {
+      const loc: ResidueView[] = [{ category: "opencode.db", location: dbLoc }];
+      if (isBusySqliteError(error)) {
+        return retryableUnknown(`OpenCode 数据库暂被占用（可重试）: ${textOf(error)}`, loc);
+      }
+      return cleanUnknown(`OpenCode 数据库无法只读打开，无法核实会话行: ${textOf(error)}`, loc);
+    }
+    try {
+      let rows: unknown[];
+      try {
+        rows = db.prepare("SELECT id FROM session WHERE id = ?").all(sessionId);
+      } catch (error) {
+        const loc: ResidueView[] = [{ category: "opencode.db_schema", location: dbLoc }];
+        if (isBusySqliteError(error)) {
+          return retryableUnknown(`OpenCode 会话表查询暂被占用（可重试）: ${textOf(error)}`, loc);
+        }
+        return cleanUnknown(
+          `OpenCode 数据库无法只读查询 session.id（结构不认识或文件损坏）: ${textOf(error)}`,
+          loc,
+        );
+      }
+      if (rows.length > 0) {
+        blockers.push({ category: "opencode.db_row", location: `${dbLoc}: session(id)` });
+      }
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // Best-effort close; never mask the verification result.
+      }
+    }
+  }
+
+  const dataRoot = resolveOpenCodeDataRoot(dependencies);
+  const storageRoot = path.join(dataRoot, "storage");
+  const storageLoc: ResidueView = { category: "opencode.storage", location: "storage/" };
+  let storageInfo: Stats | null = null;
+  try {
+    storageInfo = await lstat(storageRoot);
+  } catch (error) {
+    if (!isFileMissing(error)) {
+      return unknownFromError("OpenCode storage 状态读取失败", error, [storageLoc]);
+    }
+  }
+  const storageExists = storageInfo !== null;
+  if (!anyDb && !storageExists) {
+    return cleanUnknown(
+      "OpenCode 数据根缺少候选数据库与 storage（目录缺失或不是 OpenCode 数据目录），无法核实清净",
+      dataLocs,
+    );
+  }
+  if (!storageInfo) return blockers.length > 0 ? { verdict: "present", residues: blockers } : { verdict: "clean" };
+  if (storageInfo.isSymbolicLink() || !storageInfo.isDirectory()) {
+    blockers.push({ category: "opencode.storage", location: "storage/（非常规目录，拒绝清理）" });
+    return { verdict: "present", residues: blockers };
+  }
+
+  // Structural parents: never follow symlinks or unexpected file shapes.
+  const parentStates = new Map<string, "dir" | "absent" | "anomaly">();
+  for (const name of ["session_diff", "session", "message", "part"] as const) {
+    const parent = path.join(storageRoot, name);
+    let info: Stats;
+    try {
+      info = await lstat(parent);
+    } catch (error) {
+      if (isFileMissing(error)) {
+        parentStates.set(name, "absent");
+        continue;
+      }
+      return unknownFromError(`OpenCode storage/${name} 状态读取失败`, error, [
+        { category: "opencode.storage_structure", location: `storage/${name}/` },
+      ]);
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      parentStates.set(name, "anomaly");
+      blockers.push({
+        category: "opencode.storage_structure",
+        location: `storage/${name}/（非常规目录，拒绝清理）`,
+      });
+    } else {
+      parentStates.set(name, "dir");
+    }
+  }
+
+  if (parentStates.get("session_diff") === "dir") {
+    const victim = path.join(storageRoot, "session_diff", `${sessionId}.json`);
+    let info: Stats | null = null;
+    try {
+      info = await lstat(victim);
+    } catch (error) {
+      if (!isFileMissing(error)) {
+        return unknownFromError("OpenCode session_diff 残留检查失败", error, [
+          { category: "opencode.session_diff", location: `storage/session_diff/${sessionId}.json` },
+        ]);
+      }
+    }
+    if (info) {
+      blockers.push({
+        category: "opencode.session_diff",
+        location: info.isSymbolicLink()
+          ? `storage/session_diff/${sessionId}.json（符号链接条目）`
+          : `storage/session_diff/${sessionId}.json`,
+      });
+    }
+  }
+
+  if (parentStates.get("session") === "dir") {
+    const sessionDir = path.join(storageRoot, "session");
+    let layouts: Dirent[];
+    try {
+      layouts = await readdir(sessionDir, { withFileTypes: true });
+    } catch (error) {
+      if (isFileMissing(error)) {
+        layouts = [];
+      } else {
+        return unknownFromError("OpenCode storage/session 枚举报错", error, [
+          { category: "opencode.session_layout", location: "storage/session/" },
+        ]);
+      }
+    }
+    for (const entry of layouts) {
+      if (!entry.isDirectory()) {
+        blockers.push({
+          category: "opencode.session_structure",
+          location: "storage/session/（含非常规布局条目，拒绝清理）",
+        });
+        continue;
+      }
+      const victim = path.join(sessionDir, entry.name, `${sessionId}.json`);
+      let info: Stats | null = null;
+      try {
+        info = await lstat(victim);
+      } catch (error) {
+        if (!isFileMissing(error)) {
+          return unknownFromError("OpenCode session 布局残留检查失败", error, [
+            {
+              category: "opencode.session_layout",
+              location: `storage/session/${entry.name}/${sessionId}.json`,
+            },
+          ]);
+        }
+      }
+      if (info) {
+        blockers.push({
+          category: "opencode.session_layout",
+          location: `storage/session/${entry.name}/${sessionId}.json`,
+        });
+      }
+    }
+  }
+
+  if (parentStates.get("message") === "dir") {
+    const messageDir = path.join(storageRoot, "message", sessionId);
+    let minfo: Stats | null = null;
+    try {
+      minfo = await lstat(messageDir);
+    } catch (error) {
+      if (!isFileMissing(error)) {
+        return unknownFromError("OpenCode message 索引状态读取失败", error, [
+          { category: "opencode.message_index", location: `storage/message/${sessionId}/` },
+        ]);
+      }
+    }
+    if (minfo) {
+      if (minfo.isSymbolicLink()) {
+        blockers.push({
+          category: "opencode.message_index",
+          location: `storage/message/${sessionId}/（符号链接，拒绝清理）`,
+        });
+      } else if (!minfo.isDirectory()) {
+        blockers.push({
+          category: "opencode.message_index",
+          location: `storage/message/${sessionId}/（非常规条目，拒绝清理）`,
+        });
+      } else {
+        blockers.push({
+          category: "opencode.message_index",
+          location: `storage/message/${sessionId}/`,
+        });
+        let entries: Dirent[];
+        try {
+          entries = await readdir(messageDir, { withFileTypes: true });
+        } catch (error) {
+          if (isFileMissing(error)) {
+            entries = [];
+          } else {
+            return unknownFromError("OpenCode message 索引枚举失败", error, [
+              { category: "opencode.message_index", location: `storage/message/${sessionId}/` },
+            ]);
+          }
+        }
+        const msgIds: string[] = [];
+        let anomaly = false;
+        for (const entry of entries) {
+          const msgId = entry.name.endsWith(".json") ? entry.name.slice(0, -".json".length) : "";
+          if (entry.isFile() && entry.name.endsWith(".json") && isPlainSessionId(msgId)) {
+            msgIds.push(msgId);
+          } else {
+            anomaly = true;
+          }
+        }
+        if (anomaly) {
+          blockers.push({
+            category: "opencode.message_entry",
+            location: `storage/message/${sessionId}/（无法归属的异常条目，拒绝清理）`,
+          });
+        }
+        if (parentStates.get("part") === "dir") {
+          for (const msgId of msgIds) {
+            const partDir = path.join(storageRoot, "part", msgId);
+            let pinfo: Stats | null = null;
+            try {
+              pinfo = await lstat(partDir);
+            } catch (error) {
+              if (!isFileMissing(error)) {
+                return unknownFromError("OpenCode part 残留检查失败", error, [
+                  { category: "opencode.part", location: `storage/part/${msgId}/` },
+                ]);
+              }
+            }
+            if (!pinfo) continue;
+            let location = `storage/part/${msgId}/`;
+            if (pinfo.isSymbolicLink()) location += "（符号链接，拒绝清理）";
+            else if (!pinfo.isDirectory()) location += "（非常规条目，拒绝清理）";
+            blockers.push({ category: "opencode.part", location });
+          }
+        }
+      }
+    }
+  }
+
+  return blockers.length > 0
+    ? { verdict: "present", residues: blockers }
+    : { verdict: "clean" };
+}
+
+/**
+ * Deletion half of the OpenCode lifecycle: removes ONLY storage residue that
+ * belongs to this session id, with `part/<msgId>/` directories first and the
+ * `message/<sid>/` index LAST (228-B). It never decides cleanliness; the
+ * caller re-runs the read-only `inspect`. Structural anomalies refuse before
+ * deleting anything (so the message index stays as the retry index).
+ */
+async function purgeOpenCodeStorage(
+  sessionId: string,
+  dependencies: AdapterDependencies,
+): Promise<{ refused?: string }> {
+  const storageRoot = path.join(resolveOpenCodeDataRoot(dependencies), "storage");
+  let storageInfo: Stats;
+  try {
+    storageInfo = await lstat(storageRoot);
+  } catch (error) {
+    if (isFileMissing(error)) return {};
+    throw error;
+  }
+  if (storageInfo.isSymbolicLink() || !storageInfo.isDirectory()) {
+    return { refused: "OpenCode storage 不是常规目录（符号链接/非常规条目），拒绝清理" };
+  }
+
+  const states = new Map<string, "dir" | "absent" | "anomaly">();
+  for (const name of ["session_diff", "session", "message", "part"] as const) {
+    const parent = path.join(storageRoot, name);
+    let info: Stats;
+    try {
+      info = await lstat(parent);
+    } catch (error) {
+      if (isFileMissing(error)) {
+        states.set(name, "absent");
+        continue;
+      }
+      throw error;
+    }
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      states.set(name, "anomaly");
+      return { refused: `OpenCode storage/${name} 不是常规目录（符号链接/非常规条目），拒绝清理` };
+    }
+    states.set(name, "dir");
+  }
+
+  // Preflight legacy layouts: every entry must be a real directory.
+  const layoutNames: string[] = [];
+  if (states.get("session") === "dir") {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(path.join(storageRoot, "session"), { withFileTypes: true });
+    } catch (error) {
+      if (isFileMissing(error)) {
+        entries = [];
+      } else {
+        throw error;
+      }
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        return {
+          refused: "OpenCode storage/session 含非常规布局条目（符号链接/非目录），拒绝清理",
+        };
+      }
+      layoutNames.push(entry.name);
+    }
+  }
+
+  // Preflight the message index and its part directories before any deletion.
+  let messagePlan: { messageDir: string; msgIds: string[] } | null = null;
+  if (states.get("message") === "dir") {
+    const messageDir = path.join(storageRoot, "message", sessionId);
+    let minfo: Stats | null = null;
+    try {
+      minfo = await lstat(messageDir);
+    } catch (error) {
+      if (!isFileMissing(error)) throw error;
+    }
+    if (minfo) {
+      if (minfo.isSymbolicLink() || !minfo.isDirectory()) {
+        return {
+          refused: `OpenCode storage/message/${sessionId} 是符号链接或非常规条目，拒绝清理`,
+        };
+      }
+      let entries: Dirent[];
+      try {
+        entries = await readdir(messageDir, { withFileTypes: true });
+      } catch (error) {
+        if (isFileMissing(error)) {
+          entries = [];
+        } else {
+          throw error;
+        }
+      }
+      const msgIds: string[] = [];
+      for (const entry of entries) {
+        const msgId = entry.name.endsWith(".json") ? entry.name.slice(0, -".json".length) : "";
+        if (!entry.isFile() || !entry.name.endsWith(".json") || !isPlainSessionId(msgId)) {
+          return {
+            refused: `OpenCode storage/message/${sessionId} 含无法归属的异常条目，拒绝清理`,
+          };
+        }
+        msgIds.push(msgId);
+      }
+      for (const msgId of msgIds) {
+        const partDir = path.join(storageRoot, "part", msgId);
+        let pinfo: Stats | null = null;
+        try {
+          pinfo = await lstat(partDir);
+        } catch (error) {
+          if (!isFileMissing(error)) throw error;
+        }
+        if (!pinfo) continue;
+        if (pinfo.isSymbolicLink() || !pinfo.isDirectory()) {
+          return {
+            refused: `OpenCode storage/part/${msgId} 是符号链接或非常规条目，拒绝清理`,
+          };
+        }
+      }
+      messagePlan = { messageDir, msgIds };
+    }
+  }
+
+  if (states.get("session_diff") === "dir") {
+    await removeStorageEntryIfExists(
+      path.join(storageRoot, "session_diff", `${sessionId}.json`),
+      storageRoot,
+    );
+  }
+  for (const layoutName of layoutNames) {
+    await removeStorageEntryIfExists(
+      path.join(storageRoot, "session", layoutName, `${sessionId}.json`),
+      storageRoot,
+    );
+  }
+  if (messagePlan) {
+    // 228-B / ASC-1: parts FIRST, the message index LAST.
+    for (const msgId of messagePlan.msgIds) {
+      await removeStorageDirectoryIfExists(path.join(storageRoot, "part", msgId), storageRoot);
+    }
+    await removeStorageDirectoryIfExists(messagePlan.messageDir, storageRoot);
+  }
+  return {};
 }

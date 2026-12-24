@@ -16,9 +16,11 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import { cleanupArchivedAgent, type ArchivedAgentRecord } from "./cleanup";
+import type { ArchivedAgentRecord } from "./cleanup";
 import { appendDeletionAuditEntry, defaultAuditLogPath, sanitizeAuditError } from "./audit/audit-log";
-import { createPendingNativeCleanupStore } from "./state/pending-native-cleanup-store";
+import { createResidualLedger } from "./cleanup/ledger";
+import { createRecordEngine } from "./cleanup/record-engine";
+import { cleanupResultFromReceipt } from "./service";
 import { createArchiveGuard } from "./safety/archive-guard";
 import { handleSanitized, redactDiagnosticFields } from "./rpc-sanitize";
 import { dshAdapter } from "./adapters/dsh";
@@ -130,11 +132,13 @@ describe("144-M ASC01–ASC03: shared redaction at every diagnostic funnel", () 
 });
 
 describe("144-M ASC04 + durable/persistent exits", () => {
-  test("ASC04: a parsed-but-invalid pending cleanup item warns without leaking its absolute cwd or credentials", async () => {
+  test("ASC04: a parsed-but-invalid legacy item is preserved as needs_attention; warning and persisted diagnostics never leak its cwd, credentials or e-mail", async () => {
     const home = await mkdtemp(path.join(tmpdir(), "asc-redaction-queue-"));
     try {
-      const storePath = createPendingNativeCleanupStore({ paseoHome: home }).filePath;
-      await mkdir(path.dirname(storePath), { recursive: true });
+      const dir = path.join(home, "plugin-data", "archived-session-cleanup");
+      const legacyPath = path.join(dir, "pending-native-cleanups.json");
+      const ledgerPath = path.join(dir, "residual-ledger.v2.json");
+      await mkdir(dir, { recursive: true });
       const invalidItem = {
         agentId: "broken-item",
         provider: "codex",
@@ -143,18 +147,22 @@ describe("144-M ASC04 + durable/persistent exits", () => {
         detectedAt: "2026-12-23T00:00:00.000Z",
         lastError: "spawn failed PGPASSWORD=zq9-leak-77 token=abc123secret contact sentinel.person@example.invalid",
       };
-      await writeFile(storePath, `${JSON.stringify({ version: 1, items: [invalidItem] })}\n`, "utf8");
+      await writeFile(legacyPath, `${JSON.stringify({ version: 1, items: [invalidItem] })}\n`, "utf8");
       const warn = vi.fn();
-      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn } });
-      await store.load();
+      const ledger = createResidualLedger({ filePath: ledgerPath, legacyFilePath: legacyPath, logger: { warn } });
+      await ledger.load();
       expect(warn).toHaveBeenCalled();
       const flat = warn.mock.calls.map((args) => args.map((a) => String(a)).join(" ")).join("\n");
-      expect(flat).toContain("Skipping invalid pending cleanup item");
+      expect(flat).toContain("needs_attention");
       expectNoLeak(flat, ["O'Brien", "My Project", "secret dir", "zq9-leak-77", "abc123secret", "sentinel.person@example.invalid"], "ASC04 warn");
-      expect(flat).toContain(PATH_PLACEHOLDER);
-      expect(flat).toContain("<REDACTED>");
-      expect(flat).toContain("<EMAIL>");
-      expect(store.list()).toEqual([]);
+      expect(flat).not.toContain(home);
+      const records = ledger.committed().records;
+      expect(records).toMatchObject([{ agentId: "broken-item", state: "needs_attention" }]);
+      const persistedError = records[0]!.lastError ?? "";
+      expect(persistedError).toContain("spawn failed");
+      expectNoLeak(persistedError, ["zq9-leak-77", "abc123secret", "sentinel.person@example.invalid"], "persisted lastError");
+      expect(persistedError).toContain("<REDACTED>");
+      expect(persistedError).toContain("<EMAIL>");
     } finally {
       await removeOwnTempDir(home);
     }
@@ -227,23 +235,40 @@ describe("144-M end-to-end: real exits keep the failure reason and never leak se
       archivedAt: "2026-12-23T00:00:00.000Z",
       persistence: { provider: "antigravity", sessionId: "11111111-2222-3333-4444-555555555555" },
     } as ArchivedAgentRecord;
-    const result = await cleanupArchivedAgent({
-      record: rec,
-      allRecords: [rec],
-      dependencies: {
-        deleteProviderSession: async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "asc-redaction-engine-"));
+    let receipt;
+    try {
+      const ledger = createResidualLedger({ filePath: path.join(dir, "residual-ledger.v2.json"), logger: { warn: () => {} } });
+      await ledger.load();
+      const adapter = {
+        id: "antigravity",
+        matches: (provider: string) => provider === "antigravity",
+        hardDelete: true,
+        inspect: async () => ({ verdict: "present" as const, residues: [{ category: "antigravity.summary_row", location: "conversation_summaries.db" }] }),
+        purge: async () => {
           throw new Error(raw);
         },
+      };
+      const engine = createRecordEngine({
+        ledger,
+        getAdapter: (provider) => (provider === "antigravity" ? (adapter as never) : null),
+        guardArchived: async () => ({ ok: true }),
         deletePaseoAgent: async () => {},
-      },
-    });
+      });
+      receipt = await engine.cleanupArchived(rec);
+    } finally {
+      await removeOwnTempDir(dir);
+    }
+    const result = cleanupResultFromReceipt(receipt, rec);
     expect(result.status).toBe("provider_failed");
-    const text = String(result.error);
+    expect(receipt.status).toBe("failed");
+    for (const text of [String(receipt.error), String(result.error)]) {
     expect(text).toContain("agy conversations clean failed");
     expect(text).toContain("EACCES: permission denied");
     expectNoLeak(text, ["O'Brien", "Brien", "My Project", "secret dir", "session.db", "zq9-leak-77"], "cleanup result.error");
     expect(text).toContain(PATH_PLACEHOLDER);
     expect(text).toContain("<REDACTED>");
+    }
   });
 
   test("E2E RPC exit: a thrown real RPC failure is redacted at the registration boundary while keeping its code and reason", async () => {

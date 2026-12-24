@@ -21,8 +21,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { antigravityAdapter } from "./antigravity";
-import type { NativeSessionOwnership, NativeTarget } from "./types";
+import { antigravityAdapter, deleteBrainOrphanBatch } from "./antigravity";
+import type { AdapterDependencies, NativeSessionOwnership } from "./types";
 
 let home: string;
 let root: string;
@@ -85,20 +85,6 @@ function scanContext() {
   };
 }
 
-function orphanTarget(id: string): NativeTarget {
-  return {
-    record: {
-      id: `ephemeral-${id}`,
-      provider: "antigravity",
-      cwd: home,
-      archivedAt: null,
-      persistence: { provider: "antigravity", sessionId: id },
-      metadata: { cleanupOrphanReason: "brain_orphan" },
-    },
-    nativeSessionId: id,
-  };
-}
-
 beforeEach(async () => {
   home = await mkdtemp(path.join(tmpdir(), "paseo-agy-brain-escape-"));
   root = path.join(home, "antigravity-cli");
@@ -108,6 +94,22 @@ beforeEach(async () => {
 afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
+
+/** 232 final: manual brain repair now goes exclusively through the dedicated guarded export. */
+async function repairBrain(
+  id: string,
+  dependencies: AdapterDependencies,
+): Promise<"deleted" | "missing" | "unsupported" | undefined> {
+  let captured: { status: "deleted" | "missing" | "failed"; error: string | null } | undefined;
+  await deleteBrainOrphanBatch([id], dependencies, {
+    onResult: (result) => {
+      captured = result;
+    },
+  });
+  if (!captured) throw new Error("brain repair produced no result");
+  if (captured.status === "failed") throw new Error(captured.error ?? "brain repair failed");
+  return captured.status;
+}
 
 describe("Dispatch 137-A S8: brain root symlink/junction must never escape the data root", () => {
   test("S8-U1: scan refuses a junction/symlink brain root pointing outside — no external orphan reported", async () => {
@@ -131,7 +133,7 @@ describe("Dispatch 137-A S8: brain root symlink/junction must never escape the d
     await linkBrain(external);
 
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(id), { home, env: { ANTIGRAVITY_HOME: root } }),
+      repairBrain(id, { home, env: { ANTIGRAVITY_HOME: root } }),
     ).rejects.toThrow(/escape guard/);
 
     // The external user data survives (the old code rm -rf'd it here).
@@ -150,7 +152,7 @@ describe("Dispatch 137-A S8: brain root symlink/junction must never escape the d
     expect(result.items.filter((item) => item.reason === "brain_orphan")).toHaveLength(0);
     expect(result.warnings.some((warning) => warning.includes("escape guard"))).toBe(true);
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(id), { home, env: { ANTIGRAVITY_HOME: root } }),
+      repairBrain(id, { home, env: { ANTIGRAVITY_HOME: root } }),
     ).rejects.toThrow(/escape guard/);
     await expect(stat(path.join(realBrain, id))).resolves.toBeDefined();
   });
@@ -164,7 +166,7 @@ describe("Dispatch 137-A S8: brain root symlink/junction must never escape the d
     const result = await antigravityAdapter.scanEphemeralOrphans!(scanContext());
     expect(result.items.some((item) => item.reason === "brain_orphan" && item.nativeSessionId === id)).toBe(true);
 
-    const outcome = await antigravityAdapter.deleteNative(orphanTarget(id), { home, env: { ANTIGRAVITY_HOME: root } });
+    const outcome = await repairBrain(id, { home, env: { ANTIGRAVITY_HOME: root } });
     expect(outcome).toBe("deleted");
     await expect(stat(orphanDir)).rejects.toThrow();
   });

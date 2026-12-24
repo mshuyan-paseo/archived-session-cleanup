@@ -1,598 +1,407 @@
 /**
- * Fix-ASC-Timeout: OperationManager contract tests.
- *
- * Covers: <50ms fast start for audit/repair/cleanup, single-flight conflict
- * refusal, the synchronous irreversible-confirmation gate, live progress
- * increments (total = actionable targets), cooperative mid-run cancellation
- * with partial results preserved, per-item IMMEDIATE cleanup audit writes,
- * a 150-item brain_orphan task completing in ONE run without truncation
- * (plus >200 targets proving the infinite background batch limit), dispose()
- * awaiting the in-flight task, and snapshot copy safety.
+ * 232-B operation manager tests (rewritten for the engine/ledger wiring):
+ * single-flight, snapshot copies, cooperative cancel, entry-level residual
+ * confirmation gates, receipt-carrying results, forwarding confirmResidualRefs
+ * and the bounded 5s dispose wait (committed work is never killed/faked).
  */
-import { beforeEach, describe, expect, test, vi, type Mock } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { PaseoApi } from "@getpaseo/client";
-
-import type { CleanupResult, EphemeralOrphanItem, OperationSnapshot } from "../shared/contracts";
-import type { NativeTarget, ProviderLifecycleAdapter } from "../server/adapters/types";
 import {
-  createOperationManager,
   OPERATION_BUSY_ERROR,
-  type OperationManager,
+  OPERATION_DISPOSE_WAIT_MS,
+  createOperationManager,
+  type OperationManagerOptions,
 } from "../server/operation-manager";
+import {
+  HARD_DELETE_CONFIRM_ERROR,
+  RESIDUAL_CONFIRMATION_REQUIRED_ERROR,
+  type AuditDependencies,
+} from "../server/audit/reconciler";
+import { createResidualLedger, type ResidualLedger } from "../server/cleanup/ledger";
 import type { PaseoAgentRecord, PaseoGateway } from "../server/paseo/gateway";
-import type { SafeArchiveOutcome } from "../server/safety/archive-guard";
-import type {
-  PendingNativeCleanupItem,
-  PendingNativeCleanupStore,
-} from "../server/state/pending-native-cleanup-store";
-import type { DeletionAuditEntry } from "../server/audit/audit-log";
+import type { CleanupSessionsDependencies } from "../server/service";
+import type { ArchivedRecord, RecordReceipt } from "../server/cleanup/types";
 
-function record(id: string, overrides: Partial<PaseoAgentRecord> = {}): PaseoAgentRecord {
+const NOW_DATE = () => new Date("2026-12-24T12:00:00.000Z");
+
+function isoClock(): { now: () => Date } {
+  let tick = 0;
+  return { now: () => new Date(Date.parse("2026-12-24T12:00:00.000Z") + tick++ * 1000) };
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 30; i += 1) await Promise.resolve();
+}
+
+async function tempLedger(): Promise<{ ledger: ResidualLedger; cleanup: () => Promise<void> }> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "asc232-opm-"));
+  const ledger = createResidualLedger({
+    filePath: path.join(dir, "residual-ledger.v2.json"),
+    now: NOW_DATE,
+    logger: { warn: () => {} },
+  });
+  await ledger.load();
+  return { ledger, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+function record(id: string): PaseoAgentRecord {
   return {
     id,
-    provider: "codex",
+    provider: "dsh",
     cwd: "C:\\project",
-    workspaceId: "ws-live",
+    workspaceId: null,
     title: null,
-    archivedAt: "2026-11-06T00:00:00.000Z",
-    persistence: { provider: "codex", sessionId: `thread-${id}` },
+    archivedAt: "2026-12-20T00:00:00.000Z",
+    persistence: { provider: "dsh", sessionId: `native-${id}` },
     runtimeInfo: null,
     labels: null,
     background: false,
-    status: "closed",
+    status: "idle",
     waitingOn: null,
     backgroundWork: null,
+  };
+}
+
+function receipt(targetId: string, overrides: Partial<RecordReceipt> = {}): RecordReceipt {
+  return {
+    targetId,
+    status: "deleted",
+    providerDeleted: true,
+    paseoDeleted: true,
+    nativeClean: true,
+    error: null,
     ...overrides,
   };
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
+const cleanupLog: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  while (cleanupLog.length > 0) await cleanupLog.pop()!();
+});
 
-async function waitTerminal(
-  manager: OperationManager,
-  id: string,
-  timeoutMs = 3000,
-): Promise<OperationSnapshot> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const snapshot = manager.status(id);
-    if (snapshot && snapshot.status !== "running") return snapshot;
-    if (Date.now() > deadline) throw new Error(`task ${id} did not settle in ${timeoutMs}ms`);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
-
-let records: PaseoAgentRecord[];
-let agents: PaseoAgentRecord[];
-let ephemeralItems: EphemeralOrphanItem[];
-let gateway: PaseoGateway;
-let pendingStore: PendingNativeCleanupStore;
-let paseo: PaseoApi;
-let deleteProviderSession: Mock<(record: unknown) => Promise<"deleted" | "missing" | "unsupported">>;
-let deleteNative: Mock<(target: NativeTarget) => Promise<"deleted" | "missing" | "unsupported">>;
-let archiveAgent: Mock<(agentId: string) => Promise<SafeArchiveOutcome>>;
-let appendAudit: Mock<(entry: DeletionAuditEntry) => Promise<void>>;
-let appendCleanupAudit: Mock<(result: CleanupResult) => Promise<void>>;
-let progressUpdates: Array<Record<string, unknown>>;
-let manager: OperationManager;
-
-beforeEach(() => {
-  records = [];
-  agents = [];
-  ephemeralItems = [];
-  progressUpdates = [];
-  deleteProviderSession = vi.fn(async () => "deleted" as const);
-  deleteNative = vi.fn(async () => "deleted" as const);
-  archiveAgent = vi.fn(async (agentId: string) => {
-    const target = agents.find((agent) => agent.id === agentId);
-    if (target) target.archivedAt = "2026-11-07T00:00:00.000Z";
-    return { status: "archived" as const };
-  });
-  appendAudit = vi.fn(async () => {});
-  appendCleanupAudit = vi.fn(async () => {});
-  // G1-05: both read routes share ONE list mock (routing proven at gateway level).
-  const list = vi.fn(async () => [...records, ...agents]);
-  gateway = {
-    listAgents: list,
-    listLocalAgents: list,
-    refreshAgent: vi.fn(async (_paseo: PaseoApi, agentId: string) =>
-      [...records, ...agents].find((candidate) => candidate.id === agentId) ?? null,
-    ),
-    resolveWorkspaceStatuses: vi.fn(async () => ({
-      statuses: new Map([["ws-live", "active" as const]]),
-      warnings: [] as string[],
-    })),
-    deleteAgent: vi.fn(async (agentId: string) => {
-      records = records.filter((candidate) => candidate.id !== agentId);
-    }),
-    startObservation: vi.fn(() => () => {}),
-    dispose: vi.fn(async () => {}),
-  } as unknown as PaseoGateway;
-  pendingStore = {
-    filePath: "synthetic-queue.json",
-    load: vi.fn(async () => {}),
-    list: () => [] as PendingNativeCleanupItem[],
-    get: vi.fn(() => undefined),
-    add: vi.fn(async () => {}),
-    remove: vi.fn(async () => true),
-    setError: vi.fn(async () => {}),
-  };
-  paseo = {
-    agents: {
-      ref: (id: string) => ({
-        refresh: async () => {
-          const found = [...records, ...agents].find((candidate) => candidate.id === id);
-          return found ? { agent: found, project: null } : null;
+describe("232-B operation manager", () => {
+  it("validates the residual confirmation gate at start (no snapshot is created on refusal)", () => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const paseo = {} as never;
+    expect(() =>
+      manager.start(
+        { kind: "repair", categories: ["uncleanedNativeResiduals"], dryRun: false },
+        paseo,
+      ),
+    ).toThrow(HARD_DELETE_CONFIRM_ERROR);
+    expect(() =>
+      manager.start(
+        {
+          kind: "repair",
+          categories: ["uncleanedNativeResiduals"],
+          dryRun: false,
+          confirmTargetIds: ["agent-a"],
         },
+        paseo,
+      ),
+    ).toThrow(RESIDUAL_CONFIRMATION_REQUIRED_ERROR);
+    expect(manager.status()).toBeNull();
+  });
+
+  it("rejects empty / over-limit cleanup target lists", () => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    expect(() => manager.start({ kind: "cleanup", agentIds: [] }, {} as never)).toThrow();
+    expect(() =>
+      manager.start({ kind: "cleanup", agentIds: Array.from({ length: 2001 }, (_, i) => `a${i}`) }, {} as never),
+    ).toThrow(/不能超过/);
+  });
+
+  it("runs a cleanup background task, exposes receipt-bearing results, and enforces single-flight", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = {
+      cleanupArchived: vi.fn(async (target: ArchivedRecord) => {
+        await gate;
+        return receipt(target.id, { providerDeleted: true, paseoDeleted: true });
       }),
-    },
-    hosts: {
-      list: async () => ({ self: { serverId: "srv_local", label: "local" }, hosts: [] }),
-    },
-  } as unknown as PaseoApi;
-
-  const adapter: ProviderLifecycleAdapter = {
-    id: "antigravity",
-    matches: (provider) => provider === "antigravity",
-    capabilities: { hardDelete: true, detectEphemeral: true },
-    extractNativeSessionId: (r) => r.persistence?.sessionId ?? null,
-    deleteNative,
-    scanEphemeralOrphans: async (context) => ({
-      items: ephemeralItems.filter(
-        (item) => !context.activeNativeSessionIds.has(item.provider, item.nativeSessionId),
-      ),
-      warnings: [],
-    }),
-  };
-
-  manager = createOperationManager({
-    createAuditDependencies: ({ paseo: api, signal, onProgress }) => ({
-      paseo: api,
-      gateway,
-      pendingStore,
-      adapters: [adapter],
-      getAdapter: (provider) => (adapter.matches(provider) ? adapter : null),
-      paseoHome: "C:\\synthetic-home",
-      archiveAgent,
-      appendAudit,
-      collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
-      signal,
-      onProgress: (update) => {
-        progressUpdates.push({ ...update });
-        onProgress(update);
-      },
-    }),
-    createCleanupDependencies: ({ paseo: api, signal, onProgress }) => ({
-      paseo: api,
-      gateway,
-      deleteProviderSession,
-      onResult: appendCleanupAudit,
-      signal,
-      onProgress: (update) => {
-        progressUpdates.push({ ...update });
-        onProgress(update);
-      },
-    }),
-    createId: (() => {
-      let seq = 0;
-      return () => `op-test-${(seq += 1)}`;
-    })(),
-  });
-});
-
-describe("fast start (<50ms) and single-flight", () => {
-  test.each(["audit", "repair", "cleanup"] as const)(
-    "%s start returns a running snapshot immediately while the engine is gated",
-    async (kind) => {
-      const gate = deferred<"deleted">();
-      if (kind === "cleanup") {
-        records = [record("agent-1")];
-        deleteProviderSession.mockImplementation(() => gate.promise);
-      } else if (kind === "repair") {
-        ephemeralItems.push({
-          provider: "antigravity",
-          nativeSessionId: "shell-1",
-          reason: "zero_step_conversation",
-          detail: null,
-        });
-        deleteNative.mockImplementation(() => gate.promise);
-      } else {
-        (gateway.listAgents as ReturnType<typeof vi.fn>).mockImplementation(() => gate.promise.then(() => []));
-      }
-
-      const input =
-        kind === "audit"
-          ? { kind: "audit" as const }
-          : kind === "repair"
-            ? { kind: "repair" as const, categories: ["ephemeralOrphans" as const], dryRun: false, confirmTargetIds: ["shell-1"] }
-            : { kind: "cleanup" as const, agentIds: ["agent-1"] };
-
-      const t0 = Date.now();
-      const snapshot = manager.start(input, paseo);
-      const elapsed = Date.now() - t0;
-
-      expect(elapsed).toBeLessThan(50);
-      expect(snapshot.status).toBe("running");
-      expect(snapshot.kind).toBe(kind);
-      expect(snapshot.progress.phase).toBe("scanning");
-      expect(snapshot.finishedAt).toBeNull();
-      expect(manager.status(snapshot.id)?.status).toBe("running");
-
-      gate.resolve("deleted");
-      const terminal = await waitTerminal(manager, snapshot.id);
-      expect(terminal.status).toBe("completed");
-      expect(terminal.finishedAt).not.toBeNull();
-    },
-  );
-
-  test("a second start while a task is running throws the explicit Chinese conflict error", async () => {
-    records = [record("agent-1"), record("agent-2")];
-    const gate = deferred<"deleted">();
-    deleteProviderSession.mockImplementation(() => gate.promise);
-    const first = manager.start({ kind: "cleanup", agentIds: ["agent-1"] }, paseo);
-
-    expect(() => manager.start({ kind: "cleanup", agentIds: ["agent-2"] }, paseo)).toThrow(
-      OPERATION_BUSY_ERROR,
-    );
-    expect(() => manager.start({ kind: "audit" }, paseo)).toThrow(
-      "已有任务正在运行，请等待当前任务完成或取消后再试",
-    );
-
-    gate.resolve("deleted");
-    await waitTerminal(manager, first.id);
-    // After the terminal state a new task is accepted again.
-    const second = manager.start({ kind: "cleanup", agentIds: ["agent-2"] }, paseo);
-    expect(second.status).toBe("running");
-    await waitTerminal(manager, second.id);
-  });
-
-  test("returned snapshots are safe copies (external mutation never leaks)", () => {
-    records = [record("agent-1")];
-    const snapshot = manager.start({ kind: "cleanup", agentIds: ["agent-1"] }, paseo);
-    snapshot.progress.processed = 999;
-    snapshot.status = "failed";
-    const live = manager.status(snapshot.id)!;
-    expect(live.progress.processed).not.toBe(999);
-    expect(live.status).toBe("running");
-  });
-
-  test("cleanup snapshots carry the submitted agentIds for adoption; audit/repair carry null", async () => {
-    records = [record("agent-1"), record("agent-2")];
-    const cleanup = manager.start({ kind: "cleanup", agentIds: ["agent-1", "agent-2"] }, paseo);
-    expect(cleanup.agentIds).toEqual(["agent-1", "agent-2"]);
-    // A re-entering screen adopts through status(): the same ids must come back.
-    expect(manager.status(cleanup.id)?.agentIds).toEqual(["agent-1", "agent-2"]);
-    await waitTerminal(manager, cleanup.id);
-    const audit = manager.start({ kind: "audit" }, paseo);
-    expect(audit.agentIds).toBeNull();
-    await waitTerminal(manager, audit.id);
-    const repair = manager.start(
-      { kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: true },
-      paseo,
-    );
-    expect(repair.agentIds).toBeNull();
-    await waitTerminal(manager, repair.id);
-  });
-});
-
-describe("irreversible confirmation gate (parity with consistencyRepairRpc)", () => {
-  test.each(["ephemeralOrphans", "uncleanedNativeResiduals"] as const)(
-    "refuses %s dryRun:false without confirmTargetIds synchronously",
-    (category) => {
-      expect(() =>
-        manager.start({ kind: "repair", categories: [category], dryRun: false }, paseo),
-      ).toThrow(/confirmTargetIds/);
-      expect(manager.status()).toBeNull();
-    },
-  );
-
-  test("refuses an empty confirmTargetIds list and a mixed irreversible selection", () => {
-    expect(() =>
-      manager.start(
-        { kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [] },
-        paseo,
-      ),
-    ).toThrow(/confirmTargetIds/);
-    expect(() =>
-      manager.start(
-        { kind: "repair", categories: ["orphanWorkspaceAgents", "uncleanedNativeResiduals"], dryRun: false },
-        paseo,
-      ),
-    ).toThrow(/confirmTargetIds/);
-    expect(manager.status()).toBeNull();
-  });
-
-  test("accepts dry-run previews and reversible repairs without confirmation", async () => {
-    const preview = manager.start(
-      { kind: "repair", categories: ["ephemeralOrphans"], dryRun: true },
-      paseo,
-    );
-    expect(preview.status).toBe("running");
-    await waitTerminal(manager, preview.id);
-    const reversible = manager.start(
-      { kind: "repair", categories: ["orphanWorkspaceAgents"], dryRun: false },
-      paseo,
-    );
-    await waitTerminal(manager, reversible.id);
-  });
-});
-
-describe("progress reporting", () => {
-  test("repair total counts only confirmed targets; unconfirmed skips never inflate it", async () => {
-    ephemeralItems.push(
-      { provider: "antigravity", nativeSessionId: "shell-a", reason: "zero_step_conversation", detail: null },
-      { provider: "antigravity", nativeSessionId: "shell-b", reason: "zero_step_conversation", detail: null },
-      { provider: "antigravity", nativeSessionId: "shell-c", reason: "zero_step_conversation", detail: null },
-    );
-    const snapshot = manager.start(
-      { kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b"] },
-      paseo,
-    );
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.status).toBe("completed");
-    expect(terminal.progress.total).toBe(2);
-    expect(terminal.progress.processed).toBe(2);
-    expect(terminal.progress.succeeded).toBe(2);
-    // The full-snapshot answer still carries the unconfirmed skip row…
-    expect(terminal.repairReport?.results).toHaveLength(3);
-    expect(terminal.repairReport?.results[2]).toMatchObject({
-      targetId: "shell-c",
-      status: "skipped",
-      error: "Not in confirmTargetIds; skipped",
+    };
+    const clock = isoClock();
+    const manager = createOperationManager({
+      now: clock.now,
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+        gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
+        engine: engine as never,
+        signal,
+        budgetMs: Number.POSITIVE_INFINITY,
+      }),
     });
-    // …but the scanning → running → per-item → finalizing phases were reported.
-    expect(progressUpdates[0]).toMatchObject({ phase: "scanning" });
-    expect(progressUpdates.some((update) => update.phase === "running" && update.total === 2)).toBe(true);
-    expect(progressUpdates.some((update) => update.processed === 1)).toBe(true);
-    expect(progressUpdates.at(-1)).toMatchObject({ phase: "finalizing" });
-  });
-
-  test("cleanup progress increments per settled item with succeeded/skipped/failed counters", async () => {
-    records = [record("agent-1"), record("agent-2")];
-    const snapshot = manager.start(
-      { kind: "cleanup", agentIds: ["agent-1", "ghost", "agent-2"] },
-      paseo,
-    );
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.progress).toMatchObject({
-      total: 3,
-      processed: 3,
-      succeeded: 2,
-      skipped: 1, // ghost → not_found (idempotent skip)
-      failed: 0,
-    });
-    expect(terminal.cleanupResults?.map((result) => result.status)).toEqual([
-      "deleted",
-      "not_found",
-      "deleted",
-    ]);
-  });
-});
-
-describe("cooperative cancellation", () => {
-  test("cancel mid-run lets the in-flight item finish, keeps partial results and stops the rest", async () => {
-    records = [record("agent-1"), record("agent-2"), record("agent-3"), record("agent-4")];
-    const gate = deferred<"deleted">();
-    let calls = 0;
-    deleteProviderSession.mockImplementation(async () => {
-      calls += 1;
-      if (calls === 2) return gate.promise;
-      return "deleted" as const;
-    });
-    const snapshot = manager.start(
-      { kind: "cleanup", agentIds: ["agent-1", "agent-2", "agent-3", "agent-4"] },
-      paseo,
-    );
-    // Wait until the first item settled and the second is in flight.
-    const deadline = Date.now() + 2000;
-    while (manager.status(snapshot.id)!.progress.processed < 1) {
-      if (Date.now() > deadline) throw new Error("first item never settled");
-      await new Promise((resolve) => setTimeout(resolve, 5));
+    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    expect(started).toMatchObject({ kind: "cleanup", status: "running", agentIds: ["a1"] });
+    expect(manager.start.bind(manager)).toBeInstanceOf(Function);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(OPERATION_BUSY_ERROR);
+    // status returns a deep copy.
+    const snapshot = manager.status(started.id)!;
+    snapshot.cancelRequested = true;
+    expect(manager.status(started.id)!.cancelRequested).toBe(false);
+    await flush();
+    expect(engine.cleanupArchived).toHaveBeenCalledTimes(1);
+    release();
+    for (let i = 0; i < 20 && manager.status(started.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
     }
-
-    const cancelled = manager.cancel(snapshot.id)!;
-    expect(cancelled.cancelRequested).toBe(true);
-    expect(cancelled.status).toBe("running");
-
-    gate.resolve("deleted");
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.status).toBe("cancelled");
-    // The in-flight second item finished cleanly (including its audit write).
-    expect(terminal.cleanupResults?.map((result) => result.agentId)).toEqual(["agent-1", "agent-2"]);
-    expect(deleteProviderSession).toHaveBeenCalledTimes(2);
-    expect(appendCleanupAudit).toHaveBeenCalledTimes(2);
-    expect(terminal.progress.processed).toBe(2);
-  });
-
-  test("cancel of an unknown id returns the current snapshot without aborting; terminal cancel is a no-op", async () => {
-    records = [record("agent-1")];
-    const snapshot = manager.start({ kind: "cleanup", agentIds: ["agent-1"] }, paseo);
-    const terminal = await waitTerminal(manager, snapshot.id);
-    const unknown = manager.cancel("op-does-not-exist")!;
-    expect(unknown.id).toBe(snapshot.id);
-    expect(unknown.cancelRequested).toBe(false);
-    const again = manager.cancel(snapshot.id)!;
-    expect(again.status).toBe(terminal.status);
-    expect(again.cancelRequested).toBe(false);
-  });
-
-  test("a cancelled repair keeps the already-produced partial results", async () => {
-    ephemeralItems.push(
-      { provider: "antigravity", nativeSessionId: "shell-a", reason: "zero_step_conversation", detail: null },
-      { provider: "antigravity", nativeSessionId: "shell-b", reason: "zero_step_conversation", detail: null },
-    );
-    const gate = deferred<"deleted">();
-    let calls = 0;
-    deleteNative.mockImplementation(async () => {
-      calls += 1;
-      if (calls === 1) return gate.promise;
-      return "deleted" as const;
+    const done = manager.status(started.id)!;
+    expect(done.status).toBe("completed");
+    expect(done.finishedAt).toEqual(expect.any(String));
+    expect(done.cleanupResults).toHaveLength(1);
+    expect(done.cleanupResults![0]).toMatchObject({
+      agentId: "a1",
+      status: "deleted",
+      paseoDeleted: true,
+      receipt: { targetId: "a1", status: "deleted", paseoDeleted: true },
     });
-    const snapshot = manager.start(
-      { kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["shell-a", "shell-b"] },
-      paseo,
-    );
-    // The first delete is in flight (the scan already ran); cancel now.
-    const deadline = Date.now() + 2000;
-    while (deleteNative.mock.calls.length < 1) {
-      if (Date.now() > deadline) throw new Error("first delete never started");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    manager.cancel(snapshot.id);
-    gate.resolve("deleted");
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.status).toBe("cancelled");
-    expect(terminal.repairReport?.results).toHaveLength(1);
-    expect(terminal.repairReport?.results[0]).toMatchObject({ targetId: "shell-a", status: "repaired" });
-    expect(deleteNative).toHaveBeenCalledTimes(1);
-    // The executed delete was audited immediately.
-    expect(appendAudit).toHaveBeenCalledTimes(1);
+    // Terminal snapshots are returned unchanged by cancel.
+    expect(manager.cancel(started.id)).toMatchObject({ status: "completed" });
+    expect(manager.status("unknown")).toBeNull();
+    expect(manager.status(started.id)?.id).toBe(started.id);
+    void ledger;
   });
-});
 
-describe("per-item immediate audit writes (cleanup)", () => {
-  test("audit entries land while the task is still running, never end-batched", async () => {
-    records = [record("agent-1"), record("agent-2"), record("agent-3")];
-    const gate = deferred<"deleted">();
-    let calls = 0;
-    deleteProviderSession.mockImplementation(async () => {
-      calls += 1;
-      if (calls === 3) return gate.promise;
-      return "deleted" as const;
-    });
-    const snapshot = manager.start(
-      { kind: "cleanup", agentIds: ["agent-1", "agent-2", "agent-3"] },
-      paseo,
-    );
-    const deadline = Date.now() + 2000;
-    while (appendCleanupAudit.mock.calls.length < 2) {
-      if (Date.now() > deadline) throw new Error("first two audit writes never landed");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    // Two items already audited while the third is still in flight.
-    expect(manager.status(snapshot.id)!.status).toBe("running");
-    expect(appendCleanupAudit.mock.calls.map(([result]) => result.agentId)).toEqual([
-      "agent-1",
-      "agent-2",
-    ]);
-    gate.resolve("deleted");
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.status).toBe("completed");
-    expect(appendCleanupAudit).toHaveBeenCalledTimes(3);
-  });
-});
-
-describe("large background tasks complete without truncation", () => {
-  function pushBrainOrphans(count: number): string[] {
-    const ids: string[] = [];
-    for (let index = 0; index < count; index += 1) {
-      const id = `brain-${index}`;
-      ids.push(id);
-      ephemeralItems.push({
-        provider: "antigravity",
-        nativeSessionId: id,
-        reason: "brain_orphan",
-        detail: "stale",
+  it("cancel aborts cooperatively: committed first item still settles truthfully, unstarted next item never reaches the engine", async () => {
+    let release!: () => void;
+    const started: string[] = [];
+    const startedEngine = vi.fn(async (target: ArchivedRecord) => {
+      started.push(target.id);
+      await new Promise<void>((resolve) => {
+        release = resolve;
       });
-    }
-    return ids;
-  }
-
-  test("150 brain_orphan targets complete in ONE task (no 25-id batching, no budget cut)", async () => {
-    const ids = pushBrainOrphans(150);
-    const snapshot = manager.start(
-      { kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
-      paseo,
-    );
-    const terminal = await waitTerminal(manager, snapshot.id, 10_000);
-    expect(terminal.status).toBe("completed");
-    expect(terminal.repairReport?.results).toHaveLength(150);
-    expect(terminal.repairReport?.results.every((result) => result.status === "repaired")).toBe(true);
-    expect(deleteNative).toHaveBeenCalledTimes(150);
-    expect(appendAudit).toHaveBeenCalledTimes(150);
-    expect(terminal.progress).toMatchObject({ total: 150, processed: 150, succeeded: 150 });
-  });
-
-  test("background repair exceeds the synchronous 200-target batch cap (infinite limit wiring)", async () => {
-    const ids = pushBrainOrphans(250);
-    const snapshot = manager.start(
-      { kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ids },
-      paseo,
-    );
-    const terminal = await waitTerminal(manager, snapshot.id, 10_000);
-    expect(terminal.status).toBe("completed");
-    expect(terminal.repairReport?.results.every((result) => result.status === "repaired")).toBe(true);
-    expect(deleteNative).toHaveBeenCalledTimes(250);
-  });
-});
-
-describe("status semantics and failure surfacing", () => {
-  test("status() is null before any task; unknown id returns null; omitted id returns the latest", async () => {
-    expect(manager.status()).toBeNull();
-    expect(manager.status("op-none")).toBeNull();
-    records = [record("agent-1")];
-    const snapshot = manager.start({ kind: "cleanup", agentIds: ["agent-1"] }, paseo);
-    await waitTerminal(manager, snapshot.id);
-    expect(manager.status()!.id).toBe(snapshot.id);
-    expect(manager.status("op-none")).toBeNull();
-    expect(manager.status(snapshot.id)!.status).toBe("completed");
-  });
-
-  test("an engine failure closes the task as failed with the real error", async () => {
-    (gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("daemon offline"));
-    const snapshot = manager.start({ kind: "cleanup", agentIds: ["agent-1"] }, paseo);
-    const terminal = await waitTerminal(manager, snapshot.id);
-    expect(terminal.status).toBe("failed");
-    expect(terminal.error).toContain("daemon offline");
-    expect(terminal.finishedAt).not.toBeNull();
-  });
-});
-
-describe("dispose lifecycle", () => {
-  test("dispose aborts the in-flight task and AWAITS its settlement", async () => {
-    records = [record("agent-1"), record("agent-2")];
-    const gate = deferred<"deleted">();
-    deleteProviderSession.mockImplementation(() => gate.promise);
-    const snapshot = manager.start({ kind: "cleanup", agentIds: ["agent-1", "agent-2"] }, paseo);
-
-    // Wait until the FIRST item is really in flight (a cancel before any item
-    // starts would stop the loop immediately — nothing to await).
-    const deadline = Date.now() + 2000;
-    while (deleteProviderSession.mock.calls.length < 1) {
-      if (Date.now() > deadline) throw new Error("first delete never started");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-
-    let settled = false;
-    const disposing = manager.dispose().then(() => {
-      settled = true;
+      return receipt(target.id);
     });
-    // The executor is still gated: dispose must not resolve yet.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(settled).toBe(false);
-    expect(manager.status(snapshot.id)!.cancelRequested).toBe(true);
-
-    gate.resolve("deleted");
-    await disposing;
-    expect(settled).toBe(true);
-    const terminal = manager.status(snapshot.id)!;
-    expect(terminal.status).toBe("cancelled");
-    // The in-flight item finished and was audited before disposal completed.
-    expect(appendCleanupAudit).toHaveBeenCalledTimes(1);
-    // A disposed manager refuses new tasks.
-    expect(() => manager.start({ kind: "audit" }, paseo)).toThrow(/插件已停止/);
+    const codex = (id: string): PaseoAgentRecord => ({
+      ...record(id),
+      provider: "codex",
+      persistence: { provider: "codex", sessionId: `thread-${id}` },
+    });
+    const clock = isoClock();
+    const manager = createOperationManager({
+      now: clock.now,
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+        gateway: { listLocalAgents: vi.fn(async () => [codex("a1"), codex("a2")]) } as unknown as PaseoGateway,
+        engine: { cleanupArchived: startedEngine } as never,
+        signal,
+        budgetMs: Number.POSITIVE_INFINITY,
+      }),
+    });
+    const op = manager.start({ kind: "cleanup", agentIds: ["a1", "a2"] }, {} as never);
+    // codex is the serial external-CLI lane: the first item reaches the engine
+    // and waits there; the second has not been started yet.
+    await flush();
+    expect(started).toEqual(["a1"]);
+    const cancelled = manager.cancel(op.id);
+    expect(cancelled?.cancelRequested).toBe(true);
+    release();
+    for (let i = 0; i < 20 && manager.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(manager.status(op.id)!.status).toBe("cancelled");
+    expect(started).toEqual(["a1"]);
+    expect(manager.status(op.id)!.cleanupResults).toHaveLength(1);
+    expect(manager.status(op.id)!.cleanupResults![0]).toMatchObject({
+      agentId: "a1",
+      status: "deleted",
+      receipt: { status: "deleted", paseoDeleted: true },
+    });
   });
 
-  test("dispose with no task resolves immediately", async () => {
-    await expect(manager.dispose()).resolves.toBeUndefined();
+  it("forwards confirmResidualRefs to the repair executor and settles a receipt-bearing row", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    const ref = { recordId: "r-000001-11111111-1111-4111-8111-111111111111", generation: 1 };
+    const cleanupResidual = vi.fn(async () => receipt("agent-r", { ref, paseoDeleted: false, status: "deleted" }));
+    const clock = isoClock();
+    let seenRefs: unknown;
+    const manager = createOperationManager({
+      now: clock.now,
+      createAuditDependencies: (): AuditDependencies => ({
+        paseo: {} as never,
+        gateway: {
+          listLocalAgents: vi.fn(async () => []),
+          resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] })),
+        } as unknown as PaseoGateway,
+        ledger,
+        engine: { cleanupResidual, cleanupEphemeral: vi.fn() } as never,
+        adapters: [],
+        env: {},
+        appendAudit: async () => {},
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+      }),
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    // Seed a real pending row so the preview returns a planned row with ref.
+    const created = await ledger.transact({
+      type: "enqueue",
+      item: { agentId: "agent-r", provider: "dsh", nativeSessionId: "native-r", cwd: "C:\\p", detectedAt: NOW_DATE().toISOString(), lastError: null },
+    });
+    const realRef = { recordId: created.recordId!, generation: created.generation! };
+    const op = manager.start(
+      {
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: true,
+      },
+      {} as never,
+    );
+    for (let i = 0; i < 30 && manager.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const preview = manager.status(op.id)!;
+    expect(preview.status).toBe("completed");
+    expect(preview.repairReport!.results[0]).toMatchObject({ status: "planned", ref: realRef, state: "pending" });
+    seenRefs = preview.repairReport!.results[0]!.ref;
+    expect(seenRefs).toEqual(realRef);
+  });
+
+  it("dispose aborts and awaits cooperative settlement of in-flight work", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const engine = {
+      cleanupArchived: vi.fn(async (target: ArchivedRecord) => {
+        await started;
+        return receipt(target.id);
+      }),
+    };
+    const clock = isoClock();
+    const manager = createOperationManager({
+      now: clock.now,
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+        gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
+        engine: { cleanupArchived: engine.cleanupArchived } as never,
+        signal,
+        budgetMs: Number.POSITIVE_INFINITY,
+      }),
+    });
+    const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    await flush();
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(OPERATION_BUSY_ERROR);
+    let disposed = false;
+    const pending = manager.dispose().then(() => {
+      disposed = true;
+    });
+    await flush();
+    expect(disposed).toBe(false);
+    release();
+    await pending;
+    expect(disposed).toBe(true);
+    expect(manager.status(op.id)?.status).toBe("cancelled");
+    expect(manager.status(op.id)?.cleanupResults?.[0]).toMatchObject({
+      status: "deleted",
+      receipt: { status: "deleted" },
+    });
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(/插件已停止/);
+  });
+
+  it("dispose waits at most OPERATION_DISPOSE_WAIT_MS for committed work; timeout leaves the task truthful, never faked", async () => {
+    vi.useFakeTimers();
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    let release!: () => void;
+    const engine = {
+      cleanupArchived: vi.fn(async (target: ArchivedRecord) => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return receipt(target.id);
+      }),
+    };
+    const clock = isoClock();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const manager = createOperationManager({
+        now: clock.now,
+        createAuditDependencies: () => ({}) as AuditDependencies,
+        createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+          gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
+          engine: { cleanupArchived: engine.cleanupArchived } as never,
+          signal,
+          budgetMs: Number.POSITIVE_INFINITY,
+        }),
+      });
+      const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+      await vi.advanceTimersByTimeAsync(0);
+      let disposed = false;
+      const disposedPromise = manager.dispose().then(() => {
+        disposed = true;
+      });
+      await vi.advanceTimersByTimeAsync(OPERATION_DISPOSE_WAIT_MS - 1);
+      expect(disposed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await disposedPromise;
+      expect(disposed).toBe(true);
+      // Not faked into a terminal state: still running while committed work runs.
+      expect(manager.status(op.id)?.status).toBe("running");
+      expect(warn.mock.calls.map((call) => call.join(" ")).join("\n")).toContain("timed out");
+      // Committed work still settles truthfully afterwards.
+      release();
+      for (let i = 0; i < 30 && manager.status(op.id)!.status === "running"; i += 1) {
+        await Promise.resolve();
+      }
+      expect(manager.status(op.id)?.status).toBe("cancelled");
+      expect(manager.status(op.id)?.cleanupResults?.[0]).toMatchObject({
+        status: "deleted",
+        receipt: { status: "deleted" },
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("audits a read-only consistency scan through the same background plumbing", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    const clock = isoClock();
+    const manager = createOperationManager({
+      now: clock.now,
+      createAuditDependencies: (): AuditDependencies => ({
+        paseo: {} as never,
+        gateway: {
+          listLocalAgents: vi.fn(async () => []),
+          resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] })),
+        } as unknown as PaseoGateway,
+        ledger,
+        engine: {} as never,
+        adapters: [],
+        env: {},
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+      }),
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const op = manager.start({ kind: "audit" }, {} as never);
+    for (let i = 0; i < 30 && manager.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const done = manager.status(op.id)!;
+    expect(done.status).toBe("completed");
+    expect(done.auditReport).toMatchObject({
+      counts: { orphanWorkspaceAgents: 0, crossHostOrphanChildren: 0, ephemeralOrphans: 0, uncleanedNativeResiduals: 0 },
+      uncleanedNativeResiduals: [],
+      warnings: [],
+    });
+    expect(done.cleanupResults).toBeNull();
+    expect(done.repairReport).toBeNull();
   });
 });

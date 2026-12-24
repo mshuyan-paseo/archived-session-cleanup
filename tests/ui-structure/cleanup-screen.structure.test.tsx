@@ -652,3 +652,230 @@ test("brain-orphan warning: non-brain ephemeral confirmations carry no brain war
   expect(hostAll(renderer, (props) => props.testID === "brain-orphan-warning")).toHaveLength(0);
   await unmountStructure(renderer);
 });
+
+// ---------------------------------------------------------------------------
+// 229-5 (dispatch 232 route C): residual list, read-only re-check, notices.
+// ---------------------------------------------------------------------------
+
+const REF_STRUCT_A = { recordId: "r-000007-aaaaaaaa-1111-4222-8333-944455556666", generation: 7 };
+const REF_STRUCT_B = { recordId: "r-000008-bbbbbbbb-2222-4333-8444-a55566667777", generation: 8 };
+const REF_STRUCT_C = { recordId: "r-000009-cccccccc-3333-4444-8555-b66677778888", generation: 9 };
+
+const STRUCT_NOTICE = {
+  code: "deleted_with_ancillary_residue" as const,
+  message: "会话已删除，仍有附属数据",
+  hint: "可在「一致性体检」入口查看；brain/jetbox 沿用现有带警告的确认清理，其余附属数据目前仅报告。",
+  categories: ["brain", "annotations"],
+  residues: [
+    { category: "brain", location: "brain/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/" },
+    { category: "annotations", location: `annotations/${"long-redacted-segment-".repeat(8)}<UUID>.pbtxt` },
+  ],
+};
+
+const residualAudit = {
+  ...auditReport,
+  counts: { ...auditReport.counts, uncleanedNativeResiduals: 3 },
+  uncleanedNativeResiduals: [
+    {
+      agentId: "res-u",
+      provider: "antigravity",
+      nativeSessionId: "native-u",
+      detectedAt: "2026-12-20T00:00:00.000Z",
+      lastError: "旧原因",
+      ref: REF_STRUCT_A,
+      state: "needs_attention" as const,
+      reason: "状态数据库结构不认识，需要人工确认残留位置后重试".repeat(4),
+      residueLocations: [
+        { category: "antigravity.conversation_file", location: `conversations/${"very-long-redacted-segment/".repeat(8)}<UUID>.db-wal` },
+        { category: "antigravity.summary_row", location: "conversation_summaries.db" },
+      ],
+    },
+    {
+      agentId: "res-p",
+      provider: "claude",
+      nativeSessionId: "native-p",
+      detectedAt: "2026-12-20T00:00:00.000Z",
+      lastError: "上次失败：文件被占用，可重试",
+      ref: REF_STRUCT_B,
+      state: "pending" as const,
+      reason: null,
+      residueLocations: [],
+    },
+    {
+      agentId: "res-q",
+      provider: "codex",
+      nativeSessionId: "native-q",
+      detectedAt: "2026-12-20T00:00:00.000Z",
+      lastError: null,
+      ref: REF_STRUCT_C,
+      state: "purging" as const,
+      reason: null,
+      residueLocations: [],
+    },
+  ],
+};
+
+test.each([false, true])("229-5: residual list (compact=%s) and busy 重新检查 stay structure clean; verified_absent removes the row", async (compact) => {
+  stubList(0);
+  const gate = deferred<any>();
+  harness.rpcImpls["archived-cleanup.residual.recheck"] = () => gate.promise;
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => ({
+    operation: snapshotFor(input, { auditReport: residualAudit }),
+  });
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps(compact)));
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(hostAll(renderer, (props) => props.testID === "residual-list-summary")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "residual-item-0")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "residual-item-1")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "residual-item-2")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "residual-recheck-0")).toHaveLength(1);
+  expect(hostAll(renderer, (props) => props.testID === "residual-recheck-1")).toHaveLength(0);
+  expect(hostAll(renderer, (props) => props.testID === "residual-recheck-2")).toHaveLength(0);
+  expect(renderer.root.findByProps({ testID: "residual-item-0" }).props.error).toContain("conversation_summaries.db");
+
+  harness.toastCalls.length = 0;
+  await act(async () => {
+    renderer.root.findByProps({ testID: "residual-recheck-0" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(harness.rpcCalls.some((call) => call.name === "archived-cleanup.residual.recheck" && call.input.recordId === REF_STRUCT_A.recordId && call.input.generation === 7)).toBe(true);
+  expect(renderer.root.findByProps({ testID: "residual-recheck-0" }).props.disabled).toBe(true);
+  expect(renderer.root.findByProps({ testID: "residual-recheck-0" }).props.actionLabel).toBe("正在检查…");
+
+  await act(async () => {
+    gate.resolve({
+      receipt: { targetId: "res-u", ref: REF_STRUCT_A, status: "verified_absent", providerDeleted: false, paseoDeleted: false, nativeClean: true, error: null },
+    });
+    await Promise.resolve();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(harness.toastCalls.some((call) => call.kind === "show" && call.message === "重新检查完成：残留已不在，记录已移除")).toBe(true);
+  expect(harness.toastCalls.some((call) => call.kind === "error")).toBe(false);
+  // Auto re-audit ran silently after the re-check (no 体检完成 toast, no purge).
+  expect(harness.rpcCalls.filter((call) => call.name === "archived-cleanup.op.start" && call.input.kind === "audit").length).toBeGreaterThanOrEqual(2);
+  expect(harness.rpcCalls.some((call) => call.name === "archived-cleanup.op.start" && call.input.kind === "repair")).toBe(false);
+  expect(harness.toastCalls.some((call) => call.message === "体检完成")).toBe(false);
+  await unmountStructure(renderer);
+});
+
+test("229-5: cleanup notice card and needs_attention archived row stay structure clean", async () => {
+  stubList(2);
+  const deletedWithNotice = {
+    ...deletedResult("agent-0"),
+    provider: "antigravity",
+    receipt: { targetId: "agent-0", status: "deleted", providerDeleted: true, paseoDeleted: true, nativeClean: true, error: null, notice: STRUCT_NOTICE },
+  };
+  const blocked = {
+    agentId: "agent-1",
+    status: "provider_failed",
+    providerDeleted: false,
+    paseoDeleted: false,
+    error: "状态数据库结构不认识",
+    provider: "codex",
+    nativeSessionId: "native-agent-1",
+    receipt: {
+      targetId: "agent-1",
+      status: "needs_attention",
+      providerDeleted: false,
+      paseoDeleted: false,
+      nativeClean: false,
+      error: "状态数据库结构不认识",
+      reason: "状态数据库结构不认识",
+      residues: [{ category: "codex.state_db", location: "state_5.sqlite" }],
+    },
+  };
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => ({
+    operation: snapshotFor(input, { cleanupResults: [deletedWithNotice, blocked] }),
+  });
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps(true)));
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "全选已归档会话" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "永久删除已选会话" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ label: "确认批量删除" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  const noticeCard = renderer.root.findByProps({ testID: "cleanup-notices" });
+  expect(noticeCard.props.label).toBe("清理结果提示（1）");
+  const noticeRow = renderer.root.findByProps({ testID: "cleanup-notice-0" });
+  expect(noticeRow.props.label).toBe("会话已删除，仍有附属数据");
+  expect(noticeRow.props.hint).toContain("一致性体检");
+  const blockedRow = renderer.root.findByProps({ testID: "archived-session-agent-1" });
+  expect(blockedRow.props.error).toContain("需处理：");
+  expect(blockedRow.props.error).toContain("[codex.state_db] state_5.sqlite");
+  expect(harness.toastCalls.some((call) => call.kind === "show" && call.message === "已删除 1 项，1 项仍有附属数据，1 项需处理")).toBe(true);
+  await unmountStructure(renderer);
+});
+
+test("229-5: residual repair receipt with ancillary notice / needs_attention keeps structure clean and visible", async () => {
+  stubList(0);
+  const planned = {
+    category: "uncleanedNativeResiduals",
+    targetId: "res-1",
+    action: "清理原生残留（只读核实后执行）",
+    status: "planned",
+    error: null,
+    ref: REF_STRUCT_A,
+    state: "pending",
+  };
+  harness.rpcImpls["archived-cleanup.op.start"] = async (input: any) => {
+    if (input.kind === "audit") return { operation: snapshotFor(input, { auditReport: { ...residualAudit, uncleanedNativeResiduals: [residualAudit.uncleanedNativeResiduals[1]] } }) };
+    if (input.kind === "repair" && input.dryRun === false) {
+      expect(input.confirmResidualRefs).toEqual([REF_STRUCT_A]);
+      return {
+        operation: snapshotFor(input, {
+          repairReport: {
+            dryRun: false,
+            results: [
+              {
+                category: "uncleanedNativeResiduals",
+                targetId: "res-1",
+                action: "清理原生残留（只读核实后执行）",
+                status: "repaired",
+                error: null,
+                receipt: { targetId: "res-1", ref: REF_STRUCT_A, status: "deleted", providerDeleted: true, paseoDeleted: false, nativeClean: true, error: null, notice: STRUCT_NOTICE },
+              },
+              {
+                category: "uncleanedNativeResiduals",
+                targetId: "res-2",
+                action: "清理原生残留（只读核实后执行）",
+                status: "skipped",
+                error: "状态数据库结构不认识",
+                receipt: { targetId: "res-2", status: "needs_attention", providerDeleted: false, paseoDeleted: false, nativeClean: false, error: "状态数据库结构不认识", reason: "状态数据库结构不认识", residues: [{ category: "codex.state_db", location: "state_5.sqlite" }] },
+              },
+            ],
+          },
+        }),
+      };
+    }
+    return { operation: snapshotFor(input, { repairReport: { dryRun: true, results: [planned] } }) };
+  };
+  const renderer = await renderStructure(h(ArchivedCleanupScreen, screenProps(true)));
+  await act(async () => {
+    renderer.root.findByProps({ accessibilityLabel: "运行一致性体检" }).props.onPress();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ testID: "audit-repair-uncleanedNativeResiduals" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(hostAll(renderer, (props) => props.testID === "hard-delete-confirm")).toHaveLength(1);
+  await act(async () => {
+    renderer.root.findByProps({ testID: "hard-delete-confirm" }).props.onPress();
+  });
+  assertCleanStructure(renderer.toJSON());
+  expect(harness.toastCalls.some((call) => call.kind === "show" && call.message === "1 项需处理，1 项仍有附属数据")).toBe(true);
+  expect(harness.toastCalls.some((call) => call.kind === "error")).toBe(false);
+  const rows = hostAll(renderer, (props) => typeof props.testID === "string" && /^repair-result-\d+$/.test(props.testID));
+  expect(rows).toHaveLength(2);
+  expect(rows[0]!.props.hint).toContain("会话已删除，仍有附属数据");
+  expect(rows[0]!.props.hint).toContain("一致性体检");
+  expect(rows[1]!.props.label).toContain("需处理");
+  expect(rows[1]!.props.error).toContain("[codex.state_db] state_5.sqlite");
+  await unmountStructure(renderer);
+});

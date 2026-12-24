@@ -1,40 +1,38 @@
 /**
- * Pure in-memory session observer (task G module 3).
+ * Session observer for the v2 residual ledger (dispatch 232-B / 229-5).
  *
- * Maintains a `SessionIndex` of every live Paseo agent's native-session
- * metadata, fed by:
- *   1. the gateway observation (initial/reconnect snapshots + agent_update);
- *   2. two ultra-light read-only hooks (`agent.create.after`,
- *      `agent.open.before`) so a just-created/opened agent is known before the
- *      subscription event arrives.
+ * Maintains a pure in-memory `SessionIndex` of live Paseo agents, fed by the
+ * gateway observation (snapshots + agent_update) and the read-only
+ * `agent.create.after` / `agent.open.before` hooks.
  *
- * IRON RULE: snapshots, updates and hooks NEVER trigger disk I/O. The single
- * bounded exception is resurrection dequeuing: when a reappearing agentId is
- * actually present in the pending queue (checked through the queue's
- * in-memory map, no read), it is removed — a rare, strictly bounded write,
- * not the former per-event write storm. A full snapshot also PRUNES index
- * entries absent from it (memory only): snapshot absence is never treated as
- * a deletion event and never enqueues anything (P2).
+ * IRON RULE: snapshots, updates and hooks never trigger disk I/O on the normal
+ * path. The single bounded exception is resurrection revocation: a live agent
+ * invalidates a residual's "Paseo record is gone" premise, so the ledger's
+ * `revokeForAgent(agentId, "resurrected")` command is issued — and only when
+ * the committed ledger snapshot actually holds a pending/needs_attention
+ * record for that agent id. A `purging` record is never revoked (E2/E8/E9).
  *
- * On `agent_deleted` / `agent_update(kind: "remove")`:
- *   - a registered suppression (this plugin's own cleanup RPC) is consumed and
- *     nothing is enqueued;
- *   - otherwise the metadata is taken from the index, the entry is removed,
- *     and the residual is enqueued ONLY when the native session is not shared
- *     with another live session (shared-native protection layer 1) AND the
- *     provider adapter supports hardDelete.
+ * All enqueue / revocation decisions are ledger CAS commands on the v2
+ * ledger. The former dequeue chain, per-generation failure/queue maps, opaque
+ * in-memory generation tokens and `suppressed` set are gone:
+ *   - resurrection revocation is keyed only by agentId, coalesced while a
+ *     command is in flight, and a failed write is remembered for an explicit
+ *     retry (`reconcileResurrected` / `flushResurrectionDequeues` / next event);
+ *     the committed ledger stays unchanged and the live guard keeps refusing;
+ *   - this plugin's own `gateway.deleteAgent` echo is absorbed by a one-shot
+ *     `markOwnDeletion` receipt that is cleared again when the delete fails.
+ *
+ * `isStillAllowed` exposes the observer's SYNCHRONOUS memory state to the
+ * commitGate, which re-checks it after the prewrite await (r3-6): a target
+ * that was restored/unarchived or came back to life while the `purging` intent
+ * was being persisted never reaches `run()`.
  */
 
 import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 
 import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProviderFamily, sameNativeSessionId } from "../adapters/registry";
-import type { ProviderLifecycleAdapter } from "../adapters/types";
+import type { ResidualLedger } from "../cleanup/ledger";
 import type { PaseoAgentRecord } from "../paseo/gateway";
-import {
-  isSamePendingCleanupGeneration,
-  type PendingNativeCleanupItem,
-  type PendingNativeCleanupStore,
-} from "./pending-native-cleanup-store";
 import { sanitizeErrorForLog } from "../../shared/sanitize";
 import { createGenerationWarningThrottle } from "./warning-throttle";
 
@@ -46,193 +44,173 @@ export interface ObservedAgentEntry {
   archivedAt: string | null;
 }
 
+/**
+ * Minimal structural view of an adapter needed by layer-1 protection. The
+ * registry returns the concrete provider adapters (which carry either the new
+ * lifecycle `hardDelete` flag or the legacy `capabilities.hardDelete`).
+ */
+interface ObserverAdapter {
+  hardDelete?: boolean;
+  capabilities?: { hardDelete?: boolean };
+}
+
+function supportsHardDelete(adapter: ObserverAdapter | null | undefined): boolean {
+  if (!adapter) return false;
+  if (adapter.capabilities && typeof adapter.capabilities.hardDelete === "boolean") {
+    return adapter.capabilities.hardDelete;
+  }
+  // New lifecycle adapters: hardDelete === false explicitly disables; true or
+  // omitted is handled by the engine's own adapter check.
+  return adapter.hardDelete !== false;
+}
+
 export interface SessionObserverDependencies {
-  pendingStore: PendingNativeCleanupStore;
-  getAdapter?: (provider: string) => ProviderLifecycleAdapter | null;
+  /** Committed v2 residual ledger (CAS commands only; never raw item writes). */
+  ledger: ResidualLedger;
+  getAdapter?: (provider: string) => ObserverAdapter | null;
   now?: () => Date;
   logger?: { warn: (...args: unknown[]) => void };
 }
 
+/** Cleanup target shapes the observer's memory can judge synchronously. */
+export type ObserverCleanupTarget =
+  | { origin: "residual"; record: { agentId: string } }
+  | { origin: "archived"; record: { id: string } };
+
 export interface SessionObserver {
-  /**
-   * Full live snapshot (initial connect / reconnect / resync). Upserts every
-   * record, then prunes index entries absent from the snapshot — memory only,
-   * never deletion evidence (P2).
-   */
+  /** Full live snapshot; upserts records and prunes absent index entries (memory only). */
   applySnapshot(records: readonly PaseoAgentRecord[]): void;
-  /** One agent_update upsert. Memory only. */
+  /** One agent_update upsert. Memory only (+ bounded resurrection revocation). */
   applyUpdate(record: PaseoAgentRecord): void;
-  /** Read-only agent.create.after hook. Memory only. */
+  /** Read-only agent.create.after hook. */
   noteCreated(agent: PluginHookAgent): void;
-  /** Read-only agent.open.before hook. Memory only. */
+  /** Read-only agent.open.before hook. */
   noteOpened(request: PluginSessionOpenRequest): void;
-  /** Register this plugin's own deletion so its echo is not enqueued. */
-  suppressAgentDeletion(agentId: string): void;
-  /** Roll back a suppression when the plugin's own deleteAgent call failed. */
-  unsuppressAgentDeletion(agentId: string): void;
   /**
-   * One-time startup reconciliation after pendingStore.load(): dequeue every
-   * indexed agent that is still queued (resurrected while the queue loaded).
+   * One-shot receipt for this plugin's own confirmed `gateway.deleteAgent`:
+   * the matching observation echo is absorbed and never enqueued as a residual.
+   */
+  markOwnDeletion(agentId: string): void;
+  /** Roll the receipt back when the plugin's own deleteAgent call failed. */
+  clearOwnDeletion(agentId: string): void;
+  /**
+   * Startup reconciliation after ledger.load(): every indexed live agent that
+   * still has a revocable record gets `revokeForAgent`. Also retries ids whose
+   * earlier revocation write failed while they are still live.
    */
   reconcileResurrected(): Promise<void>;
-  /**
-   * Await every scheduled resurrection dequeue and retry ids whose removal
-   * failed while the store still holds them (ASC-01).
-   */
+  /** Await settlement of every scheduled revocation, retrying failed live ids. */
   flushResurrectionDequeues(): Promise<void>;
   /** Handle agent_deleted / agent_update remove; may enqueue one residual. */
   handleDeletion(agentId: string): Promise<void>;
   /** Layer-1 shared-native check against the live in-memory index. */
   isNativeSessionShared(provider: string, nativeSessionId: string, excludeAgentId: string): boolean;
+  /**
+   * Synchronous memory-state check for commitGate (r3-6):
+   *  - residual target: allowed only while its owner agentId is absent (not resurrected/rerun);
+   *  - archived target: allowed only while the index still knows it as archived
+   *    (not unarchived/restored/removed).
+   */
+  isStillAllowed(target: ObserverCleanupTarget): boolean;
   get(agentId: string): ObservedAgentEntry | undefined;
   entries(): readonly ObservedAgentEntry[];
-  /**
-   * Fix-ASC-Speedup §3: monotonic mutation sequence for the live-list reuse
-   * gate. Bumped ONLY by sharing-relevant events (snapshot / update / create /
-   * open) — never by `handleDeletion`, so this plugin's own batch cleanup does
-   * not invalidate its own live-list cache.
-   */
+  /** Monotonic mutation sequence for the live-list reuse gate (never bumped by handleDeletion). */
   getMutationSeq(): number;
   /** True only while the gateway observation stream is healthy. */
   isObservationHealthy(): boolean;
-  /** Set by the gateway wiring on observation error / disconnect / stop. */
   setObservationHealthy(healthy: boolean): void;
 }
 
 export function createSessionObserver(dependencies: SessionObserverDependencies): SessionObserver {
-  const pendingStore = dependencies.pendingStore;
-  const getAdapter = dependencies.getAdapter ?? registryGetAdapter;
+  const ledger = dependencies.ledger;
+  const getAdapter =
+    dependencies.getAdapter ??
+    ((provider: string): ObserverAdapter | null =>
+      registryGetAdapter(provider) as unknown as ObserverAdapter | null);
   const now = dependencies.now ?? (() => new Date());
   const log = dependencies.logger ?? console;
 
   const index = new Map<string, ObservedAgentEntry>();
-  const suppressed = new Set<string>();
-  // Fix-ASC-Speedup §3: live-list reuse gate state.
+  /** One-shot receipts for this plugin's own deletes (consumed by the echo). */
+  const ownDeletions = new Set<string>();
   let mutationSeq = 0;
   let observationHealthy = false;
-  // ASC-01 (dispatch 207-D): resurrection dequeues are serialized on their own
-  // chain so callers can await settlement (reconcileResurrected) and a failed
-  // removal is remembered for retry instead of being lost to a fire-and-forget
-  // `void remove`.
-  let dequeueChain: Promise<void> = Promise.resolve();
-  /**
-   * Z2-211-03: retries are tracked per generation, never by bare agent id. A
-   * failure marker only describes the exact residual generation whose removal
-   * failed; a newer same-id residual written afterwards must stay untouched.
-   */
-  const failedDequeues = new Map<string, PendingNativeCleanupItem | null>();
-  /**
-   * Generations already scheduled on the serial chain. Identical-generation
-   * events coalesce (no duplicate remove); a strictly newer generation of the
-   * same id is appended as its own guarded task instead of being swallowed.
-   */
-  const queuedDequeues = new Map<string, Array<PendingNativeCleanupItem | null>>();
-  /**
-   * ASC-03: per-(session, generation) warning throttle for failed dequeues. The first
-   * failure warns immediately, then at most one heartbeat per 60s carries the
-   * suppressed count; success or a newer generation resets the state. Bounded LRU.
-   */
-  const dequeueWarningThrottle = createGenerationWarningThrottle();
 
-  /**
-   * Resurrection dequeue: the queue premise is "Paseo record externally
-   * deleted". A record that exists again invalidates that premise. The check
-   * is a synchronous in-memory lookup; disk is touched only for an id that is
-   * actually queued (or whose earlier removal failed and is being retried).
-   *
-   * Removal runs through the store's own serial queue; these tasks are
-   * serialized here too so multiple resurrection events cannot interleave
-   * removal attempts. A rejection is logged once (sanitized) and the id stays
-   * in `failedDequeues`; the next event, reconcileResurrected() or the flush
-   * helper retries it.
-   */
-  function scheduleResurrectionDequeue(agentId: string, expected: PendingNativeCleanupItem | null): void {
-    const queued = queuedDequeues.get(agentId) ?? [];
-    const alreadyScheduled = queued.some((pendingExpected) =>
-      pendingExpected === null || expected === null
-        ? pendingExpected === expected
-        : isSamePendingCleanupGeneration(pendingExpected, expected),
-    );
-    if (alreadyScheduled) return;
-    queued.push(expected);
-    queuedDequeues.set(agentId, queued);
-    const task = dequeueChain.then(async () => {
+  // New (v2) revocation bookkeeping: plain agent ids only, no generation
+  // tokens and no per-generation task arrays.
+  let revokeChain: Promise<void> = Promise.resolve();
+  const revoking = new Map<string, Promise<void>>();
+  const failedRevocations = new Set<string>();
+  /** Revocations that found nothing revocable yet (e.g. the row was Q at that moment). */
+  const deferredRevocations = new Set<string>();
+  const revokeWarningThrottle = createGenerationWarningThrottle();
+
+  function scheduleResurrectionRevoke(agentId: string): void {
+    if (revoking.has(agentId)) return;
+    const task = revokeChain.then(async () => {
       try {
-        if (!expected) {
-          // Nothing was queued when this event was observed; a stale failure
-          // marker for a missing entry is obsolete.
-          if (failedDequeues.get(agentId) === null) failedDequeues.delete(agentId);
-          return;
-        }
-        // Generation-conditional removal: the store checks the expected entry
-        // identity atomically inside its own serial queue. If the old residual
-        // was already dequeued or replaced by a newer generation, this is a
-        // silent no-op that preserves the new entry in memory and on disk.
-        const removed = await pendingStore.remove(agentId, expected);
-        if (removed) {
-          failedDequeues.delete(agentId);
-          dequeueWarningThrottle.resolve(agentId, expected);
-        } else {
-          const failed = failedDequeues.get(agentId);
-          if (failed && isSamePendingCleanupGeneration(failed, expected)) failedDequeues.delete(agentId);
-          // No longer the queued generation (already dequeued or replaced): reset its warning state.
-          dequeueWarningThrottle.resolve(agentId, expected);
+        const outcome = await ledger.transact({ type: "revokeForAgent", agentId, reason: "resurrected" });
+        if (outcome.applied) {
+          failedRevocations.delete(agentId);
+          deferredRevocations.delete(agentId);
+          revokeWarningThrottle.resolve(agentId, agentId);
+        } else if (index.has(agentId) && !ledger.hasRevocable(agentId)) {
+          // The record was purging at this instant (Q is never revocable). If
+          // the gate later withdraws it back to pending, the next flush/event
+          // revokes it; the synchronous guard keeps refusing meanwhile.
+          deferredRevocations.add(agentId);
         }
       } catch (error) {
-        failedDequeues.set(agentId, expected);
-        if (expected) {
-          const clock = now().getTime();
-          const decision = dequeueWarningThrottle.record(
+        failedRevocations.add(agentId);
+        const clock = now().getTime();
+        const decision = revokeWarningThrottle.record(
+          agentId,
+          agentId,
+          Number.isFinite(clock) ? clock : Date.now(),
+        );
+        if (decision.emit) {
+          const throttleNote =
+            decision.total > 1
+              ? ` [throttled: ${decision.suppressedSinceLast} suppressed, total ${decision.total}]`
+              : "";
+          log.warn(
+            "[session-observer] resurrection revoke failed",
             agentId,
-            expected,
-            Number.isFinite(clock) ? clock : Date.now(),
+            sanitizeErrorForLog(error),
+            ...(throttleNote ? [throttleNote] : []),
           );
-          if (decision.emit) {
-            const throttleNote =
-              decision.total > 1
-                ? ` [throttled: ${decision.suppressedSinceLast} suppressed, total ${decision.total}]`
-                : "";
-            if (throttleNote) {
-              log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error), throttleNote);
-            } else {
-              log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error));
-            }
-          }
         }
       } finally {
-        const remaining = queuedDequeues.get(agentId);
-        if (remaining) {
-          const index = remaining.findIndex((pendingExpected) =>
-            pendingExpected === null || expected === null
-              ? pendingExpected === expected
-              : isSamePendingCleanupGeneration(pendingExpected, expected),
-          );
-          if (index >= 0) remaining.splice(index, 1);
-          if (remaining.length === 0) queuedDequeues.delete(agentId);
-        }
+        revoking.delete(agentId);
       }
     });
-    // The chain itself never rejects; individual task failures are contained
-    // above and surfaced through the warning + retry set.
-    dequeueChain = task.then(
+    // The chain itself never rejects; individual task failures are contained.
+    revokeChain = task.then(
       () => undefined,
       () => undefined,
     );
+    revoking.set(agentId, task);
+    void task;
   }
 
-  function maybeDequeueResurrected(agentId: string): void {
-    const current = pendingStore.get(agentId);
-    if (current) {
-      // A live agent invalidates the queue premise for whatever generation is
-      // currently stored, so capture that exact generation for this dequeue.
-      failedDequeues.delete(agentId);
-      scheduleResurrectionDequeue(agentId, current);
-    } else if (failedDequeues.has(agentId)) {
-      // The failed entry is already gone (or a newer generation is not live);
-      // never retry a stale failure marker against something it did not observe.
-      failedDequeues.delete(agentId);
-      dequeueWarningThrottle.clear(agentId);
+  /**
+   * A live agent invalidates any revocable residual for the same agent id.
+   * Before the ledger is loaded we cannot know what is queued: the startup
+   * `reconcileResurrected()` pass after `ledger.load()` covers every index
+   * entry, so no disk I/O is issued from an update/hook before that.
+   */
+  function maybeRevokeResurrected(agentId: string): void {
+    if (!ledger.loaded) return;
+    const needed = ledger.hasRevocable(agentId);
+    if (!needed) {
+      failedRevocations.delete(agentId);
+      deferredRevocations.delete(agentId);
+      revokeWarningThrottle.resolve(agentId, agentId);
+      return;
     }
+    failedRevocations.delete(agentId);
+    deferredRevocations.delete(agentId);
+    scheduleResurrectionRevoke(agentId);
   }
 
   function upsert(record: PaseoAgentRecord): void {
@@ -245,7 +223,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       cwd: record.cwd,
       archivedAt: record.archivedAt,
     });
-    maybeDequeueResurrected(record.id);
+    maybeRevokeResurrected(record.id);
   }
 
   function applySnapshot(records: readonly PaseoAgentRecord[]): void {
@@ -256,13 +234,15 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       upsert(record);
       seenIds.add(record.id);
     }
-    // Prune stale entries so a reconnect snapshot cannot leave zombie rows
-    // that would false-positive the layer-1 sharing check.
-    // P2 IRON RULE: this prune ONLY clears the pure in-memory index. Snapshot
-    // absence is NEVER deletion evidence: no handleDeletion, no pendingStore
-    // write happens here.
+    // Prune stale in-memory rows (memory only). Snapshot absence is never
+    // deletion evidence: no handleDeletion, no ledger enqueue happens here.
     for (const agentId of [...index.keys()]) {
-      if (!seenIds.has(agentId)) index.delete(agentId);
+      if (!seenIds.has(agentId)) {
+        index.delete(agentId);
+        failedRevocations.delete(agentId);
+        deferredRevocations.delete(agentId);
+        revokeWarningThrottle.resolve(agentId, agentId);
+      }
     }
   }
 
@@ -281,7 +261,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       cwd: agent.cwd,
       archivedAt: null,
     });
-    maybeDequeueResurrected(agent.id);
+    maybeRevokeResurrected(agent.id);
   }
 
   function noteOpened(request: PluginSessionOpenRequest): void {
@@ -292,67 +272,48 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
       provider: request.provider,
       nativeSessionId: existing?.nativeSessionId ?? null,
       cwd: request.cwd,
-      // Opening alone does not prove unarchive; the subscription upsert carries
-      // the authoritative archivedAt. Never erase known state here.
+      // Opening alone does not prove unarchive; never erase known state here.
       archivedAt: existing?.archivedAt ?? null,
     });
-    maybeDequeueResurrected(request.agentId);
+    maybeRevokeResurrected(request.agentId);
   }
 
-  function suppressAgentDeletion(agentId: string): void {
-    suppressed.add(agentId);
+  function markOwnDeletion(agentId: string): void {
+    ownDeletions.add(agentId);
   }
 
-  /**
-   * Roll back a suppression when the plugin's own deleteAgent call FAILED:
-   * the record still exists, so a later genuine external deletion of the same
-   * agent must not be swallowed by a leaked marker.
-   */
-  function unsuppressAgentDeletion(agentId: string): void {
-    suppressed.delete(agentId);
+  function clearOwnDeletion(agentId: string): void {
+    ownDeletions.delete(agentId);
   }
 
-  /**
-   * Startup reconciliation: whichever of pendingStore.load() and the initial
-   * gateway snapshot finishes first, run this once after BOTH are ready so a
-   * resurrected session observed before the queue load still gets dequeued.
-   * Zero disk I/O when nothing in the index is queued (get is an in-memory
-   * lookup; remove runs only for actual hits).
-   */
   async function reconcileResurrected(): Promise<void> {
-    const ids = new Set<string>([...index.keys(), ...failedDequeues.keys()]);
-    for (const agentId of ids) {
-      const current = pendingStore.get(agentId);
-      const failed = failedDequeues.get(agentId);
-      if (index.has(agentId)) {
-        // Live again: dequeue the exact generation currently queued.
-        if (current) {
-          failedDequeues.delete(agentId);
-          scheduleResurrectionDequeue(agentId, current);
-        } else {
-          failedDequeues.delete(agentId);
-        }
-      } else if (failed !== undefined) {
-        // Retry only the exact generation whose removal failed. If a newer
-        // same-id residual replaced it, drop the stale marker without touching it.
-        if (current && failed !== null && isSamePendingCleanupGeneration(failed, current)) {
-          scheduleResurrectionDequeue(agentId, failed);
-        } else {
-          failedDequeues.delete(agentId);
-        }
+    for (const agentId of [...index.keys()]) {
+      maybeRevokeResurrected(agentId);
+    }
+    for (const agentId of [...failedRevocations]) {
+      if (!index.has(agentId)) {
+        failedRevocations.delete(agentId);
+        revokeWarningThrottle.resolve(agentId, agentId);
+      } else {
+        maybeRevokeResurrected(agentId);
       }
     }
-    // Await the whole serialized dequeue chain (including failures already
-    // logged/retried here); a later event may enqueue new tasks afterwards.
-    await dequeueChain;
+    await revokeChain;
   }
 
   /**
-   * Await settlement of every resurrection dequeue scheduled so far, retrying
-   * ids whose earlier removal rejected while the store still reports them.
+   * Await every revocation scheduled so far. Unlike startup reconciliation it
+   * does NOT re-issue commands for other failed ids: a persistent failure is
+   * retried by the next live observation event or the explicit
+   * `reconcileResurrected()` pass.
    */
   async function flushResurrectionDequeues(): Promise<void> {
-    await reconcileResurrected();
+    await revokeChain;
+    for (const agentId of [...deferredRevocations]) {
+      if (index.has(agentId)) maybeRevokeResurrected(agentId);
+      else deferredRevocations.delete(agentId);
+    }
+    await revokeChain;
   }
 
   function isNativeSessionShared(
@@ -375,29 +336,50 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     return false;
   }
 
+  function isStillAllowed(target: ObserverCleanupTarget): boolean {
+    const agentId = target.origin === "residual" ? target.record.agentId : target.record.id;
+    const entry = index.get(agentId);
+    if (target.origin === "residual") {
+      // Residual premise: the Paseo record is gone. Any live record with this
+      // agent id means the session was restored / resumed / rerun.
+      return entry === undefined;
+    }
+    // Archived cleanup: the record must still be known as archived. Unarchived
+    // (archivedAt null) or vanished from the live observation refuses the run.
+    return entry !== undefined && entry.archivedAt !== null;
+  }
+
   async function handleDeletion(agentId: string): Promise<void> {
-    if (suppressed.has(agentId)) {
-      // This plugin's own cleanup RPC deleted the record after cleaning the
-      // native session; consume the marker and never enqueue a residual.
-      suppressed.delete(agentId);
+    if (ownDeletions.has(agentId)) {
+      // This plugin's own cleanup RPC deleted the Paseo record after the native
+      // side was verified clean; consume the one-shot receipt and never enqueue.
+      ownDeletions.delete(agentId);
       index.delete(agentId);
       return;
     }
     const entry = index.get(agentId);
     index.delete(agentId);
+    failedRevocations.delete(agentId);
+    deferredRevocations.delete(agentId);
+    revokeWarningThrottle.resolve(agentId, agentId);
     if (!entry || !entry.nativeSessionId) return;
     const adapter = getAdapter(entry.provider);
-    if (!adapter?.capabilities.hardDelete) return;
-    // Shared-native protection layer 1: another live session still owns this
-    // native session — never enqueue it for deletion.
+    if (!supportsHardDelete(adapter)) return;
+    // Layer 1: another live session still owns this native session.
     if (isNativeSessionShared(entry.provider, entry.nativeSessionId, agentId)) return;
-    await pendingStore.add({
-      agentId: entry.agentId,
-      provider: entry.provider,
-      nativeSessionId: entry.nativeSessionId,
-      cwd: entry.cwd,
-      detectedAt: now().toISOString(),
-      lastError: null,
+    // Ledger command (allocates a new generation; supersedes P/U rows for the
+    // same agent id, keeps purging rows). A write failure leaves the intent in
+    // the ledger's in-memory pending-enqueue retry list.
+    await ledger.transact({
+      type: "enqueue",
+      item: {
+        agentId: entry.agentId,
+        provider: entry.provider,
+        nativeSessionId: entry.nativeSessionId,
+        cwd: entry.cwd,
+        detectedAt: now().toISOString(),
+        lastError: null,
+      },
     });
   }
 
@@ -406,12 +388,13 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     applyUpdate,
     noteCreated,
     noteOpened,
-    suppressAgentDeletion,
-    unsuppressAgentDeletion,
+    markOwnDeletion,
+    clearOwnDeletion,
     reconcileResurrected,
     flushResurrectionDequeues,
     handleDeletion,
     isNativeSessionShared,
+    isStillAllowed,
     get: (agentId) => {
       const entry = index.get(agentId);
       return entry ? { ...entry } : undefined;

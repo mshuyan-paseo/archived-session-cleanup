@@ -9,8 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import { assertSafeDshSessionId, dshAdapter, normalizeDshSessionId, resolveDshRoot } from "./dsh";
-import { deleteProviderSession, ownershipOfIds } from "./registry";
-import type { AdapterDependencies, NativeTarget } from "./types";
+import { ownershipOfIds } from "./registry";
+import type { AdapterDependencies } from "./types";
 
 /**
  * Every fixture lives in a fresh mkdtemp home passed through deps.home /
@@ -53,18 +53,6 @@ afterEach(async () => {
 
 function deps(home: string): AdapterDependencies {
   return { home };
-}
-
-function target(nativeSessionId: string | null): NativeTarget {
-  const record: ArchivedAgentRecord = {
-    id: `agent-${randomUUID()}`,
-    provider: "dsh",
-    // Deliberately missing: DSH must never derive slugs or paths from cwd.
-    cwd: "C:\\definitely-missing-project\\never-used-for-slugs",
-    archivedAt: "2026-01-01T00:00:00.000Z",
-    persistence: { provider: "dsh", sessionId: nativeSessionId ?? "" },
-  };
-  return { record, nativeSessionId };
 }
 
 const dshDir = (home: string) => path.join(home, ".dsh");
@@ -163,7 +151,10 @@ describe("dshAdapter contract", () => {
   it("extracts native ids through plugin envelopes", () => {
     const sessionId = `session-${randomUUID()}`;
     const record: ArchivedAgentRecord = {
-      ...target(null).record,
+      id: "agent-extract",
+      provider: "dsh-managed",
+      cwd: "/tmp/dsh-extract",
+      archivedAt: "2026-10-22T00:00:00.000Z",
       persistence: {
         provider: "dsh-managed",
         sessionId: "paseo-side-id",
@@ -174,109 +165,7 @@ describe("dshAdapter contract", () => {
   });
 });
 
-describe("deleteNative", () => {
-  it("removes transcript dir and projcache pair, keeps siblings and workspace.json bytes", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    const sibling = randomUUID();
-    const unrelated = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeTranscript(home, SLUG, sibling, compress('{"type":"session"}'));
-    await writeTranscript(home, OTHER_SLUG, unrelated, compress('{"type":"session"}'));
-    await writeProjcache(home, `${uuid}.json`);
-    await writeProjcache(home, `.${uuid}.tmp`);
-    await writeProjcache(home, `${sibling}.json`);
-    await writeProjcache(home, `.${sibling}.tmp`);
-    await writeProjcache(home, "unrelated.json");
-    const doc = {
-      unit: { keep: 1 },
-      global: {
-        pinnedSessionIds: ["session-pinned"],
-        archivedSessionIds: [`session-${uuid}`, "session-other"],
-      },
-      tables: { keep: true },
-    };
-    await writeWorkspace(home, doc);
-    const workspaceBefore = await readWorkspaceRaw(home);
-
-    const result = await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home));
-    expect(result).toBe("deleted");
-
-    expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(false);
-    expect(await exists(path.join(sessionsPath(home), SLUG, sibling, "session.v4.jsonl.zstd"))).toBe(true);
-    expect(await exists(path.join(sessionsPath(home), OTHER_SLUG, unrelated))).toBe(true);
-    expect(await exists(path.join(projcachePath(home), `${uuid}.json`))).toBe(false);
-    expect(await exists(path.join(projcachePath(home), `.${uuid}.tmp`))).toBe(false);
-    expect(await exists(path.join(projcachePath(home), `${sibling}.json`))).toBe(true);
-    expect(await exists(path.join(projcachePath(home), `.${sibling}.tmp`))).toBe(true);
-    expect(await exists(path.join(projcachePath(home), "unrelated.json"))).toBe(true);
-    // Option A: workspace.json is DSH-private and must remain untouched.
-    expect(await readWorkspaceRaw(home)).toBe(workspaceBefore);
-    expect(await exists(path.join(storagesPath(home), "workspace.json.lock"))).toBe(false);
-  });
-
-  it("accepts the bare UUID spelling and deduplicates candidates", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeProjcache(home, `${uuid}.json`);
-    await writeProjcache(home, `.${uuid}.tmp`);
-
-    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
-    expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(false);
-    expect(await readdir(projcachePath(home))).toEqual([]);
-  });
-
-  it("deletes orchestrator sessions", async () => {
-    const home = await makeHome();
-    const id = `orchestrator-${hex32()}`;
-    await writeTranscript(home, SLUG, id, compress('{"type":"session"}'));
-    await writeProjcache(home, `${id}.json`);
-    await writeProjcache(home, `.${id}.tmp`);
-
-    expect(await dshAdapter.deleteNative!(target(id), deps(home))).toBe("deleted");
-    expect(await exists(path.join(sessionsPath(home), SLUG, id))).toBe(false);
-    expect(await readdir(projcachePath(home))).toEqual([]);
-  });
-
-  it("returns missing when nothing matches and leaves unrelated data alone", async () => {
-    const home = await makeHome();
-    const other = randomUUID();
-    await writeTranscript(home, SLUG, other, compress('{"type":"session"}'));
-    await writeProjcache(home, `${other}.json`);
-    await writeWorkspace(home, { global: { archivedSessionIds: ["session-other"] } });
-    const before = await snapshotDsh(home);
-
-    expect(await dshAdapter.deleteNative!(target(`session-${randomUUID()}`), deps(home))).toBe(
-      "missing",
-    );
-    expect(await snapshotDsh(home)).toEqual(before);
-  });
-
-  it("returns missing on a completely empty home", async () => {
-    const home = await makeHome();
-    expect(await dshAdapter.deleteNative!(target(randomUUID()), deps(home))).toBe("missing");
-  });
-
-  it("an archive-flag-only match is missing now (workspace.json is never rewritten)", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeWorkspace(home, { global: { archivedSessionIds: [`session-${uuid}`] } });
-    const before = await readWorkspaceRaw(home);
-    expect(await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home))).toBe("missing");
-    expect(await readWorkspaceRaw(home)).toBe(before);
-  });
-
-  it("does not create workspace.json when only transcripts exist", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
-    expect(await exists(workspacePath(home))).toBe(false);
-  });
-});
-
-describe("assertSafeDshSessionId and unsafe deletion", () => {
+describe("assertSafeDshSessionId and unsafe ids", () => {
   it("accepts the three valid shapes", () => {
     const uuid = randomUUID();
     expect(assertSafeDshSessionId(uuid)).toBe(uuid);
@@ -297,10 +186,8 @@ describe("assertSafeDshSessionId and unsafe deletion", () => {
     const unsafe = ["../evil", "a/b", "..\\evil", "--force", "session-../x", "orchestrator-ZZZ"];
     for (const bad of unsafe) {
       expect(() => assertSafeDshSessionId(bad)).toThrow();
-      await expect(dshAdapter.deleteNative!(target(bad), deps(home))).rejects.toThrow();
       expect(await snapshotDsh(home)).toEqual(before);
     }
-    await expect(dshAdapter.deleteNative!(target(null), deps(home))).rejects.toThrow();
     expect(await snapshotDsh(home)).toEqual(before);
   });
 });
@@ -512,7 +399,6 @@ describe("full real-world id shapes", () => {
       "",
     ]) {
       expect(() => assertSafeDshSessionId(id)).toThrow();
-      await expect(dshAdapter.deleteNative!(target(id), deps(home))).rejects.toThrow();
     }
     // Nothing was created or written.
     await expect(stat(dshDir(home))).rejects.toThrow();
@@ -726,70 +612,6 @@ describe("DSH_HOME custom root: scan and delete follow the same resolution", () 
     expect(result.items.map((item) => item.nativeSessionId)).toEqual([uuid]);
   });
 
-  it("deleteNative removes transcript and projcache under the env DSH_HOME root", async () => {
-    const root = await makeCustomRoot();
-    const uuid = randomUUID();
-    await writeTranscriptAtRoot(root, SLUG, `session-${uuid}`, compress('{"type":"session"}'));
-    await writeProjcacheAtRoot(root, `${uuid}.json`);
-    await writeProjcacheAtRoot(root, `.${uuid}.tmp`);
-
-    const result = await dshAdapter.deleteNative!(target(`session-${uuid}`), {
-      env: { DSH_HOME: root },
-    });
-    expect(result).toBe("deleted");
-    expect(await exists(path.join(root, "sessions", SLUG, `session-${uuid}`))).toBe(false);
-    expect(
-      await exists(path.join(root, "storages", "session_projcache", "sessions", `${uuid}.json`)),
-    ).toBe(false);
-    expect(
-      await exists(path.join(root, "storages", "session_projcache", "sessions", `.${uuid}.tmp`)),
-    ).toBe(false);
-  });
-
-  it("deleteNative matches lowercase dsh_home on win32", async () => {
-    const root = await makeCustomRoot();
-    const uuid = randomUUID();
-    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
-    const result = await dshAdapter.deleteNative!(target(uuid), {
-      env: { dsh_home: root },
-      platform: "win32",
-    });
-    expect(result).toBe("deleted");
-    expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(false);
-  });
-
-  it("deleteNative lets env DSH_HOME win over home and leaves the sandbox untouched", async () => {
-    const home = await makeHome();
-    const root = await makeCustomRoot();
-    const uuid = randomUUID();
-    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-
-    const result = await dshAdapter.deleteNative!(target(uuid), {
-      home,
-      env: { DSH_HOME: root },
-    });
-    expect(result).toBe("deleted");
-    expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(false);
-    expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(true);
-  });
-
-  it("RED LINE: deleteNative with an explicit home never touches the host DSH_HOME root", async () => {
-    const home = await makeHome();
-    const root = await makeCustomRoot();
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeTranscriptAtRoot(root, SLUG, uuid, compress('{"type":"session"}'));
-    vi.stubEnv("DSH_HOME", root);
-    try {
-      const result = await dshAdapter.deleteNative!(target(uuid), deps(home));
-      expect(result).toBe("deleted");
-      expect(await exists(path.join(sessionsPath(home), SLUG, uuid))).toBe(false);
-      expect(await exists(path.join(root, "sessions", SLUG, uuid))).toBe(true);
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
 });
 
 /** Directory symlinks need no elevation on Windows when created as junctions. */
@@ -829,26 +651,6 @@ describe("resolveDshRoot tilde expansion (CL-F9)", () => {
     const custom = path.join(tmpdir(), "dsh-abs-sentinel");
     expect(resolveDshRoot({ env: { DSH_HOME: custom }, platform: "linux" })).toBe(custom);
     expect(resolveDshRoot({ env: { DSH_HOME: "~other/x" }, platform: "linux" })).toBe("~other/x");
-  });
-});
-
-describe("projcache backup copies (CL-F9)", () => {
-  it("deletes <id>.json.bak.* for both spellings and keeps unrelated files", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    const sibling = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeProjcache(home, `${uuid}.json`);
-    await writeProjcache(home, `${uuid}.json.bak.20261201`);
-    await writeProjcache(home, `${uuid}.json.bak.20261202T010203`);
-    await writeProjcache(home, `${sibling}.json.bak.20261201`);
-    await writeProjcache(home, "unrelated.json.bak.20261201");
-
-    expect(await dshAdapter.deleteNative!(target(`session-${uuid}`), deps(home))).toBe("deleted");
-    expect(await exists(path.join(projcachePath(home), `${uuid}.json.bak.20261201`))).toBe(false);
-    expect(await exists(path.join(projcachePath(home), `${uuid}.json.bak.20261202T010203`))).toBe(false);
-    expect(await exists(path.join(projcachePath(home), `${sibling}.json.bak.20261201`))).toBe(true);
-    expect(await exists(path.join(projcachePath(home), "unrelated.json.bak.20261201"))).toBe(true);
   });
 });
 
@@ -935,30 +737,6 @@ describe("DSH SQLite session backend fail-closed (CL-F5)", () => {
     await writeFile(path.join(segments, "sessions.sqlite"), "placeholder-backend", "utf8");
   }
 
-  it("deleteNative refuses while the backend exists and touches nothing", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeProjcache(home, `${uuid}.json`);
-    await writeBackend(home);
-    const before = await snapshotDsh(home);
-
-    await expect(dshAdapter.deleteNative!(target(uuid), deps(home))).rejects.toThrow(
-      /SQLite session backend detected/,
-    );
-    expect(await snapshotDsh(home)).toEqual(before);
-  });
-
-  it("the refusal is never classified as missing by the registry facade", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, SLUG, uuid, compress('{"type":"session"}'));
-    await writeBackend(home);
-    await expect(
-      deleteProviderSession(target(uuid).record, { home }),
-    ).rejects.toThrow(/SQLite session backend detected/);
-  });
-
   it("the scan withholds items and warns while the backend exists", async () => {
     const home = await makeHome();
     await writeTranscript(home, SLUG, randomUUID(), compress('{"type":"session"}'));
@@ -974,57 +752,6 @@ describe("DSH SQLite session backend fail-closed (CL-F5)", () => {
 });
 
 describe("DSH symlinked directories (CL-F10)", () => {
-  it("deleteNative follows a verified in-root slug symlink", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, "real-slug", uuid, compress('{"type":"session"}'));
-    await linkDirectory(
-      path.join(sessionsPath(home), "real-slug"),
-      path.join(sessionsPath(home), "linked-slug"),
-    );
-
-    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
-    expect(await exists(path.join(sessionsPath(home), "real-slug", uuid))).toBe(false);
-  });
-
-  it("deleteNative removes a symlinked session directory's real target and the link", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    await writeTranscript(home, OTHER_SLUG, uuid, compress('{"type":"session"}'));
-    const link = path.join(sessionsPath(home), SLUG, uuid);
-    await mkdir(path.join(sessionsPath(home), SLUG), { recursive: true });
-    await linkDirectory(path.join(sessionsPath(home), OTHER_SLUG, uuid), link);
-
-    expect(await dshAdapter.deleteNative!(target(uuid), deps(home))).toBe("deleted");
-    expect(await exists(path.join(sessionsPath(home), OTHER_SLUG, uuid))).toBe(false);
-    expect(await exists(link)).toBe(false);
-  });
-
-  it("an unresolvable slug symlink throws instead of reporting missing", async () => {
-    const home = await makeHome();
-    await mkdir(sessionsPath(home), { recursive: true });
-    await linkDirectory(
-      path.join(home, "missing-slug-target"),
-      path.join(sessionsPath(home), "dangling-slug"),
-    );
-    await expect(dshAdapter.deleteNative!(target(randomUUID()), deps(home))).rejects.toThrow(
-      /fail-closed/,
-    );
-  });
-
-  it("an outside-root slug symlink throws and never deletes the outside data", async () => {
-    const home = await makeHome();
-    const uuid = randomUUID();
-    const outside = path.join(home, "outside-slug");
-    await mkdir(path.join(outside, uuid), { recursive: true });
-    await writeFile(path.join(outside, uuid, "session.v4.jsonl.zstd"), compress('{"type":"session"}'));
-    await mkdir(sessionsPath(home), { recursive: true });
-    await linkDirectory(outside, path.join(sessionsPath(home), "outlink"));
-
-    await expect(dshAdapter.deleteNative!(target(uuid), deps(home))).rejects.toThrow(/fail-closed/);
-    expect(await exists(path.join(outside, uuid, "session.v4.jsonl.zstd"))).toBe(true);
-  });
-
   it("the scan warns about an unverifiable slug symlink and still scans the rest", async () => {
     const home = await makeHome();
     const uuid = randomUUID();

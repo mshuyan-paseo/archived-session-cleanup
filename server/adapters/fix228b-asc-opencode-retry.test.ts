@@ -1,80 +1,141 @@
-import { mkdir, mkdtemp, readdir, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
-import { cleanupArchivedAgent, type ArchivedAgentRecord } from "../cleanup";
+import type { ArchivedAgentRecord } from "../cleanup";
+import { createResidualLedger } from "../cleanup/ledger";
+import { createRecordEngine } from "../cleanup/record-engine";
+import type { ProviderLifecycleAdapter as FrozenAdapter } from "../cleanup/types";
 import type { RunCommand } from "../run-command";
 import { opencodeAdapter } from "./opencode";
-import { deleteProviderSession } from "./registry";
+import { lifecycleTarget, makeAsc232Temp, pathExists, removeTemp } from "./asc232-test-kit";
 import type { AdapterDependencies } from "./types";
 
 /**
- * 228-B / ASC-1 regression: an OpenCode retry whose CLI now answers
- * "session not found" must still verify the DB row read-only, still clean the
- * session-keyed storage residue, and must NEVER report "missing" while a row
- * survives or while storage cleanup keeps failing (the Paseo record and the
- * residual queue stay retryable until everything is really gone).
+ * 228-B / ASC-1 regression, migrated to the frozen 229-5 `inspect`/`purge`
+ * interface by dispatch 232-A/232 final (the former direct three-state
+ * entry points were removed by the service rewrite and the 232 closeout):
  *
- * RED LINE: every fixture lives in a fresh mkdtemp home; the real OpenCode
- * data root is never read or written.
+ * - a retry whose CLI now answers "session not found" must still clean the
+ *   session-keyed storage residue;
+ * - a CLI "not found" is only a claim: a surviving DB row or an unverifiable
+ *   DB never becomes clean;
+ * - `part/<msgId>/` is deleted before `message/<sid>/`, which stays as the
+ *   retry index until every part is gone;
+ * - a thrown storage error whose text merely contains "not found" is never
+ *   re-typed into a missing/clean verdict — the engine re-inspects and keeps
+ *   the Paseo record.
+ *
+ * RED LINE: every fixture lives in a fresh mkdtemp home with synthetic data;
+ * the real OpenCode data root is never read or written.
  */
 
 const SID = "ses_fix228b_retry";
-let home: string;
+const tempDirs: string[] = [];
 
-beforeEach(async () => {
-  home = await mkdtemp(path.join(tmpdir(), "paseo-asc-opencode-228b-"));
+async function makeTemp(label: string): Promise<string> {
+  const dir = await makeAsc232Temp(label);
+  tempDirs.push(dir);
+  return dir;
+}
+
+/** Only `rm` is wrapped, solely for the sixths hostile-error-text scenario. */
+const rmFaults = vi.hoisted(() => new Map<string, Error>());
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    async rm(...args: Parameters<typeof actual.rm>) {
+      const injected = rmFaults.get(path.resolve(String(args[0])));
+      if (injected) throw injected;
+      return actual.rm(...args);
+    },
+  };
 });
 
 afterEach(async () => {
-  await rm(home, { recursive: true, force: true });
+  rmFaults.clear();
+  while (tempDirs.length > 0) await removeTemp(tempDirs.pop()!);
 });
 
-function dataRoot(): string {
+function dataRoot(home: string): string {
   return path.join(home, ".local", "share", "opencode");
 }
-
-function storageRoot(): string {
-  return path.join(dataRoot(), "storage");
+function storageRoot(home: string): string {
+  return path.join(home, ".local", "share", "opencode", "storage");
 }
 
-function record(): ArchivedAgentRecord {
+function recordFor(home: string): ArchivedAgentRecord {
   return {
     id: "agent-opencode-228b",
     provider: "opencode",
-    cwd: path.join(home, "project"),
+    cwd: home,
     archivedAt: "2026-12-24T00:00:00.000Z",
     persistence: { provider: "opencode", sessionId: SID },
   };
 }
 
-async function exists(target: string): Promise<boolean> {
-  try {
-    await stat(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function makeSessionDb(dbPath: string, sessionIds: string[]): Promise<void> {
   await mkdir(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec("CREATE TABLE session (id TEXT PRIMARY KEY)");
-  const insert = db.prepare("INSERT INTO session (id) VALUES (?)");
-  for (const id of sessionIds) insert.run(id);
-  db.close();
+  try {
+    db.exec("CREATE TABLE session (id TEXT PRIMARY KEY)");
+    const insert = db.prepare("INSERT INTO session (id) VALUES (?)");
+    for (const id of sessionIds) insert.run(id);
+  } finally {
+    db.close();
+  }
 }
 
-function baseDeps(runCommand: RunCommand): AdapterDependencies {
+function deleteSessionRow(dbPath: string, id: string): void {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare("DELETE FROM session WHERE id = ?").run(id);
+  } finally {
+    db.close();
+  }
+}
+
+function baseDeps(home: string, runCommand: RunCommand): AdapterDependencies {
   return {
     home,
     env: {},
     runCommand,
     openCodeVersion: { supportsStandalone: async () => false },
   };
+}
+
+function boundOpenCode(dependencies: AdapterDependencies): FrozenAdapter {
+  return {
+    id: opencodeAdapter.id,
+    matches: (provider) => opencodeAdapter.matches(provider),
+    hardDelete: opencodeAdapter.hardDelete,
+    inspect: (target) => opencodeAdapter.inspect(target, dependencies),
+    purge: (target) => opencodeAdapter.purge(target, dependencies),
+  };
+}
+
+async function makeEngine(home: string, dependencies: AdapterDependencies) {
+  const dir = await makeTemp("fix228b-ledger");
+  const ledger = createResidualLedger({
+    filePath: path.join(dir, "residual-ledger.v2.json"),
+    now: () => new Date("2026-12-24T12:00:00.000Z"),
+    logger: { warn: () => {} },
+  });
+  await ledger.load();
+  const adapter = boundOpenCode(dependencies);
+  const paseoDeletedIds: string[] = [];
+  const engine = createRecordEngine({
+    ledger,
+    getAdapter: (provider) => (provider === "opencode" ? adapter : null),
+    deletePaseoAgent: async (record) => {
+      paseoDeletedIds.push(record.id);
+    },
+    now: () => new Date("2026-12-24T12:00:00.000Z"),
+  });
+  return { engine, ledger, paseoDeletedIds };
 }
 
 interface Fixture {
@@ -86,17 +147,11 @@ interface Fixture {
   unrelated: string;
   outside: string;
   outsidePayload: string;
-  messageLink: string;
 }
 
-/**
- * Storage residue the real CLI leaves behind: session_diff, a legacy session
- * layout file, message/<sid>/ with message JSON files, and the part/<msgId>/
- * directories keyed by those message ids. `message/<sid>` is a real directory
- * junction/symlink to an outside payload for the transient-obstacle scenario.
- */
-async function makeResidue(withMessageLink: boolean): Promise<Fixture> {
-  const storage = storageRoot();
+/** CLI-leaves-behind storage residue: diff, legacy layout, message index, parts. */
+async function makeResidue(home: string): Promise<Fixture> {
+  const storage = storageRoot(home);
   const diff = path.join(storage, "session_diff", `${SID}.json`);
   const legacy = path.join(storage, "session", "info", `${SID}.json`);
   const messageDir = path.join(storage, "message", SID);
@@ -105,177 +160,182 @@ async function makeResidue(withMessageLink: boolean): Promise<Fixture> {
   const unrelated = path.join(storage, "session_diff", "ses_other_228b.json");
   const outside = path.join(home, "outside-opencode-messages");
   const outsidePayload = path.join(outside, "msg_228b_1.json");
-  const messageLink = messageDir;
   await mkdir(path.dirname(diff), { recursive: true });
   await mkdir(path.dirname(legacy), { recursive: true });
-  await mkdir(path.join(storage, "message"), { recursive: true });
+  await mkdir(partDir, { recursive: true });
+  await mkdir(part2Dir, { recursive: true });
   await writeFile(diff, "{}");
   await writeFile(legacy, "{}");
   await writeFile(unrelated, "{}");
-  if (withMessageLink) {
-    await mkdir(outside, { recursive: true });
-    await writeFile(outsidePayload, "precious synthetic payload");
-    await symlink(outside, messageDir, process.platform === "win32" ? "junction" : "dir");
-  } else {
-    await mkdir(partDir, { recursive: true });
-    await mkdir(part2Dir, { recursive: true });
-    await writeFile(path.join(partDir, "part_1.json"), "{}");
-    await writeFile(path.join(part2Dir, "part_2.json"), "{}");
-    await mkdir(messageDir, { recursive: true });
-    await writeFile(path.join(messageDir, "msg_228b_1.json"), "{}");
-    await writeFile(path.join(messageDir, "msg_228b_2.json"), "{}");
-  }
-  return { diff, legacy, messageDir, partDir, part2Dir, unrelated, outside, outsidePayload, messageLink };
+  await writeFile(path.join(partDir, "part_1.json"), "{}");
+  await writeFile(path.join(part2Dir, "part_2.json"), "{}");
+  await mkdir(messageDir, { recursive: true });
+  await writeFile(path.join(messageDir, "msg_228b_1.json"), "{}");
+  await writeFile(path.join(messageDir, "msg_228b_2.json"), "{}");
+  await mkdir(outside, { recursive: true });
+  await writeFile(outsidePayload, "precious synthetic payload");
+  return { diff, legacy, messageDir, partDir, part2Dir, unrelated, outside, outsidePayload };
 }
 
-/** Remove ONLY the junction/symlink entry; the outside payload is untouched. */
-async function removeLink(linkPath: string): Promise<void> {
-  if (process.platform === "win32") await rmdir(linkPath);
-  else await unlink(linkPath);
+async function removeDirectoryLink(link: string): Promise<void> {
+  if (process.platform === "win32") await rmdir(link);
+  else await unlink(link);
 }
 
-describe("228-B ASC-1: OpenCode CLI not-found retries never skip residue cleanup", () => {
-  test("two failed retries keep the Paseo record and residue; only the clean third retry reports missing and deletes it", async () => {
-    await makeSessionDb(path.join(dataRoot(), "opencode.db"), [SID, "ses_other_228b"]);
-    const residue = await makeResidue(true);
-    const cliCalls: string[][] = [];
-    const runCommand: RunCommand = async (_command, args) => {
-      cliCalls.push([...args]);
-      // Attempt 1: the upstream CLI really removes the DB row, then exits 0.
-      if (cliCalls.length === 1) {
-        const db = new DatabaseSync(path.join(dataRoot(), "opencode.db"));
-        db.prepare("DELETE FROM session WHERE id = ?").run(SID);
-        db.close();
-        return { stdout: "", stderr: "" };
-      }
-      // Later attempts: the DB row is already gone, so the real CLI fails with not found.
-      throw new Error(`Error: Session not found: ${SID}`);
+describe("228-B ASC-1 migrated to inspect/purge: OpenCode not-found retries never skip residue cleanup", () => {
+  test("1. two failed retries keep the Paseo record and all residue; only the clean third retry deletes Paseo", async () => {
+    const home = await makeTemp("fix228b-retry");
+    const dbPath = path.join(dataRoot(home), "opencode.db");
+    await makeSessionDb(dbPath, [SID, "ses_other_228b"]);
+    const residue = await makeResidue(home);
+    let cliCalls = 0;
+    const runCommand: RunCommand = async () => {
+      cliCalls += 1;
+      if (cliCalls === 1) throw new Error("Error: database is locked (another process is using it)");
+      if (cliCalls === 2) throw new Error("EBUSY: resource busy or locked");
+      deleteSessionRow(dbPath, SID);
+      return { stdout: "", stderr: "" };
     };
-    const deps = baseDeps(runCommand);
-    const paseoDeletedIds: string[] = [];
-    const providerResults: string[] = [];
-    const runCleanup = () =>
-      cleanupArchivedAgent({
-        record: record(),
-        allRecords: [record()],
-        dependencies: {
-          deleteProviderSession: async (target) => {
-            const result = await deleteProviderSession(target, deps);
-            providerResults.push(result);
-            return result;
-          },
-          deletePaseoAgent: async (agentId) => {
-            paseoDeletedIds.push(agentId);
-          },
-        },
-      });
+    const deps = baseDeps(home, runCommand);
+    const { engine, paseoDeletedIds } = await makeEngine(home, deps);
 
-    // Attempt 1: CLI success + DB row really gone, but storage/message/<sid> is a
-    // junction the cleanup refuses; session_diff was already removed before the failure.
-    const first = await runCleanup();
-    expect(first.status).toBe("provider_failed");
-    expect(first.paseoDeleted).toBe(false);
-    expect(first.providerDeleted).toBe(false);
-    // cleanupArchivedAgent returns the display-sanitized refusal text (the raw
-    // adapter rejection is asserted verbatim in the sweep test below).
-    expect(first.error).toMatch(/Refusing OpenCode storage cleanup/);
-    expect(paseoDeletedIds).toEqual([]);
-    expect(providerResults).toEqual([]);
-    expect(cliCalls).toHaveLength(1);
-    expect(cliCalls[0]).toEqual(["session", "delete", SID]);
-    expect(await exists(residue.diff)).toBe(false);
-    expect(await exists(residue.outsidePayload)).toBe(true);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const receipt = await engine.cleanupArchived(recordFor(home));
+      expect(receipt.status).toBe("failed");
+      expect(receipt.providerDeleted).toBe(false);
+      expect(receipt.paseoDeleted).toBe(false);
+      expect(paseoDeletedIds).toEqual([]);
+      expect(cliCalls).toBe(attempt);
+      // Nothing was deleted on a failed attempt; the CLI failure is in the receipt.
+      expect(await pathExists(residue.diff)).toBe(true);
+      expect(await pathExists(residue.legacy)).toBe(true);
+      expect(await pathExists(residue.messageDir)).toBe(true);
+      expect(await pathExists(residue.partDir)).toBe(true);
+      expect(await pathExists(residue.part2Dir)).toBe(true);
+      expect(receipt.error).toMatch(/locked|EBUSY|busy/);
+    }
 
-    // Attempt 2: the CLI now reports not found. The DB row IS gone, but the same
-    // storage obstacle still fails cleanup: the retry must throw, never "missing".
-    const second = await runCleanup();
-    expect(cliCalls).toHaveLength(2);
-    expect(cliCalls[1]).toEqual(["session", "delete", SID]);
-    expect(second.status).toBe("provider_failed");
-    expect(second.paseoDeleted).toBe(false);
-    expect(second.providerDeleted).toBe(false);
-    expect(second.error).toMatch(/Refusing OpenCode storage cleanup/);
-    expect(paseoDeletedIds).toEqual([]);
-    expect(providerResults).toEqual([]);
-    expect(await exists(residue.outsidePayload)).toBe(true);
-    expect((await readdir(path.join(storageRoot(), "message"))).includes(SID)).toBe(true);
-
-    // Obstacle removed by the user/OS: the third attempt must now clean everything,
-    // report "missing", and only then delete the Paseo record.
-    await removeLink(residue.messageLink);
-    expect(await exists(residue.outsidePayload)).toBe(true);
-    const third = await runCleanup();
-    expect(cliCalls).toHaveLength(3);
-    expect(providerResults).toEqual(["missing"]);
+    const third = await engine.cleanupArchived(recordFor(home));
+    expect(cliCalls).toBe(3);
     expect(third.status).toBe("deleted");
     expect(third.providerDeleted).toBe(true);
     expect(third.paseoDeleted).toBe(true);
+    expect(third.nativeClean).toBe(true);
     expect(third.error).toBeNull();
     expect(paseoDeletedIds).toEqual(["agent-opencode-228b"]);
-    expect(await exists(residue.legacy)).toBe(false);
-    expect(await exists(residue.partDir)).toBe(false);
-    expect(await exists(residue.part2Dir)).toBe(false);
-    expect(await exists(residue.outsidePayload)).toBe(true);
-    expect(await exists(residue.unrelated)).toBe(true);
+    for (const p of [residue.diff, residue.legacy, residue.messageDir, residue.partDir, residue.part2Dir]) {
+      expect(await pathExists(p)).toBe(false);
+    }
+    expect(await pathExists(residue.unrelated)).toBe(true);
+    expect(await pathExists(residue.outsidePayload)).toBe(true);
+    expect(await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps)).toEqual({ verdict: "clean" });
   });
 
-  test("CLI says not found but the DB row survives: throws still-present, never returns missing, touches no storage and keeps the Paseo record", async () => {
-    await makeSessionDb(path.join(dataRoot(), "opencode.db"), [SID]);
-    const residue = await makeResidue(false);
+  test("2. CLI says not found but the DB row survives: storage cleanup may run, yet fresh inspect stays present, purge reports no clean, and the Paseo record is retained", async () => {
+    const home = await makeTemp("fix228b-row-survives");
+    const dbPath = path.join(dataRoot(home), "opencode.db");
+    await makeSessionDb(dbPath, [SID]);
+    const residue = await makeResidue(home);
+    let cliCalls = 0;
     const runCommand: RunCommand = async () => {
+      cliCalls += 1;
       throw new Error(`Error: Session not found: ${SID}`);
     };
-    const deps = baseDeps(runCommand);
-    await expect(deleteProviderSession(record(), deps)).rejects.toThrow(/still present/);
-    expect(await exists(residue.diff)).toBe(true);
-    expect(await exists(residue.legacy)).toBe(true);
-    expect(await exists(path.join(residue.messageDir, "msg_228b_1.json"))).toBe(true);
+    const deps = baseDeps(home, runCommand);
 
-    const paseoDeletedIds: string[] = [];
-    const result = await cleanupArchivedAgent({
-      record: record(),
-      allRecords: [record()],
-      dependencies: {
-        deleteProviderSession: (target) => deleteProviderSession(target, deps),
-        deletePaseoAgent: async (id) => {
-          paseoDeletedIds.push(id);
-        },
-      },
-    });
-    expect(result.status).toBe("provider_failed");
-    expect(result.paseoDeleted).toBe(false);
-    expect(result.providerDeleted).toBe(false);
-    expect(result.error).toMatch(/still present/);
+    const before = await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps);
+    expect(before.verdict).toBe("present");
+    // Deletion-only purge swallows the CLI's "not found" claim as a claim and
+    // cleans storage residue; it never returns a verdict.
+    expect(await opencodeAdapter.purge(lifecycleTarget("opencode", SID, home), deps)).toEqual({});
+    expect(cliCalls).toBe(1);
+    expect(await pathExists(residue.diff)).toBe(false);
+    expect(await pathExists(residue.messageDir)).toBe(false);
+    expect(await pathExists(residue.partDir)).toBe(false);
+    expect(await pathExists(residue.unrelated)).toBe(true);
+    // The surviving DB row still blocks: fresh inspect is present, never clean.
+    const after = await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps);
+    expect(after.verdict).toBe("present");
+    expect(after.verdict === "present" ? after.residues : []).toEqual([
+      { category: "opencode.db_row", location: "opencode data: opencode.db: session(id)" },
+    ]);
+
+    const { engine, paseoDeletedIds } = await makeEngine(home, deps);
+    const receipt = await engine.cleanupArchived(recordFor(home));
+    expect(cliCalls).toBe(2);
+    expect(receipt.status).toBe("failed");
+    expect(receipt.providerDeleted).toBe(false);
+    expect(receipt.paseoDeleted).toBe(false);
+    expect(receipt.nativeClean).toBe(false);
+    expect(receipt.error).toMatch(/残留/);
+    expect(receipt.residues).toEqual([
+      { category: "opencode.db_row", location: "opencode data: opencode.db: session(id)" },
+    ]);
     expect(paseoDeletedIds).toEqual([]);
   });
 
-  test("CLI says not found, DB row is really gone and storage cleanup succeeds: all session residue is removed before missing is returned", async () => {
-    await makeSessionDb(path.join(dataRoot(), "opencode.db"), ["ses_other_228b"]);
-    const residue = await makeResidue(false);
+  test("3. CLI says not found, DB row is really gone and storage cleanup succeeds: purge returns {} only after removing all residue, inspect is clean, engine then deletes Paseo", async () => {
+    const home = await makeTemp("fix228b-clean");
+    await makeSessionDb(path.join(dataRoot(home), "opencode.db"), ["ses_other_228b"]);
+    const residue = await makeResidue(home);
+    let cliCalls = 0;
     const runCommand: RunCommand = async () => {
+      cliCalls += 1;
       throw new Error(`Error: Session not found: ${SID}`);
     };
-    expect(await deleteProviderSession(record(), baseDeps(runCommand))).toBe("missing");
-    expect(await exists(residue.diff)).toBe(false);
-    expect(await exists(residue.legacy)).toBe(false);
-    expect(await exists(residue.messageDir)).toBe(false);
-    expect(await exists(residue.partDir)).toBe(false);
-    expect(await exists(residue.part2Dir)).toBe(false);
-    expect(await exists(residue.unrelated)).toBe(true);
+    const deps = baseDeps(home, runCommand);
+
+    expect(await opencodeAdapter.purge(lifecycleTarget("opencode", SID, home), deps)).toEqual({});
+    expect(cliCalls).toBe(1);
+    for (const p of [residue.diff, residue.legacy, residue.messageDir, residue.partDir, residue.part2Dir]) {
+      expect(await pathExists(p)).toBe(false);
+    }
+    expect(await pathExists(residue.unrelated)).toBe(true);
+    expect(await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps)).toEqual({ verdict: "clean" });
+
+    // Recreate the storage-only residue and drive the full archived flow.
+    await makeResidue(home);
+    const { engine, paseoDeletedIds } = await makeEngine(home, deps);
+    const receipt = await engine.cleanupArchived(recordFor(home));
+    expect(cliCalls).toBe(2);
+    expect(receipt.status).toBe("deleted");
+    expect(receipt.providerDeleted).toBe(true);
+    expect(receipt.paseoDeleted).toBe(true);
+    expect(receipt.nativeClean).toBe(true);
+    expect(paseoDeletedIds).toEqual(["agent-opencode-228b"]);
+    expect(await pathExists(residue.messageDir)).toBe(false);
+    expect(await pathExists(residue.part2Dir)).toBe(false);
   });
 
-  test("CLI says not found while the DB cannot be verified: fails closed as unverified, never missing", async () => {
-    await mkdir(dataRoot(), { recursive: true });
-    await writeFile(path.join(dataRoot(), "opencode.db"), "this is not a sqlite file");
+  test("4. CLI says not found while the DB cannot be verified: terminal unknown, zero CLI calls, zero Paseo deletion", async () => {
+    const home = await makeTemp("fix228b-unverified");
+    await mkdir(dataRoot(home), { recursive: true });
+    await writeFile(path.join(dataRoot(home), "opencode.db"), "this is not a sqlite file", "utf8");
+    let cliCalls = 0;
     const runCommand: RunCommand = async () => {
+      cliCalls += 1;
       throw new Error(`Error: Session not found: ${SID}`);
     };
-    await expect(deleteProviderSession(record(), baseDeps(runCommand))).rejects.toThrow(/unverified/);
+    const deps = baseDeps(home, runCommand);
+    const inspected = await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps);
+    expect(inspected).toMatchObject({ verdict: "unknown", terminal: true });
+    expect((inspected as { reason: string }).reason).toMatch(/无法只读|无法核实|损坏|not a database/);
+
+    const { engine, paseoDeletedIds } = await makeEngine(home, deps);
+    const receipt = await engine.cleanupArchived(recordFor(home));
+    expect(cliCalls).toBe(0);
+    expect(receipt.status).toBe("needs_attention");
+    expect(receipt.providerDeleted).toBe(false);
+    expect(receipt.paseoDeleted).toBe(false);
+    expect(receipt.nativeClean).toBe(false);
+    expect(paseoDeletedIds).toEqual([]);
+    expect((await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps)).verdict).toBe("unknown");
   });
 
-  test("a mid-cleanup failure on part/<msgId> keeps message/<sid> as the retry index; the not-found retry still fails until the obstacle is cleared, then cleans every part before missing", async () => {
-    await makeSessionDb(path.join(dataRoot(), "opencode.db"), ["ses_other_228b"]);
-    const storage = storageRoot();
+  test("5. a part/<msgId> symlink obstacle refuses with message/<sid> kept as the retry index; retry still refuses, and after the obstacle is cleared every part is removed before the index", async () => {
+    const home = await makeTemp("fix228b-part-order");
+    await makeSessionDb(path.join(dataRoot(home), "opencode.db"), ["ses_other_228b"]);
+    const storage = storageRoot(home);
     const messageDir = path.join(storage, "message", SID);
     const partDir = path.join(storage, "part", "msg_228b_1");
     const blockedPart = path.join(storage, "part", "msg_228b_2");
@@ -294,59 +354,84 @@ describe("228-B ASC-1: OpenCode CLI not-found retries never skip residue cleanup
       cliCalls += 1;
       throw new Error(`Error: Session not found: ${SID}`);
     };
-    const deps = baseDeps(runCommand);
+    const deps = baseDeps(home, runCommand);
 
-    // Attempt 1: msg_228b_1.json part is removed, then part/<msg_228b_2> is refused.
-    await expect(deleteProviderSession(record(), deps)).rejects.toThrow(/symlink/);
+    const inspected = await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps);
+    expect(inspected.verdict).toBe("present");
+    expect(inspected.verdict === "present" ? inspected.residues : []).toContainEqual({
+      category: "opencode.part",
+      location: "storage/part/msg_228b_2/（符号链接，拒绝清理）",
+    });
+
+    const first = await opencodeAdapter.purge(lifecycleTarget("opencode", SID, home), deps);
+    expect(first.refused?.reason).toMatch(/msg_228b_2.*符号链接/);
     expect(cliCalls).toBe(1);
-    expect(await exists(partDir)).toBe(false);
-    expect(await exists(messageDir)).toBe(true);
-    expect(await exists(outsidePayload)).toBe(true);
+    expect(await pathExists(partDir)).toBe(true);
+    expect(await pathExists(messageDir)).toBe(true);
+    expect(await pathExists(outsidePayload)).toBe(true);
 
-    // Attempt 2: CLI not found, DB row gone; cleanup runs again and still fails.
-    await expect(deleteProviderSession(record(), deps)).rejects.toThrow(/symlink/);
+    const second = await opencodeAdapter.purge(lifecycleTarget("opencode", SID, home), deps);
+    expect(second.refused?.reason).toMatch(/msg_228b_2.*符号链接/);
     expect(cliCalls).toBe(2);
-    expect(await exists(messageDir)).toBe(true);
+    expect(await pathExists(messageDir)).toBe(true);
 
-    // Obstacle cleared: the third cleanup removes every part and the message index last.
-    await removeLink(blockedPart);
-    expect(await deleteProviderSession(record(), deps)).toBe("missing");
+    await removeDirectoryLink(blockedPart);
+    const third = await opencodeAdapter.purge(lifecycleTarget("opencode", SID, home), deps);
+    expect(third).toEqual({});
     expect(cliCalls).toBe(3);
-    expect(await exists(partDir)).toBe(false);
-    expect(await exists(messageDir)).toBe(false);
-    expect(await exists(outsidePayload)).toBe(true);
+    expect(await pathExists(partDir)).toBe(false);
+    expect(await pathExists(messageDir)).toBe(false);
+    expect(await pathExists(outsidePayload)).toBe(true);
+    expect(await opencodeAdapter.inspect(lifecycleTarget("opencode", SID), deps)).toEqual({ verdict: "clean" });
   });
-});
 
-describe("228-B ASC-1 sweep: thrown cleanup errors are never re-typed from free text", () => {
-  test("deleteProviderSession propagates an adapter failure that merely mentions a missing-session phrase", async () => {
-    // The fixture directory name contains "not found": the refusal error text therefore
-    // contains the phrase too. A generic error->missing re-classifier would turn this
-    // failed cleanup (DB row gone, junction residue kept) into a false final success.
+  test("6. a thrown storage error whose text contains 'not found' is never re-typed: purge rejects, engine re-inspects and keeps the record failed, retry after clearing succeeds", async () => {
     const hostileHome = await mkdtemp(path.join(tmpdir(), "paseo-asc-opencode-not found-"));
-    try {
-      const storage = path.join(hostileHome, ".local", "share", "opencode", "storage");
-      const outside = path.join(hostileHome, "outside");
-      await mkdir(path.join(storage, "message"), { recursive: true });
-      await mkdir(outside, { recursive: true });
-      await writeFile(path.join(outside, "msg.json"), "precious");
-      await symlink(outside, path.join(storage, "message", SID), process.platform === "win32" ? "junction" : "dir");
-      const runCommand: RunCommand = async () => ({ stdout: "", stderr: "" });
-      const hostileRecord = { ...record(), cwd: path.join(hostileHome, "project") };
-      const deps: AdapterDependencies = {
-        home: hostileHome,
-        env: {},
-        runCommand,
-        openCodeVersion: { supportsStandalone: async () => false },
-      };
-      await expect(deleteProviderSession(hostileRecord, deps)).rejects.toThrow(/symlink/);
-      expect(await exists(path.join(outside, "msg.json"))).toBe(true);
-      // Direct adapter agreement: the same failure is an error, not a result.
-      await expect(
-        opencodeAdapter.deleteNative!({ record: hostileRecord, nativeSessionId: SID }, deps),
-      ).rejects.toThrow(/symlink/);
-    } finally {
-      await rm(hostileHome, { recursive: true, force: true });
-    }
+    tempDirs.push(hostileHome);
+    await makeSessionDb(path.join(dataRoot(hostileHome), "opencode.db"), ["ses_other_228b"]);
+    const storage = storageRoot(hostileHome);
+    const messageDir = path.join(storage, "message", SID);
+    const partDir = path.join(storage, "part", "msg_228b_1");
+    const precious = path.join(partDir, "precious-part.bin");
+    await mkdir(messageDir, { recursive: true });
+    await writeFile(path.join(messageDir, "msg_228b_1.json"), "{}");
+    await mkdir(partDir, { recursive: true });
+    await writeFile(precious, "precious synthetic payload");
+    const runCommand: RunCommand = async () => ({ stdout: "", stderr: "" });
+    const deps = baseDeps(hostileHome, runCommand);
+    const hostileRecord = recordFor(hostileHome);
+
+    // Error text includes the hostile home directory name "not found".
+    rmFaults.set(
+      path.resolve(partDir),
+      Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${partDir}'`), { code: "EBUSY" }),
+    );
+    await expect(
+      opencodeAdapter.purge(lifecycleTarget("opencode", SID, hostileHome), deps),
+    ).rejects.toThrow(/not found/);
+    expect(await pathExists(precious)).toBe(true);
+    expect(await pathExists(messageDir)).toBe(true);
+
+    const { engine, paseoDeletedIds } = await makeEngine(hostileHome, deps);
+    const failed = await engine.cleanupArchived(hostileRecord);
+    expect(failed.status).toBe("failed");
+    expect(failed.providerDeleted).toBe(false);
+    expect(failed.paseoDeleted).toBe(false);
+    expect(failed.nativeClean).toBe(false);
+    expect(failed.error).toMatch(/清理执行失败/);
+    expect(failed.error).toMatch(/not found|EBUSY|busy|locked/);
+    expect(paseoDeletedIds).toEqual([]);
+    expect(await pathExists(precious)).toBe(true);
+    expect(await pathExists(messageDir)).toBe(true);
+
+    rmFaults.clear();
+    const recovered = await engine.cleanupArchived(hostileRecord);
+    expect(recovered.status).toBe("deleted");
+    expect(recovered.providerDeleted).toBe(true);
+    expect(recovered.paseoDeleted).toBe(true);
+    expect(paseoDeletedIds).toEqual(["agent-opencode-228b"]);
+    expect(await pathExists(partDir)).toBe(false);
+    expect(await pathExists(messageDir)).toBe(false);
+    expect((await stat(path.join(dataRoot(hostileHome), "opencode.db"))).isFile()).toBe(true);
   });
 });

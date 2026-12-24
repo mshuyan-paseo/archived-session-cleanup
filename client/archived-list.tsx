@@ -19,17 +19,7 @@ import { ActivityIndicator, Pressable, View } from "react-native";
 
 import type { ArchivedSessionItem, CleanupResult } from "../shared/contracts";
 import type { AuditSectionStyles } from "./audit-section";
-
-/** Chinese labels for the stable server-side cleanup statuses. */
-const CLEANUP_STATUS_LABELS: Record<CleanupResult["status"], string> = {
-  deleted: "已删除",
-  not_found: "未找到",
-  not_archived: "未归档",
-  provider_unsupported: "Provider 不支持",
-  provider_shared: "Provider 会话被其他会话共享",
-  provider_failed: "Provider 删除失败",
-  paseo_failed: "Paseo 记录删除失败",
-};
+import { formatNoticeText, presentCleanupResult } from "./outcome";
 
 export interface ArchivedListProps {
   theme: PluginSurfaceProps["theme"];
@@ -99,6 +89,13 @@ export function ArchivedList({
   const allSelected = items.length > 0 && selected.size === items.length;
   const someSelected = selected.size > 0 && !allSelected;
   const resultByAgentId = new Map(results.map((result) => [result.agentId, result]));
+  // 229-5: "会话已删除，仍有附属数据" must stay visible after the deleted row
+  // disappears from the refreshed list, so notices are rendered in their own
+  // card derived from the terminal cleanup results.
+  const notices = results.flatMap((result, index) => {
+    const notice = presentCleanupResult(result).notice;
+    return notice ? [{ key: `${result.agentId}-${index}`, notice }] : [];
+  });
   const iconSize = layout.compact ? 20 : 18;
   const checkSize = layout.compact ? 22 : 20;
 
@@ -157,6 +154,7 @@ export function ArchivedList({
         </SettingsRow>
         {items.flatMap((item) => {
           const result = resultByAgentId.get(item.agentId);
+          const outcome = result ? presentCleanupResult(result) : null;
           const isConfirming = confirming === item.agentId;
           const label = item.title?.trim() || item.agentId;
           const rows = [
@@ -167,8 +165,10 @@ export function ArchivedList({
               label={label}
               hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
               error={
-                result && result.status !== "deleted" && result.status !== "not_found"
-                  ? result.error ?? CLEANUP_STATUS_LABELS[result.status]
+                outcome && outcome.tone !== "success" && outcome.status !== "not_found"
+                  ? outcome.tone === "attention"
+                    ? `需处理：${outcome.detail ?? outcome.label}`
+                    : outcome.detail ?? outcome.label
                   : null
               }
               testID={`archived-session-${item.agentId}`}
@@ -323,6 +323,25 @@ export function ArchivedList({
             onPress={onContinue}
             disabled={busy}
           />
+        </SettingsCard>
+      ) : null}
+
+      {notices.length > 0 ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="cleanup-notices"
+            label={`清理结果提示（${notices.length}）`}
+            hint="以下会话已删除，但底层仍有附属数据；附属数据不会自动删除。"
+          />
+          {notices.map((entry, index) => (
+            <SettingsRow
+              key={entry.key}
+              testID={`cleanup-notice-${index}`}
+              label={entry.notice.message}
+              hint={formatNoticeText(entry.notice).split("\n").slice(1).join("\n")}
+              error={null}
+            />
+          ))}
         </SettingsCard>
       ) : null}
 

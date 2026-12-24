@@ -10,6 +10,90 @@ import { z } from "zod";
  */
 export const MAX_BATCH_SIZE = 200;
 
+// ---------------------------------------------------------------------------
+// 229-5 (R86): residual ledger references, read-only receipts and notices.
+//
+// Additive only: every field below is optional on the existing result/audit
+// shapes, so an older server (which never sends them) keeps parsing and an
+// older client keeps compiling. The ONLY way to confirm cleanup of a persisted
+// residual is `residualRefSchema` (`recordId` + `generation`): `recordId`
+// carries a random component, so a confirmation captured before a corrupt
+// ledger rebuild can never match the rebuilt record.
+// ---------------------------------------------------------------------------
+
+/** Stable identity of ONE residual ledger record generation. */
+export const residualRefSchema = z.object({
+  recordId: z.string().min(1),
+  generation: z.number().int().positive(),
+});
+
+/** Redacted relative residue label shown to the user (never raw secrets/paths). */
+export const residueViewSchema = z.object({
+  category: z.string(),
+  location: z.string(),
+});
+
+/** The only three persisted residual states (no persisted native_clean). */
+export const residualStateSchema = z.enum(["pending", "purging", "needs_attention"]);
+
+/**
+ * Truthful notice attached when the native session is gone but ancillary data
+ * (Antigravity brain/annotations/implicit/presence/jetbox …) still exists.
+ * `message` is "会话已删除，仍有附属数据"; `hint` points at 一致性体检.
+ */
+export const recordNoticeSchema = z.object({
+  code: z.literal("deleted_with_ancillary_residue"),
+  message: z.string(),
+  hint: z.string().default(""),
+  categories: z.array(z.string()).default([]),
+  residues: z.array(residueViewSchema).default([]),
+});
+
+/** Result/receipt vocabulary of the 229-5 record engine (server/cleanup/types.ts). */
+export const recordReceiptStatusSchema = z.enum([
+  "deleted",
+  "verified_absent",
+  "reopened",
+  "needs_attention",
+  "failed",
+  "cancelled",
+  "skipped",
+]);
+
+/**
+ * Authoritative per-target receipt returned by the record engine. New servers
+ * attach it to cleanup/repair rows and return it from the re-check RPC; older
+ * servers omit it and new clients fall back to the legacy status fields.
+ */
+export const recordReceiptSchema = z.object({
+  targetId: z.string(),
+  ref: residualRefSchema.optional(),
+  status: recordReceiptStatusSchema,
+  providerDeleted: z.boolean(),
+  paseoDeleted: z.boolean(),
+  nativeClean: z.boolean(),
+  error: z.string().nullable(),
+  /** Machine-readable reason: not_found | stale | state | purging | guard | not_allowed | persistence | residue_present | inspect_retryable | not_needs_attention | refused text … */
+  reason: z.string().optional(),
+  residues: z.array(residueViewSchema).optional(),
+  notice: recordNoticeSchema.optional(),
+  attemptId: z.string().optional(),
+  recovered: z.boolean().optional(),
+});
+
+/** Runtime guard for the confirmation identity (both fields must be valid). */
+export function isResidualRef(value: unknown): value is z.output<typeof residualRefSchema> {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as { recordId?: unknown; generation?: unknown };
+  return (
+    typeof candidate.recordId === "string" &&
+    candidate.recordId.length > 0 &&
+    typeof candidate.generation === "number" &&
+    Number.isInteger(candidate.generation) &&
+    candidate.generation > 0
+  );
+}
+
 export const archivedSessionItemSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
@@ -35,6 +119,13 @@ export const cleanupResultSchema = z.object({
   /** Pre-extracted before deletion so the audit log never records nulls. */
   provider: z.string().nullable(),
   nativeSessionId: z.string().nullable(),
+  /**
+   * 229-5: authoritative engine receipt (deleted / failed / needs_attention /
+   * cancelled / skipped + redacted reason, blocking residues and ancillary
+   * notice). Older servers omit it; legacy `status`/`error` stay populated for
+   * display compatibility and fallback.
+   */
+  receipt: recordReceiptSchema.optional(),
 });
 
 export const listArchivedSessions = defineRpc({
@@ -142,6 +233,18 @@ export const uncleanedNativeResidualSchema = z.object({
   nativeSessionId: z.string(),
   detectedAt: z.string(),
   lastError: z.string().nullable(),
+  /**
+   * 229-5 additive fields (absent on older servers):
+   * - `ref`: ledger identity required to confirm cleanup of this record;
+   * - `state`: pending (待清理) | purging (清理中) | needs_attention (需处理);
+   * - `reason`: redacted explanation for needs_attention / last failure;
+   * - `residueLocations`: redacted relative labels where residue remains.
+   * A needs_attention record without `ref` cannot be re-checked or confirmed.
+   */
+  ref: residualRefSchema.optional(),
+  state: residualStateSchema.optional(),
+  reason: z.string().nullable().optional(),
+  residueLocations: z.array(residueViewSchema).optional(),
 });
 
 export const auditCountsSchema = z.object({
@@ -172,6 +275,25 @@ export const repairResultSchema = z.object({
   action: z.string(),
   status: z.enum(["planned", "repaired", "skipped", "failed"]),
   error: z.string().nullable(),
+  /**
+   * 229-5: a dry-run preview row for a persisted residual carries the ledger
+   * `ref` the user is confirming. Planned rows without a valid `ref` must not
+   * be confirmed by new clients (old servers never send it).
+   */
+  ref: residualRefSchema.optional(),
+  /** Ledger state observed by the preview (planned rows are pending). */
+  state: residualStateSchema.optional(),
+  /** Preview reason for rows that cannot be acted on (needs_attention etc.). */
+  reason: z.string().optional(),
+  /** Blocking residues observed by the preview (redacted labels). */
+  residues: z.array(residueViewSchema).optional(),
+  /**
+   * 229-5: authoritative executor receipt for an executed row (residual
+   * cleanup). Status mapping for the legacy `status` field:
+   * deleted/verified_absent → repaired; failed → failed; everything else →
+   * skipped. Older servers omit it.
+   */
+  receipt: recordReceiptSchema.optional(),
 });
 
 /**
@@ -206,8 +328,18 @@ export const consistencyRepairRpc = defineRpc({
        * time budget as a cleanup batch (the client splits larger previews).
        */
       confirmTargetIds: z.array(z.string()).max(MAX_BATCH_SIZE).optional(),
-      /** Optional per-residual generation fingerprints captured from the dry-run preview. */
+      /**
+       * Optional per-residual generation fingerprints captured from the dry-run preview.
+       * @deprecated 229-5: legacy only. Accepted for old clients/tests; it is NOT a
+       * valid confirmation identity for `uncleanedNativeResiduals` anymore.
+       */
       confirmResidualGenerations: z.array(residualGenerationSchema).max(MAX_BATCH_SIZE).optional(),
+      /**
+       * 229-5: authoritative confirmation identity for persisted residual records
+       * (`{recordId, generation}` captured from the dry-run preview rows' `ref`).
+       * Required when `dryRun:false` executes `uncleanedNativeResiduals`.
+       */
+      confirmResidualRefs: z.array(residualRefSchema).max(MAX_BATCH_SIZE).optional(),
     })
     .superRefine((value, ctx) => {
       const irreversible =
@@ -222,7 +354,21 @@ export const consistencyRepairRpc = defineRpc({
           code: "custom",
           message:
             "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation",
-          path: ["confirmTargetIds"],
+            path: ["confirmTargetIds"],
+        });
+      }
+      // 229-5: a residual confirmation without `recordId + generation` references
+      // is refused at parse time (old clients only send agentId/fingerprints).
+      if (
+        value.dryRun === false &&
+        value.categories.includes("uncleanedNativeResiduals") &&
+        (!value.confirmResidualRefs || value.confirmResidualRefs.length === 0)
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message:
+            "Residual cleanup requires confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again",
+          path: ["confirmResidualRefs"],
         });
       }
     }),
@@ -237,6 +383,24 @@ export const consistencyRepairRpc = defineRpc({
   }),
 });
 
+/**
+ * 229-5 E10: user-triggered "重新检查" for one `needs_attention` ledger record.
+ * Read-only inspect only — it NEVER purges anything. The returned receipt tells
+ * the client what happened:
+ *  - verified_absent: residue verified gone, record removed (notice may be set);
+ *  - reopened: residue still present (reason "residue_present") or retryable
+ *    unknown (reason "inspect_retryable") → record is pending again, but no
+ *    purge was started: the user still has to preview + confirm to delete;
+ *  - needs_attention: still blocked, reason/residues updated;
+ *  - skipped: not_found / not_needs_attention / state changed → refresh;
+ *  - failed: the write or check failed, nothing was deleted.
+ */
+export const recheckResidualRpc = defineRpc({
+  name: "archived-cleanup.residual.recheck",
+  input: residualRefSchema,
+  output: z.object({ receipt: recordReceiptSchema }),
+});
+
 export type AuditCategory = z.output<typeof auditCategorySchema>;
 export type OrphanWorkspaceAgent = z.output<typeof orphanWorkspaceAgentSchema>;
 export type CrossHostOrphanChild = z.output<typeof crossHostOrphanChildSchema>;
@@ -247,6 +411,13 @@ export type ConsistencyAuditReport = z.output<typeof consistencyAuditRpc.output>
 export type RepairResult = z.output<typeof repairResultSchema>;
 export type ConsistencyRepairReport = z.output<typeof consistencyRepairRpc.output>;
 export type ResidualGeneration = z.output<typeof residualGenerationSchema>;
+export type ResidualRef = z.output<typeof residualRefSchema>;
+export type ResidueView = z.output<typeof residueViewSchema>;
+export type ResidualState = z.output<typeof residualStateSchema>;
+export type RecordNotice = z.output<typeof recordNoticeSchema>;
+export type RecordReceiptStatus = z.output<typeof recordReceiptStatusSchema>;
+export type RecordReceipt = z.output<typeof recordReceiptSchema>;
+export type ResidualRecheckReport = z.output<typeof recheckResidualRpc.output>;
 
 // ---------------------------------------------------------------------------
 // Fix-ASC-Timeout: server-side single-flight background operations.
@@ -319,7 +490,10 @@ const operationRepairInputSchema = z
     categories: z.array(auditCategorySchema).min(1),
     dryRun: z.boolean().default(true),
     confirmTargetIds: z.array(z.string()).max(MAX_OPERATION_TARGETS).optional(),
+    /** @deprecated 229-5: legacy fingerprints, not a valid residual confirmation identity. */
     confirmResidualGenerations: z.array(residualGenerationSchema).max(MAX_OPERATION_TARGETS).optional(),
+    /** 229-5: authoritative residual confirmation identity (`{recordId, generation}`). */
+    confirmResidualRefs: z.array(residualRefSchema).max(MAX_OPERATION_TARGETS).optional(),
   })
   .superRefine((value, ctx) => {
     const irreversible =
@@ -335,6 +509,18 @@ const operationRepairInputSchema = z
         message:
           "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation",
         path: ["confirmTargetIds"],
+      });
+    }
+    if (
+      value.dryRun === false &&
+      value.categories.includes("uncleanedNativeResiduals") &&
+      (!value.confirmResidualRefs || value.confirmResidualRefs.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "Residual cleanup requires confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again",
+        path: ["confirmResidualRefs"],
       });
     }
   });

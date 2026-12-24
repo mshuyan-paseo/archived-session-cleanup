@@ -22,8 +22,18 @@ import type {
   ConsistencyAuditReport,
   OperationSnapshot,
   RepairResult,
+  ResidualRef,
   ResidualGeneration,
+  UncleanedNativeResidual,
 } from "../shared/contracts";
+import { isResidualRef } from "../shared/contracts";
+import {
+  formatNeedsAttentionDetail,
+  formatNoticeText,
+  formatResidueLines,
+  presentRepairResult,
+  residualRefKey,
+} from "./outcome";
 
 export const AUDIT_CATEGORIES: readonly AuditCategory[] = [
   "orphanWorkspaceAgents",
@@ -54,14 +64,6 @@ export const HARD_DELETE_CATEGORIES: ReadonlySet<AuditCategory> = new Set([
   "uncleanedNativeResiduals",
 ]);
 
-/** Chinese labels for the stable server-side repair statuses. */
-const REPAIR_STATUS_LABELS: Record<RepairResult["status"], string> = {
-  planned: "计划",
-  repaired: "已修复",
-  skipped: "跳过",
-  failed: "失败",
-};
-
 /** Non-failed repair results shown before the user expands the full list. */
 const REPAIR_RESULT_PREVIEW_LIMIT = 5;
 
@@ -81,8 +83,14 @@ export interface HardDeleteConfirm {
    * 218-A / ASC-Z2-01: for residual targets, the exact queue-generation fingerprints shown by
    * the dry-run preview; the confirm request sends them back so the server refuses a same-id
    * newer generation instead of silently deleting it.
+   * @deprecated 229-5: only kept for legacy callers; persisted residuals confirm with `residualRefs`.
    */
   residualGenerations?: ResidualGeneration[];
+  /**
+   * 229-5: `recordId + generation` of every planned residual row from the
+   * dry-run preview. This is the confirmation identity the server accepts.
+   */
+  residualRefs?: ResidualRef[];
 }
 
 export interface AuditSectionProps {
@@ -97,6 +105,15 @@ export interface AuditSectionProps {
   repairResults: RepairResult[];
   repairResultsExpanded: boolean;
   hardConfirm: HardDeleteConfirm | null;
+  /**
+   * 229-5: persisted residual records from the audit report, rendered with
+   * their truthful state. needs_attention rows show reason + redacted residue
+   * locations and offer read-only 重新检查 (never an automatic delete).
+   */
+  residuals?: UncleanedNativeResidual[];
+  /** The ref key (`recordId#generation`) of the in-flight re-check, if any. */
+  recheckingKey?: string | null;
+  onRecheckResidual?: (ref: ResidualRef) => void;
   /**
    * Fix-ASC-Timeout: the running audit/repair background task (null when no
    * task is running). Drives the read-only progress row + cooperative cancel.
@@ -132,6 +149,9 @@ export function AuditSection({
   repairResults,
   repairResultsExpanded,
   hardConfirm,
+  residuals = [],
+  recheckingKey = null,
+  onRecheckResidual,
   operation,
   onRunAudit,
   onRunRepair,
@@ -142,19 +162,27 @@ export function AuditSection({
   onToggleRepairResults,
   onClearRepairResults,
 }: AuditSectionProps) {
+  // 229-5: every row is presented through the receipt-aware outcome mapper;
+  // failed rows, needs_attention rows and rows carrying an ancillary notice are
+  // always visible, the rest collapse behind the preview limit.
+  const presentedRepairRows = repairResults.map((result) => ({
+    result,
+    view: presentRepairResult(result),
+  }));
   const statusCounts = { repaired: 0, planned: 0, skipped: 0, failed: 0 };
-  for (const result of repairResults) statusCounts[result.status] += 1;
+  for (const row of presentedRepairRows) statusCounts[row.view.bucket] += 1;
 
-  const failed = repairResults.filter((result) => result.status === "failed");
-  const others = repairResults.filter((result) => result.status !== "failed");
+  const importantRepairRows = presentedRepairRows.filter(
+    (row) => row.view.bucket === "failed" || row.view.notice !== null || row.view.tone === "attention",
+  );
+  const otherRepairRows = presentedRepairRows.filter((row) => !importantRepairRows.includes(row));
   const visibleRepairResults = [
-    ...failed,
-    ...(repairResultsExpanded ? others : others.slice(0, REPAIR_RESULT_PREVIEW_LIMIT)),
+    ...importantRepairRows,
+    ...(repairResultsExpanded ? otherRepairRows : otherRepairRows.slice(0, REPAIR_RESULT_PREVIEW_LIMIT)),
   ];
-  const nonFailedCount = repairResults.length - statusCounts.failed;
   const hiddenCount = repairResultsExpanded
     ? 0
-    : Math.max(0, nonFailedCount - REPAIR_RESULT_PREVIEW_LIMIT);
+    : Math.max(0, otherRepairRows.length - REPAIR_RESULT_PREVIEW_LIMIT);
 
   const iconSize = layout.compact ? 20 : 18;
 
@@ -302,6 +330,81 @@ export function AuditSection({
         )}
       </SettingsCard>
 
+      {residuals.length > 0 ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="residual-list-summary"
+            label={`原生残留（${residuals.length}）`}
+            hint="待清理项由上方「待清理原生残余」预览并确认；需处理项重新检查只读核实，不会自动删除。"
+          />
+          {residuals.flatMap((item, index) => {
+            const state = item.state ?? "pending";
+            const providerLabel = item.provider || "未知 Provider";
+            const label = item.agentId ? `会话 ${item.agentId}` : "会话";
+            const ref = isResidualRef(item.ref) ? item.ref : null;
+            const key = ref ? residualRefKey(ref) : `residual-${index}`;
+            const rows = [];
+            if (state === "needs_attention") {
+              const checking = ref !== null && recheckingKey === residualRefKey(ref);
+              rows.push(
+                <SettingsRow
+                  key={`${key}-row`}
+                  testID={`residual-item-${index}`}
+                  label={`需处理 · ${providerLabel}`}
+                  hint={
+                    ref
+                      ? label
+                      : `${label}\n缺少记录引用，无法重新检查；请刷新页面或升级插件。`
+                  }
+                  error={formatNeedsAttentionDetail(
+                    item.reason ?? item.lastError,
+                    item.residueLocations,
+                  )}
+                />,
+              );
+              if (ref && onRecheckResidual) {
+                rows.push(
+                  <SettingsAction
+                    key={`${key}-recheck`}
+                    testID={`residual-recheck-${index}`}
+                    label={checking ? "正在重新检查…" : "重新检查"}
+                    hint="只读核实残留位置，不会自动删除；核实仍有残留时需重新预览并确认清理。"
+                    actionLabel={checking ? "正在检查…" : "重新检查"}
+                    onPress={() => onRecheckResidual(ref)}
+                    disabled={busy || recheckingKey !== null}
+                  />,
+                );
+              }
+            } else if (state === "purging") {
+              rows.push(
+                <SettingsRow
+                  key={`${key}-row`}
+                  testID={`residual-item-${index}`}
+                  label={`清理中 · ${providerLabel}`}
+                  hint={`${label}\n正在清理并等待核实，完成后会自动更新。`}
+                >
+                  <ActivityIndicator color={theme.colors.accent} />
+                </SettingsRow>,
+              );
+            } else {
+              rows.push(
+                <SettingsRow
+                  key={`${key}-row`}
+                  testID={`residual-item-${index}`}
+                  label={`待清理 · ${providerLabel}`}
+                  hint={
+                    item.lastError
+                      ? `${label}\n上次失败：${item.lastError}`
+                      : label
+                  }
+                />,
+              );
+            }
+            return rows;
+          })}
+        </SettingsCard>
+      ) : null}
+
       {operationRunning && operation ? (
         <SettingsCard>
           <SettingsRow
@@ -387,16 +490,24 @@ export function AuditSection({
             label={`执行结果（共 ${repairResults.length} 项）`}
             hint={`已修复 ${statusCounts.repaired} · 计划 ${statusCounts.planned} · 跳过 ${statusCounts.skipped} · 失败 ${statusCounts.failed}`}
           />
-          {visibleRepairResults.map((result, index) => (
-            <SettingsRow
-              key={`${result.category}-${result.targetId}-${index}`}
-              testID={`repair-result-${index}`}
-              label={`${result.targetId} · ${REPAIR_STATUS_LABELS[result.status]}`}
-              hint={result.action}
-              error={result.error}
-            />
-          ))}
-          {nonFailedCount > REPAIR_RESULT_PREVIEW_LIMIT ? (
+          {visibleRepairResults.map(({ result, view }, index) => {
+            const extraLines: string[] = [];
+            if (view.notice) extraLines.push(formatNoticeText(view.notice));
+            else if (!result.receipt && result.residues && result.residues.length > 0) {
+              extraLines.push(`残留位置：\n${formatResidueLines(result.residues)}`);
+            }
+            const hint = [result.action, ...extraLines].filter(Boolean).join("\n");
+            return (
+              <SettingsRow
+                key={`${result.category}-${result.targetId}-${index}`}
+                testID={`repair-result-${index}`}
+                label={`${result.targetId} · ${view.label}`}
+                hint={hint}
+                error={view.detail}
+              />
+            );
+          })}
+          {otherRepairRows.length > REPAIR_RESULT_PREVIEW_LIMIT ? (
             <SettingsAction
               testID="repair-results-toggle"
               label={

@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-24`（派单 228-B 阶段二（普通提交并推送 `origin dev`，版本保持 `0.7.12`、SDK `0.22.4`，不改 main/tag/不发版/不重载插件）：仅三仓 `sync-gates --apply` 同步 228-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`，PEM 私钥整块/未闭合 fail-closed）、`server/local-daemon-connection.ts`（SHA-256 `c779a7e2…`，ASC-2 SDK 诊断 logger 默认 `mode:"all"` 隐藏全部非主目录绝对路径，直接 `redactAndCapLog` 旧契约保留）与 487 条向量（SHA-256 `a494b1f3…`，475 保留 + 12 条 `d228m-*`）；新增 `server/fix228b-stage2-redaction.test.ts` 覆盖 display/display-error/log/直接 redactAndCapLog 的 PEM 整块单占位 `<REDACTED>`、截断 fail-closed 与 SDK logger 对 `/etc`、`/opt`、`C:\\ProgramData`、自定义盘符 `D:\\CorpSecrets`、UNC 共享路径的隐藏（家庭路径 `~`）及 SDK 内 PEM 整块遮蔽；`path-redaction-vectors.test.ts` 计数/标题更新 487、`NON_PATH_VECTOR` 增列 `d228m-`（PEM 为凭据非纯路径，仍由共享权威及显示/日志/RPC 全量覆盖）；本轮按派单只跑定向测试/类型与静态门禁，全量 `npm test` 留待 229 重写后发版前必跑）；前次 派单 228-B 阶段一（仅改工作树，不提交/不推送/不改版本号/main/tag/母版与向量夹具，版本保持 `0.7.12`、SDK `0.22.4`）：ASC-1 OpenCode CLI 重试报 `session not found` 不再早退 `missing` 跳过残留清理，改与 CLI 成功路径统一走只读 DB 行验证（仍存在/不可验证即抛错）→ 清理全部 session-keyed storage（part 目录先删、message 索引最后以支持失败重试续清）→ 全部清净才返回 `missing`/`deleted`；清理再失败继续抛错保留 Paseo 记录与残留队列可重试；同步加固 registry 与 DSH 不做自由文本错误到 missing 的二次改写；新增两轮重试真实回归，旧代码 5 红 → 修后 6 全绿）；前次 派单 224-B 阶段一+阶段二（阶段二仅推 `origin dev`，版本保持 `0.7.12`）：阶段二精准同步 224-M 定稿母版（SHA-256 `615c3d…`）与 475 条共享向量，`warning-throttle` 零窗口 `intervalMs:0` 边界微调并补断言，三仓完整门禁与全量测试通过；阶段一：ASC-01 取消闸门提成 `server/cancellation-gate.ts` 共用实现，reconciler 每处只读复核 await 后启动删除/归档均经闸门，取消后不启动新副作用、不写 repaired/deleted，已启动操作照常收尾审计；ASC-02 残留代际指纹 schema 兼容旧数据空 `provider`/`detectedAt`，补真实迁移条目经 RPC/快照合同解析与不误删回归；ASC-03 复活出队持久化失败按会话+代次节流，首条立即、每 60 秒最多一条带被抑制次数，成功/换代重置，LRU 键有界。前次 220-A 阶段二：同步 220-M 共享脱敏母版与 444 条向量及五出口回归；220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
+- 最后更新：`2026-12-24`（派单 232 final 收口（主控核验 A/B/C 后独占仓库并推送 `origin/dev`，版本保持 `0.7.12`，不发版/不改 main/tag/不安装重载插件）：① 主控裁决落地：`server/adapters/antigravity.ts` 对称导出 `deleteJetboxTmpOrphan(sessionId, deps)`，`server/cleanup/runtime.ts` 的 jetbox 空壳分支改调该专门原语；五个适配器旧三态 `deleteNative`/`deleteNativeBatch`、`registry.deleteProviderSession`、`adapters/types.ts` 旧兼容面（旧 `ProviderLifecycleAdapter`、`NativeTarget`、`DirectoryIndex`、`DshSessionsIndex` 与旧注入）删净，`isMissingSessionError` 仅保留供新生命周期 OpenCode purge 的 CLI not-found 判定；`server/` 与 `index.server.ts` 全量（含测试/注释）grep 五个禁用符号零命中；旧三态测试废弃前迁移仍有价值的回归（Antigravity brain/jetbox 专门导出与 fail-closed、Claude 兄弟 rm 失败保留唯一锚点重试、DSH/OpenCode 扫描与 id/root、OpenCode --version 探测缓存、provider launch/cwd 安全、registry），未丢失有效断言。② 生产 `adapterDeps` 显式绑定 `runCommand/launchResolver/env/home`，不裸 PATH 回退。③ `server/rpc-sanitize.ts` 诊断字段新增 `reason`（顶层与 receipt/repair/残余行嵌套）并经共享母版脱敏，结构锁覆盖 8 个 RPC；`npm run build:check`、`tsc --noEmit`、`check-host-compile --managed-install`、`check-ui-contract`、`sync-gates --check`、定向测试与真实无头浏览器 `verify-ui` 全绿；`git status` 干净后正常提交并推送 `origin/dev`，`ls-remote` 回读一致。④ 同步 229-1 母版（见 REQ-14，含四条已知边界）；完整全量 `npm test` 推 dev 后分流远端主机/发版前必跑）；前次派单 232-B（229-5 服务端接线，仅改工作树，不提交/不推送/不发版/不改版本号/不重载插件）：新增 v2 三态残余账本（server/cleanup/ledger.ts + migration.ts，备份原始字节、逐条迁移、recordId+generation CAS、写失败不提交）；唯一 commitGate 接入真实适配器经 RecordEngine 驱动归档批量清理、一致性体检残留/空壳与只读重新检查；session-observer 入队/复活撤销改走账本命令并暴露同步 isStillAllowed；启动只读恢复 purging 记录绝不自动删除；service/reconciler 删除旧取消闸门、逐项回退、字段指纹与双轨；删除 pending-native-cleanup-store 与旧队列令牌；同步 REQUIREMENTS/OVERVIEW；此前同日记录：派单 228-B 阶段二（普通提交并推送 `origin dev`，版本保持 `0.7.12`、SDK `0.22.4`，不改 main/tag/不发版/不重载插件）：仅三仓 `sync-gates --apply` 同步 228-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `13a1fb26…`，PEM 私钥整块/未闭合 fail-closed）、`server/local-daemon-connection.ts`（SHA-256 `c779a7e2…`，ASC-2 SDK 诊断 logger 默认 `mode:"all"` 隐藏全部非主目录绝对路径，直接 `redactAndCapLog` 旧契约保留）与 487 条向量（SHA-256 `a494b1f3…`，475 保留 + 12 条 `d228m-*`）；新增 `server/fix228b-stage2-redaction.test.ts` 覆盖 display/display-error/log/直接 redactAndCapLog 的 PEM 整块单占位 `<REDACTED>`、截断 fail-closed 与 SDK logger 对 `/etc`、`/opt`、`C:\\ProgramData`、自定义盘符 `D:\\CorpSecrets`、UNC 共享路径的隐藏（家庭路径 `~`）及 SDK 内 PEM 整块遮蔽；`path-redaction-vectors.test.ts` 计数/标题更新 487、`NON_PATH_VECTOR` 增列 `d228m-`（PEM 为凭据非纯路径，仍由共享权威及显示/日志/RPC 全量覆盖）；本轮按派单只跑定向测试/类型与静态门禁，全量 `npm test` 留待 229 重写后发版前必跑）；前次 派单 228-B 阶段一（仅改工作树，不提交/不推送/不改版本号/main/tag/母版与向量夹具，版本保持 `0.7.12`、SDK `0.22.4`）：ASC-1 OpenCode CLI 重试报 `session not found` 不再早退 `missing` 跳过残留清理，改与 CLI 成功路径统一走只读 DB 行验证（仍存在/不可验证即抛错）→ 清理全部 session-keyed storage（part 目录先删、message 索引最后以支持失败重试续清）→ 全部清净才返回 `missing`/`deleted`；清理再失败继续抛错保留 Paseo 记录与残留队列可重试；同步加固 registry 与 DSH 不做自由文本错误到 missing 的二次改写；新增两轮重试真实回归，旧代码 5 红 → 修后 6 全绿）；前次 派单 224-B 阶段一+阶段二（阶段二仅推 `origin dev`，版本保持 `0.7.12`）：阶段二精准同步 224-M 定稿母版（SHA-256 `615c3d…`）与 475 条共享向量，`warning-throttle` 零窗口 `intervalMs:0` 边界微调并补断言，三仓完整门禁与全量测试通过；阶段一：ASC-01 取消闸门提成 `server/cancellation-gate.ts` 共用实现，reconciler 每处只读复核 await 后启动删除/归档均经闸门，取消后不启动新副作用、不写 repaired/deleted，已启动操作照常收尾审计；ASC-02 残留代际指纹 schema 兼容旧数据空 `provider`/`detectedAt`，补真实迁移条目经 RPC/快照合同解析与不误删回归；ASC-03 复活出队持久化失败按会话+代次节流，首条立即、每 60 秒最多一条带被抑制次数，成功/换代重置，LRU 键有界。前次 220-A 阶段二：同步 220-M 共享脱敏母版与 444 条向量及五出口回归；220-A 阶段一：ASC-Z2-02-R1 取消统一闸门与 ASC-Z2-05-R1 文档字节修复；218-A：217-M 同步与 ASC-Z2-01..05）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -24,62 +24,40 @@
   11. 派单 137-A M2（audit-136-z1 必修，adapter 内部回退绕过 live 复检根治）：`antigravityAdapter.deleteNativeBatch` 在批量 CLI 失败/残留/不可验证时**绝不**在 adapter 内部逐项物理删除并结算 `deleted`——未确认消失的目标一律保持未结算，交回调用方单源权威复检（`service.ts` `recheckLiveBeforeDelete` / `reconciler.ts` `deleteAndAudit` → `verifyLiveBeforeHardDelete`）紧邻逐项 `deleteNative`（含锁退避）前执行。最坏时序对抗：批量 CLI 瞬时锁失败、锁窗在回退前结束（逐项 CLI 可成功）、晚到共享者在批量失败窗口内认领同一原生 ID → 回退拒绝 `provider_shared`，原生数据与 Paseo 记录完好，且绝无针对被认领 ID 的逐项 CLI 调用；无共享者时调用方回退仍正常删除（不过度拒绝）。
   12. 派单 137-A S1/O7（verify:ui 门禁稳健与移动覆盖）：verify:ui 收尾移植 SW-01 有界模式（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，不吞主失败、不翻退出码），顶层 setup 抛错同样清理 server/浏览器句柄不泄漏；新增 `390×844` 手机视口真实浏览器用例（真实宿主窄屏 `layout.compact:true` 契约）：document/宿主滚动壳体零横向溢出、内容/行/内联确认框无裁切、真实勾选→内联确认→取消点击流保数据。
   13. **ASC-01 原生残留复活竞态（派单 207-D，先红后绿）**：已归档会话外部删除进入真实 `pendingStore` 队列后，同 `agentId` 经 snapshot/update/open 复活为活跃记录。层 2 审计与干跑预览必须隐藏该残留，不展示为可清理/planned 目标（真正无主的其他残留仍正常显示）；层 3 在紧邻 `deleteNative` 前最后一次 live-list 读取中若 owner `agentId` 重新存在（即使同 id 复活发生在条目快照之后）必须硬拒绝：结果 `skipped` + 明确复活拒绝文案、审计 `skipped`、`deleteNative` 0 次、真实 Claude 转录与附属目录完好、复活 Paseo 记录仍在；以可等待的 `pendingStore.remove` 撤销队列条目（内存与磁盘均移除）。最坏时序均须成立：撤销出队仍排在慢串行队列前序延迟落盘之后（内存条目尚未删除）；写盘失败时 observer 告警已脱敏且内存回滚保持可重试；重启新 store 重新载入旧磁盘条目、或不可读队列恢复合并把旧磁盘条目合并回内存后，层 2 仍隐藏、层 3 仍拒绝并在持久化恢复后撤销旧条目。合法已归档目标（历史记录不在 live list 且无共享者）仍可正常清理；共享判定 `isNativeSessionSharedWithLiveAgents` 不再跳过同 `agentId` 活跃记录。**Z2-211-03（派单 215-A）**：`pendingStore.get()` 返回的条目副本携带不可序列化的代次令牌，`pendingStore.remove(agentId, expected)` 在 store 串行队列内原子核对期望代次——仅当现存条目仍是 `expected` 捕获的那一代（`setError` 保持同代）才删除；observer 的复活出队、失败重试集合与 reconciler 的撤销/成功出队全部携带捕获代次，迟到任务遇到同 id 的新代次残留只静默 no-op 返回 false，内存与磁盘都不触碰新条目。**Z2-211-04（派单 215-A）**：`remove` 失败回滚不再整表恢复合并前内存，只恢复被移除条目并保留 `attemptRecoveryLocked()` 刚从磁盘恢复合并进来的其他独有条目及其代次令牌，下一次写盘不会静默抹掉它们。
+- 派单 232-B 更新（229-5，见 REQ-13）：入队/复活改走 v2 账本 CAS 命令；删除唯一出口是 RecordEngine 的 commitGate（先落盘 purging 意图，再同步复核取消/代次/状态/observer 内存 isStillAllowed）；归档清理由 service 把每个目标交引擎，原生清净后仍需第二次实时守卫与 DELETE_PASEO 闸门；旧逐项回退、Antigravity 批量候选回退簿记、cleanupArchivedAgent 与 pendingStore 队列全部移除。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
-  - `server/cleanup.test.ts` :: `refuses a provider session shared by another Paseo record`
   - `server/cleanup.test.ts` :: `refresh failure → provider_failed fail-closed`
   - `server/state/session-observer.test.ts` :: `LAYER 1: a native session shared with another live session never enqueues`
-  - `server/audit/reconciler.test.ts` :: `LAYER 2: residuals shared with a live agent are excluded from the audit`
   - `tests/ui-browser/verify-ui.mjs` :: `archived selection batch delete: cancel keeps data, confirm deletes with audit and refresh`
   - `tests/ui-browser/verify-ui.mjs` :: `running cleanup task: remount adoption, progress, cooperative cancel and continue`
   - `client/cleanup-screen.test.tsx` :: `adopted running cleanup cancel keeps the remainder continuable`
-  - `tests/operation-manager.test.ts` :: `cleanup snapshots carry the submitted agentIds for adoption`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `a sharer claiming a zero-step target DURING the brain batch is refused before the CLI slice`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `a sharer claiming a brain orphan after collection is excluded before the brain batch executes`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `when every CLI slice target becomes shared mid-execution the CLI call is skipped entirely`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `the per-item CLI fallback re-verifies immediately before deleteNative`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `the jetbox per-item path re-verifies immediately before deletion`
-  - `server/service-batch-fallback-guard.test.ts` :: `F1-01: a sharer claiming a target DURING the batch-CLI failure window is refused by the per-item fallback`
-  - `server/service-batch-fallback-guard.test.ts` :: `F1-01: seq-gated freshness forces a real re-read when the sharer lands within the reader TTL`
-  - `server/service-batch-fallback-guard.test.ts` :: `F1-01 control: batch failure without a new sharer still falls back and deletes`
-  - `server/service-batch-fallback-guard.test.ts` :: `F1-01: a live-list re-read failure during the fallback fails closed and keeps native data`
-  - `server/service-batch-fallback-guard.test.ts` :: `F1-01: a target unarchived DURING the batch-CLI failure window is refused by the fallback`
-  - `server/service-batch-fallback-guard.test.ts` :: `G1-ASC-01: abort arriving during deleteNativeBatch still finishes Paseo delete + settle + audit for settled targets, and skips unsettled fallback`
-  - `server/service-batch-fallback-guard.test.ts` :: `G1-ASC-01: budget expiry during deleteNativeBatch still settles already-deleted targets and skips unsettled fallback`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-01: abort arriving during reconciler deleteNativeBatch still settles and audits already-deleted zero-step targets`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-01: budget exhaustion during reconciler deleteNativeBatch still settles already-deleted items and skips unsettled fallback`
   - `server/live-list.test.ts` :: `G1-ASC-02: mid-flight mutationSeq bump prevents concurrent read() from reusing stale inflight`
   - `server/live-list.test.ts` :: `G1-ASC-02: late-resolving older fetch (smaller seqBefore) cannot overwrite newer cache`
   - `server/live-list.test.ts` :: `G1-ASC-02: mid-flight unhealthy observation prevents reusing stale inflight`
-  - `server/service.test.ts` :: `G1-ASC-02: concurrent dsh cleanup refuses target when sharer lands during in-flight full list`
   - `server/env-windows.test.ts` :: `resolveCommand finds executables using Windows mixed-case Path`
   - `server/env-windows.test.ts` :: `createProviderLaunchResolver merges overlay PATH case-insensitively and strips mixed-case parent session vars on win32`
   - `server/env-windows.test.ts` :: `opencode version probe differentiates Windows mixed-case Path values`
   - `client/cleanup-screen.test.tsx` :: `G1-ASC-06: unmount while list() is in flight suppresses late error toast`
-  - `server/service-batch-fallback-guard.test.ts` :: `M2 worst case: late sharer claims z1 while the lock releases`
-  - `server/service-batch-fallback-guard.test.ts` :: `M2 control: batch fails and lock releases with NO sharer`
-  - `server/adapters/antigravity-speedup.test.ts` :: `M2: a residual id the batch failed to remove is left unsettled`
-  - `server/adapters/antigravity-speedup.test.ts` :: `M2: a batch CLI error / lock conflict leaves every target unsettled`
+  - `server/adapters/antigravity.test.ts` :: `brain repair refuses when a summary row reappeared (fail-closed)`
+  - `server/adapters/antigravity.test.ts` :: `jetbox repair refuses a fresh file and reports missing when gone`
   - `tests/teardown-bounded.test.ts` :: `S1-U1: a never-settling close is rejected by the timeout cap`
   - `tests/teardown-bounded.test.ts` :: `S1-U1b: the default timeout cap is 5s`
   - `tests/teardown-bounded.test.ts` :: `S1-U2: a rejecting close is isolated`
   - `tests/teardown-bounded.test.ts` :: `S1-U4: teardown diagnostics are home-redacted and capped`
   - `tests/teardown-bounded.test.ts` :: `S1-W1 wiring: verify-ui.mjs uses the bounded SW-01 teardown`
   - `tests/ui-browser/verify-ui.mjs` :: `390×844 移动窄屏`
-  - `server/audit/reconciler-resurrection.test.ts` :: `layer 2 hides a revived same-agentId residual from audit and dry-run preview while dequeue is still queued`
-  - `server/audit/reconciler-resurrection.test.ts` :: `layer 3 refuses the irreversible delete when the same agentId revives mid-repair, revokes the queued entry and audits the refusal`
-  - `server/audit/reconciler-resurrection.test.ts` :: `a persist failure warns, rolls back the queued removal, and a restarted store that restores the stale on-disk item is still refused at layer 3`
-  - `server/audit/reconciler-resurrection.test.ts` :: `a recovery merge after an unreadable queue restores the stale item, yet layer 3 still refuses and the revocation persists once readable`
-  - `server/state/session-observer.test.ts` :: `ASC-01: resurrection dequeues are serialized, awaitable and never concurrent`
-  - `server/state/session-observer.test.ts` :: `ASC-01: a failed dequeue warns once with sanitized text and is retried by flushResurrectionDequeues`
-  - `server/audit/reconciler.test.ts` :: `ASC-01: a live record carrying the residual owner's same agentId is never excluded`
-  - `server/state/pending-native-cleanup-store.test.ts` :: `ASC-01: a remove that recovers/merges mid-call still reports failure and stays retryable`
-  - `server/state/pending-native-cleanup-store.test.ts` :: `Z2-211-03 store: a conditional remove never deletes a newer same-id generation; the current generation still dequeues`
-  - `server/state/pending-native-cleanup-store.test.ts` :: `Z2-211-04: a failed conditional remove rollback restores only the removed entry and keeps disk-only items merged by recovery`
-  - `server/audit/reconciler-resurrection.test.ts` :: `Z2-211-03 observer adversarial: a delayed resurrection dequeue cannot swallow the newer generation written by a second external deletion`
-  - `server/audit/reconciler-resurrection.test.ts` :: `Z2-211-03 reconciler revocation: a stale resurrected verdict cannot revoke a newer generation queued while the guard was reading`
-  - `server/audit/reconciler-resurrection.test.ts` :: `Z2-211-03 reconciler dequeue: a successful native cleanup cannot dequeue a newer same-id generation queued while deleteNative was in flight`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `normal loop: inspect → gate → purge → fresh inspect → Paseo delete; receipt carries ancillary notice`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `guard refusals (shared / unarchived / vanished) never purge and never delete Paseo`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `restored/unarchived while the Paseo delete is about to commit → receipt cancelled, Paseo record kept`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `layer 2 also withholds execution: confirming a ref whose native session is now shared never reaches the engine`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `ephemeral purge goes through commitGate + fresh inspect; guard refusal and leftover residue are never 'deleted'`
+  - `server/state/session-observer.test.ts` :: `LAYER 1: a native session shared with another live session never enqueues (aliases share a namespace, other families do not)`
+  - `server/cleanup/runtime-real-232.test.ts` :: `archived cleanup: real DSH adapter bound to temp home purges the synthetic session, fresh inspect completes, then Paseo delete`
+  - `server/cleanup/runtime-real-232.test.ts` :: `derived ephemeral DSH shell + Antigravity brain/jetbox orphans: real executor purges only through engine gate and fresh inspect`
+  - `server/paseo/gateway-projectless.test.ts` :: `cleanup refuses an archived target shared by a PROJECTLESS active session (provider_shared)`
+  - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
+  - `tests/operation-manager.test.ts` :: `runs a cleanup background task, exposes receipt-bearing results, and enforces single-flight`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -90,16 +68,17 @@
   2. 并发 dsh/claude/无 persistence 任务与 Antigravity 批量 slice 在删除前经门控 reader.read()+refresh 复核；分派后复活/出现共享者 → 拒绝（not_archived/provider_shared），原生数据保留。
   3. 归档修复批进行中，目标某后代 D 新建运行中孙代 C 后 D 回到 idle：批首旧快照不含 C，但逐目标经序列门控 liveList.read() 在 mutation 后自动重拉全量列表，守卫发现 C 并阻断祖先 T 归档（静止时命中缓存零额外 RPC；列表读取失败仍 fail-closed 拒归档）。
   4. brain 批量 fail-closed 拒整批（存储锁定/不可读、summary 行复现）时，未 settle 的 brain 项逐项 failed（错误经共享脱敏漏斗）+ 审计，修复任务继续执行 CLI/perItem 类别（与 CLI 批量回退语义对称，派单 100-A G1-02）；fail-closed 判定不变，未通过校验的目录绝不删除。
+- 派单 232-B 更新：批量/并发调度仍在 service，但每个目标经引擎自己的实时 guard 与 commitGate；取消与预算只阻止启动下一目标，已提交执行体继续结算；Antigravity 经引擎 cleanupArchivedBatch 切片入口，空壳经 engine.cleanupEphemeral 同一闸门。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/safety/archive-guard.test.ts` :: `G1-13: a grandchild idle in the snapshot but running live blocks the parent`
   - `server/safety/archive-guard.test.ts` :: `R2-G1-03: an archived descendant revived and running mid-batch blocks the ancestor`
   - `server/safety/archive-guard.test.ts` :: `blocks on a live grandchild under an ARCHIVED child`
-  - `server/service.test.ts` :: `G1-07: a concurrent dsh delete refuses when the target is unarchived between dispatch and delete`
-  - `server/service.test.ts` :: `G1-07: an Antigravity batch slice re-verifies candidates before the CLI call`
-  - `server/audit/reconciler.test.ts` :: `a running grandchild created after the batch prefetch blocks its ancestor's archive`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `a locked store during brain verify fails brain items closed (sanitized) and still cleans zero-step`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `a reappeared summary row refuses the brain batch per-item while CLI targets still run`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `budget stops starting new serial items; results keep input order and remainingIds lists the rest`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `cancellation before any work returns remainingIds and starts nothing; committed purge still settles`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `restored/unarchived while the Paseo delete is about to commit → receipt cancelled, Paseo record kept`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `guard refusals (shared / unarchived / vanished) never purge and never delete Paseo`
+  - `server/cleanup/runtime-real-232.test.ts` :: `derived ephemeral DSH shell + Antigravity brain/jetbox orphans: real executor purges only through engine gate and fresh inspect`
 
 ### REQ-03：启动连接无限退避重试、不重复注册监听、回调异常不断链
 - 状态：`active`
@@ -132,9 +111,9 @@
   7. **全部绝对路径脱敏 + 统一样例验收（ASC-A2 补充，派单 140-B / 139 §5；144-M 升级为共享向量（218-A 起同步 217-M 母版，220-A 阶段二同步 220-M 母版 444 条））**：诊断文本不仅主目录，**任何绝对路径**（含非主目录如 `E:\私有目录\文件`）都不得出现在错误/告警文本。`shared/sanitize.ts` 的 `redactAbsolutePaths`（客户端安全、零 node 导入）委托共享 `redactPaths` mode `all` 并接入 `sanitizeDisplayText`/`sanitizeDisplayError`/`sanitizeErrorForLog`/`sanitizeAuditError` 与 RPC 诊断边界（`redactPrivateText` 依次绝对路径 → 凭据 → 邮箱 → 限长）：引号/无引号撇号路径整段遮（`O'Brien` 不截断）、冒号紧邻 POSIX 路径与 `file:/` 单斜杠、词后盘符路径均遮；Windows 盘符正反斜杠、UNC `\\srv\share`、扩展 `\\?\C:\`、POSIX `/home//Users//opt//srv/`；无引号含空格路径在 `: `/`; ` 等句子边界或全角标点/引号/控制符停止，真实告警保留 `EACCES: permission denied`/`scandir`/SQLite 拒绝删除说明；正常 URL（含带引号 `https://`）、MIME（`audio/mpeg`）、含 `/` 普通词（`and/or`、`n/a`）与命令保持原样；占位符 `〔路径已脱敏〕` 使处理后的英文告警保留可读细节并附中文说明。构造点（antigravity/dsh 扫描警告与拒绝错误、pending-store 日志）经 `redactAbsolutePaths`。用户可见错误/告警出口（reconciler.ts:331 审计告警经 audit-section.tsx:389 / archived-list.tsx:171 渲染，cleanup-screen.tsx:533/547/552/595/597 的 snapshot.error 与 failures[0].error）均渲染服务端漏斗产出字符串，故服务端收口即覆盖（实际渲染由 REQ-01/REQ-06 真实浏览器用例覆盖）；archived-list 会话 hint 的 `cwd` 为功能字段（用于识别/操作）原样保留。夹具 `path-redaction-vectors.json` 已同步为共享母版 353 条合成样例（入仓 `server/__fixtures__/`，运行时不引用仓外文件）：逐条验证共享权威 `redactPrivateText(input, options)` 契约，并在本仓展示/日志/RPC 三漏斗按本仓占位符映射（凭据 `<REDACTED>`、邮箱 `<EMAIL>`、路径 `〔路径已脱敏〕`；本仓始终遮罩邮箱，故 `email-default-kept` 期望为 `<EMAIL>`）断言 mustNotContain/mustContain/幂等，且加长前缀使路径跨越本仓 500 截断边界仍无残留（先脱敏后限长）。日志漏斗同样启用全部绝对路径遮罩（选择更严口径，主目录类样例在日志中亦达标）。
   9. **生产漏斗普通邮箱脱敏回归（派单 207-D）**：`shared/sanitize.ts` 的生产配置已启用 `redactEmails:true` 与 `emailPlaceholder:"<EMAIL>"`；新增普通地址 `alice@example.com` 回归（不依赖凭据/URL 上下文）：展示错误/文本、日志、持久审计日志、残留队列 `setError` 落盘与 RPC 注册边界（抛错 + 返回诊断字段）全部遮蔽该地址为 `<EMAIL>`，保留原因可读、占位符幂等、严格 ≤500，功能字段（agentId/nativeSessionId 等）原样保留；不削弱既有凭据/路径断言。**EMAIL-01（派单 215-A，同步 213-M 母版）**：`redactEmailsLinear` 先裁出尾部 `.`/`-` 再校验 TLD，`alice@example.com.`/`...`/`-`、Markdown/反引号/中文紧邻、长本地部或长域名标签在 `sanitizeDisplayText`/`sanitizeErrorForLog`/`sanitizeDisplayError`/`sanitizeAuditError` 均整封遮为 `<EMAIL>` 并保留句末标点；先遮后 500 截断，任意边界无 local/domain 残片；`icon@2x.webp`、`assets/icon@2x.png`、`left-pad@1.3.0-rc`、`mypkg@1.2.3-rc.1` 保持可读；同步 444 条共享向量（`EXPECTED_VECTORS=444`；217-M 新增的 61 条 `d217-*` 与 220-M 新增的 91 条 `d220m-*` 专属邮箱/资源向量由共享权威/显示/日志/RPC 漏斗全量验收，path-only `redactAbsolutePaths` 按其非路径清单排除）。
   10. **Z2-211-05 跨主机回收主机级结果不静默（派单 215-A）**：`createCrossHostReclaimer` 在每批回收结束时把主机/目录级 `warnings`（本地 API/hosts.list 失败、远端主机 `hosts.client` 不可达、远端全量扫描失败、批次兜底失败/中途 dispose）与 `hostsSkipped`（停用/非 online/不可达）经共享 `sanitizeErrorForLog` 脱敏限长后写结构化日志（`[cross-host-reclaim] reclaim warning` / `host skipped`），并按主机级类别 `crossHostReclaimHost` 追加 `source:"cross_host_reclaim"` 的审计记录（warning 为 `failed`，跳过为 `skipped`，`provider`/`nativeSessionId` 为 null）；同一合批多父会话只记录一次共享主机事件，逐子项守卫失败仍只走子级审计不重复。路径/邮箱/凭据哨兵不出现在日志或审计（`<EMAIL>`/`〔路径已脱敏〕`/`<REDACTED>` 占位），审计写入失败仍只记录既有脱敏告警不阻断回收。
+- 派单 232-B 更新：v1 队列迁移逐条转换为 v2（完整→pending、缺字段/空 provider/损坏→needs_attention，不再静默跳过）；损坏 v2 先按原始字节隔离备份再持久化空账本；lastError/U reason/residue 标签落盘前经共享脱敏，旧队列原始内容不回显到告警。 跨路同步补漏：`server/rpc-sanitize.ts` 的 DIAGNOSTIC_STRING_KEYS 新增 `reason`，对顶层以及嵌套在 RecordReceipt / RepairResult / 残余审计行（uncleanedNativeResiduals[].reason）内的拒绝/未知 schema 文本统一走共享脱敏+限长；机器令牌与普通固定文案原样保留；handleSanitized 结构锁同步覆盖新增的 recheckResidualRpc（8 个 RPC）。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
   - `server/audit/audit-log.test.ts` :: `G1-16: sanitizeAuditError redacts URL-embedded credentials but keeps the host`
   - `server/audit/audit-log.test.ts` :: `redacts emails, credentials and secret-like text before persisting`
   - `server/error-log-sanitization.test.ts` :: `archive-guard refresh failure logs a sanitized string`
@@ -150,8 +129,10 @@
   - `server/asc-a2-leak.test.ts` :: `the SQLite-backend scan warning never carries the home username`
   - `server/rpc-sanitize.test.ts` :: `a thrown marker error is sanitized and keeps its code; the handler is marked`
   - `server/rpc-sanitize.test.ts` :: `a returned marker in diagnostic fields is redacted; functional fields survive`
-  - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all seven RPCs`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
+  - `server/rpc-sanitize.test.ts` :: `229-5 redacts reason at the top level and nested in receipts, repair rows and residual audit rows; machine tokens stay intact`
+  - `server/rpc-sanitize.test.ts` :: `229-5 handler boundary: reason inside recheck receipt / cleanup result / repair row is redacted before leaving the RPC`
+  - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all eight RPCs`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 560 shared vectors`
   - `server/path-redaction-vectors.test.ts` :: `win-unquoted-space: an unquoted space path is fully redacted in the display funnel`
   - `server/path-redaction-vectors.test.ts` :: `unc-quoted-space: a quoted UNC segment with spaces is fully redacted`
   - `server/path-redaction-vectors.test.ts` :: `win-home-quoted-cjk: a long prefix across the 500 cap leaves no path fragment`
@@ -161,20 +142,23 @@
   - `server/private-redaction-adoption.test.ts` :: `ASC02: colon-adjacent POSIX paths, file:/ and drive paths after a word are redacted while URLs survive`
   - `server/private-redaction-adoption.test.ts` :: `ASC03: real adapter diagnostics keep EACCES/scandir/SQLite reasons and quoted normal URLs stay intact`
   - `server/private-redaction-adoption.test.ts` :: `ASC03 construction point: the real dsh SQLite-backend warning keeps its refusal guidance`
-  - `server/private-redaction-adoption.test.ts` :: `ASC04: a parsed-but-invalid pending cleanup item warns without leaking its absolute cwd or credentials`
   - `server/private-redaction-adoption.test.ts` :: `144-M: the durable audit trail redacts apostrophe/spaced paths and prefixed-env credentials while keeping the reason`
   - `server/private-redaction-adoption.test.ts` :: `E2E log exit: archive-guard refresh failure log drops spaced/apostrophe paths and PGPASSWORD while keeping the refusal reason`
   - `server/private-redaction-adoption.test.ts` :: `E2E UI/result exit: a real cleanup provider failure keeps its reason while dropping spaced/apostrophe paths and PGPASSWORD`
   - `server/private-redaction-adoption.test.ts` :: `E2E RPC exit: a thrown real RPC failure is redacted at the registration boundary while keeping its code and reason`
   - `server/email-redaction-regression.test.ts` :: `display error/text and log funnels replace alice@example.com with <EMAIL> and stay idempotent`
-  - `server/email-redaction-regression.test.ts` :: `a durable audit entry and the residual queue setError redact alice@example.com before persisting`
   - `server/email-redaction-regression.test.ts` :: `the sanitized RPC registration boundary masks alice@example.com on thrown errors and returned diagnostic fields`
   - `server/email-redaction-regression.test.ts` :: `EMAIL-01 (215-A): sentence-final/dash/ellipsis/Markdown/CJK-adjacent and long-label addresses are fully masked by every shared funnel`
   - `server/email-redaction-regression.test.ts` :: `EMAIL-01 (215-A): redaction precedes the strict 500-char cap for display/log/audit exits at every straddling boundary`
-  - `server/email-redaction-regression.test.ts` :: `EMAIL-01 (215-A): asset multipliers and semver coordinates are not misread as email by the shared funnel`
+  - `server/email-redaction-regression.test.ts` :: `229-1 U2/P2: asset multipliers and clip@2x.mov mask whole by default; package coordinates with numeric final labels stay readable`
   - `server/state/cross-host-reclaim.test.ts` :: `Z2-211-05: offline/disabled host skips are no longer silent — each lands in a sanitized cross_host_reclaim audit record and a structured log line`
   - `server/state/cross-host-reclaim.test.ts` :: `Z2-211-05: unreachable host, directory failure and child-scan failure warnings are persisted and logged through the redaction funnel`
   - `server/state/cross-host-reclaim.test.ts` :: `Z2-211-05: merged multi-parent pass reports a shared host-level failure once, not once per parent`
+  - `server/state/residual-ledger.test.ts` :: `migrates the v1 queue entry-by-entry behind a byte-exact backup; complete→pending, invalid→needs_attention`
+  - `server/state/residual-ledger.test.ts` :: `corrupt v2 is isolated byte-exact once, an empty v2 is persisted immediately and later restarts do not re-backup`
+  - `server/private-redaction-adoption.test.ts` :: `ASC04: a parsed-but-invalid legacy item is preserved as needs_attention; warning and persisted diagnostics never leak its cwd, credentials or e-mail`
+  - `server/email-redaction-regression.test.ts` :: `a durable audit entry and persisted residual lastError redact alice@example.com before persisting`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `persistent ledger write failure warns immediately, then at most once per 60s with the suppressed count`
 
 ### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
 - 状态：`active`
@@ -184,16 +168,19 @@
   1. stop 释放订阅；dispose 停观察并关闭连接，关闭一次后再调 fail-closed；in-flight connect 期间 dispose 关闭实例并使 pending 调用 fail-closed。
   2. operationManager.dispose 中止在途任务并 AWAITS settlement；无任务时立即 resolve；取消保留已产生的部分结果。
   3. **ASC-02 观察停止期 SDK 生命周期（派单 207-D，先红后绿）**：真实 `@getpaseo/client` 0.22.4 `createPaseoApi` 的 agents/events 观察句柄 `release()` 延迟或拒绝时，`stop()` 返回可等待的 settlement promise，`dispose()` 等待全部 release 结算（有界超时，默认 5s）后才 `close()` 连接；插件不再把可中止 `AbortSignal` 交给 SDK 并 `abort()`，零裸 `console.error`、零 `AggregateError` 栈；拒绝/超时被吞并为最多一条经共享脱敏限长的单行告警（节流）；`index.server.ts` 卸载 await 观察停止后再关闭 gateway。托管 lean client 注入共享 `createSanitizedSdkLogger`（SDK 诊断自身脱敏/限长/节流，健康连接后 `reset()`）。既有释放/重试/分页停止行为保持。
+- 派单 232-B 更新：operationManager.dispose 取消未提交工作，对已提交执行体最多等待 5 秒；超时只告警并保留落盘 purging 意图，不杀子进程、不写伪终态，重启只读核实。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/paseo/gateway.test.ts` :: `stop releases subscriptions; dispose also stops observation and closes`
   - `server/paseo/gateway.test.ts` :: `dispose closes once and later calls fail closed`
-  - `tests/operation-manager.test.ts` :: `dispose aborts the in-flight task and AWAITS its settlement`
   - `server/paseo/gateway-lifecycle.test.ts` :: `stop() and dispose() are awaitable and wait for delayed handle.release settlement before closing`
   - `server/paseo/gateway-lifecycle.test.ts` :: `a rejecting handle.release is swallowed as one sanitized warning: no bare console.error/AggregateError, close still after settlement`
   - `server/paseo/gateway-lifecycle.test.ts` :: `the managed connection injects the shared sanitized SDK logger and resets it when a healthy connect is established`
   - `server/paseo/gateway-lifecycle.test.ts` :: `a directly rejecting API dispose is reduced to one redacted warning before close (secrets never logged)`
   - `server/paseo/gateway-lifecycle.test.ts` :: `a wedged observation dispose is bounded by the shutdown timeout, then close proceeds`
+  - `tests/operation-manager.test.ts` :: `dispose aborts and awaits cooperative settlement of in-flight work`
+  - `tests/operation-manager.test.ts` :: `dispose waits at most OPERATION_DISPOSE_WAIT_MS for committed work; timeout leaves the task truthful, never faked`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `cancellation during the prewrite await never calls purge and leaves the record pending`
 
 ### REQ-06：四类一致性体检与预览确认硬删除（dry-run 不改数据）
 - 状态：`active`
@@ -208,16 +195,14 @@
   6. 宿主底线 >=0.22.4（派单 207-D ASC-04/X-01 抬升，原 137-A C1 >=0.22.2 / 100-A >=0.22.0）：0.22.4/0.23.0/1.0.0 可用，0.22.3 及以下拒绝（`paseo-plugin.json requirements.paseo`、compatibility 测试与 OVERVIEW 现时态同步；SDK 三包及传递 relay 精确锁定 0.22.4）。
   7. 慢快照不饿死首个批量硬删目标（`G1-ASC-04`）：`reconciler.ts` 将 `hardDeletesStarted` 递增从前置收集循环移至实际发起删除执行边界，确保首个 `brain_orphan` 或 `zero_step` 目标永不饿死。
   8. 派单 137-A S8（brain 根符号链接/junction 防逃逸，audit-136-z1）：scan/delete 前 `lstat(<root>/brain)` 拒绝任何符号链接/junction，且 `realBrainDir` 必须严格包含于 `realpath(baseDir)` 内；指向数据根外部的链接根 → 扫描拒报 brain_orphan 并带 escape guard 警告、确认式手动修复 fail-closed 拒绝且外部用户数据完好；指向数据根内部的链接亦一律拒绝（fail-closed）；正常真实 brain 根扫描/删除行为不变。
+- 派单 232-B 更新：残留确认以 confirmResidualRefs（recordId+generation）为唯一权威集合，旧 confirmTargetIds/字段指纹不再用于挑选记录；干跑仅 pending 行可确认，purging/needs_attention 为跳过并带原因/位置；执行回执与审计携带引用/attemptId/verdict；审计列表含全部未被共享/复活排除的账本记录；新增只读重新检查 RPC，启动恢复只读 inspect。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/audit/reconciler.test.ts` :: `refuses residual hard deletion without confirmation even with an empty queue`
-  - `server/audit/reconciler.test.ts` :: `ephemeral execution refuses when the live agent list is unavailable (fail-closed)`
-  - `server/audit/reconciler.test.ts` :: `residual repair dequeues on deleted/missing and writes the audit`
   - `tests/ui-browser/verify-ui.mjs` :: `hard delete: dry-run preview changes nothing, cancel keeps targets, confirm deletes with audit`
   - `tests/ui-browser/verify-ui.mjs` :: `205-item long list scrolls in the host container and confirm buttons stay pixel-visible`
   - `tests/ui-browser/verify-ui.mjs` :: `settings screen renders in the host PageLayout with zero nested ScrollView`
   - `server/adapters/antigravity-root.test.ts` :: `scanEphemeralOrphans finds all three classes in the override root`
-  - `server/adapters/antigravity-root.test.ts` :: `deleteNativeBatch pre/post probes read the override root (deleted, never false missing)`
+  - `server/adapters/antigravity-root.test.ts` :: `lifecycle purge resolves the official CLI and fresh inspect through the override root (never the sandbox home)`
   - `server/adapters/antigravity-root.test.ts` :: `RED LINE: an explicit home sandbox is never polluted by the host ANTIGRAVITY_HOME`
   - `server/paseo/gateway-projectless.test.ts` :: `the managed lean connection advertises projectless_workspaces`
   - `server/paseo/gateway-projectless.test.ts` :: `listLocalAgents reads the FULL list through the opted-in managed connection (projectless included)`
@@ -228,13 +213,20 @@
   - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
   - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
   - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.4 requirement`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single brain_orphan still executes the first target`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single zero_step target still executes the first target`
-  - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with 1 brain_orphan + 1 zero_step executes the first and budget-skips the second`
   - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U1: scan refuses a junction/symlink brain root pointing outside`
   - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U2: confirmed manual repair refuses a junction/symlink brain root`
   - `server/adapters/antigravity-brain-escape.test.ts` :: `S8-U3: even a junction pointing INSIDE the data root is refused fail-closed`
   - `server/adapters/antigravity-brain-escape.test.ts` :: `S8 control: a regular brain root still scans and deletes its stale orphan`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `lists every non-excluded record (pending / purging / needs_attention) with ref/state/reason/locations`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `dry-run plans only pending rows with their ref/state; purging and needs_attention rows are non-confirmable skips`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `rejects old-client confirmations (agentId only / legacy fingerprint only) and missing confirmTargetIds`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `confirmResidualRefs is the authoritative target set; results/audit carry ref+receipt; other records stay untouched`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge success but residue still present is a retryable failure, never completion; retry after manual clean completes without another purge`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `repair executes ephemeral orphans via the engine receipt, audits category rows, and preview never purges`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `layer 2 also withholds execution: confirming a ref whose native session is now shared never reaches the engine`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge refusal with residue → needs_attention (U) with reason/locations; read-only recheck reopens without purging`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `startup recovery only inspects purging records: clean → removed; present → pending; unknown → pending/U; zero purge`
+  - `server/state/residual-ledger.test.ts` :: `migrates the v1 queue entry-by-entry behind a byte-exact backup; complete→pending, invalid→needs_attention`
 
 ### REQ-07：派单 218-A 217-M 母版同步与 ASC-Z2-01..05 终轮收敛根治
 - 状态：`active`
@@ -247,20 +239,20 @@
   4. **ASC-Z2-03**：`client/cleanup-screen.tsx` 新增 `hostGeneration` ref；`host.id` effect 立即清 `operation`/`operationRef`/audit/repairResults/results/hardConfirm/cleanupIds/remainingCleanupIds/confirming/selection 与 poll timer；`load`/`schedulePoll`/`beginOperation`/`cancelRunningOperation` 与探针全部按捕获的 hostGen 守卫，探针返回 null 或非 running 显式 `applyOperation(null)`。
   5. **ASC-Z2-04**：`server/adapters/claude.ts` 在确认唯一 transcript 锚点并找到后，先 `rm` 并校验 sibling 目录与 `file-history/<sid>`/`tasks/<sid>` 附属数据，全部成功并确认消失后才删除并校验 `transcriptPath`；仅 sibling 无 transcript 时仍返回 `missing` 且不触碰。
   6. **ASC-Z2-05**：本文件活动条目计数与向量测试标题更新为 353，历史条目保留；`OVERVIEW.md` `### Unreleased` 补齐 215-A 与本轮 218-A 摘要并更新 Claude 清理顺序现时态描述。
+- 派单 232-B 更新：旧 provider+nativeSessionId+detectedAt 指纹与 pendingStore 不透明代次令牌已被 recordId（含随机段）+generation 取代；账本损坏重建从 generation 1 重来也因 recordId 随机段而绝不匹配旧确认；旧 confirmResidualGenerations 仅保留为兼容展示字段，服务端确认必须带 confirmResidualRefs。
 - 验证级别：`auto`（客户端真实渲染器交互 + 服务端单元/集成；真实浏览器既有 `verify:ui` 覆盖）
 - 自动化验证：
   - `server/fix218a-redaction.test.ts` :: `display, display-error, log, audit and RPC diagnostic funnels`
-  - `server/fix218a-redaction.test.ts` :: `asset multipliers and semver package coordinates stay readable`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
-  - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `audit snapshot A vs current queue entry B: deletion is refused with re-preview prompt and B stays queued intact`
-  - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `preview fingerprint A vs current generation B: confirmation is refused, B is untouched; confirming B's own fingerprint succeeds`
-  - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `generation changes while the pre-delete live guard awaits: post-await recheck refuses before deleteNative`
-  - `server/audit/fix218a-asc-z2-01-generation-binding.test.ts` :: `setError is generation-conditional: a delayed failure of A never overwrites newer generation B's lastError`
-  - `server/service.test.ts` :: `ASC-Z2-02 (218-A): cancellation landing during the batch-phase recheck await starts ZERO deleteNativeBatch calls`
+  - `server/fix218a-redaction.test.ts` :: `asset multipliers mask whole under 229-1; allowed P2 package coordinates stay readable`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 560 shared vectors`
   - `client/cleanup-screen.test.tsx` :: `ASC-Z2-03 (218-A): rerender with a new host.id clears the old running operation when the new host probe returns null`
   - `client/cleanup-screen.test.tsx` :: `ASC-Z2-03 (218-A): rerender with a new host.id clears the old running operation when the new host probe returns a terminal snapshot`
   - `server/adapters/claude.test.ts` :: `ASC-Z2-04 (218-A): sibling rm failure keeps the unique transcript anchor so the retry finds it and cleans sibling + byproducts + transcript`
   - `tests/ui-browser/verify-ui.mjs` :: `running cleanup task: remount adoption, progress, cooperative cancel and continue`
+  - `server/cleanup/r3-core.test.ts` :: `r3-5 recordId random component rejects stale confirmations after corrupt rebuild`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `external deletion enqueues a generation through the ledger and persists pending`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `a previewed ref superseded by a newer generation never deletes or removes the new generation`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `duplicate refs in one request execute once; ledger-less targets are never invented`
 
 ### REQ-08：派单 220-A 阶段一 清理取消统一闸门与文档字节完整性
 - 状态：`active`
@@ -271,15 +263,15 @@
   2. 最坏时序①：Claude/DSH/外部 CLI/Antigravity 非批量（注入 `deleteProviderSession` 实际路由 registry）在首个分派前复核 await 中取消并返回 ok，断言 adapter `deleteNative` 调用 0、`deleteAgent` 0、结果未处理且 remainingIds 保留；Antigravity 批量在分片批前复核 await 中取消断言 `deleteNativeBatch` 与 `deleteNative` 均 0。
   3. 最坏时序②：Antigravity `deleteNativeBatch` 返回未结算触发逐项回退，在回退复核 await 中取消并返回 ok，断言逐项 `deleteNative` 0、无逐项 CLI 调用、原生文件与 SQLite 摘要行及 Paseo 记录保留、结果未处理；`server/service-cancel-gate.test.ts` 6 条 + `server/service-batch-fallback-guard.test.ts` 新增真实磁盘 1 条，旧代码 6 条红→修后全绿。
   4. `OVERVIEW.md` 218-A Unreleased 条目重写为完整 UTF-8 文本（恢复 `residualGenerations`、`remove/setError`、`file-history/tasks`、`artifacts/self-check-204/fix-218a/`）并与 `### v0.7.12` 之间保留空行；四仓全部 Markdown 字节扫描 31 文件，游离 CR 0、除 LF/TAB 外 C0 控制字符 0（既有 CRLF 成对换行保留）。
+- 派单 232-B 更新：旧 service/reconciler 散落取消检查与内存令牌已删除；取消只置 AbortSignal，是否执行由 commitGate 在预写 await 后同步判定；已提交原生删除继续结算，但在归档的 DELETE_PASEO 新闸门看见取消时保留 Paseo 记录。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/service-cancel-gate.test.ts` :: `Claude branch: cancel during recheck -> zero deleteNative calls, target remains unprocessed`
-  - `server/service-cancel-gate.test.ts` :: `DSH branch: cancel during recheck -> zero deleteNative calls, target remains unprocessed`
-  - `server/service-cancel-gate.test.ts` :: `external CLI branch (codex): cancel during recheck -> zero deleteNative calls, target remains unprocessed`
-  - `server/service-cancel-gate.test.ts` :: `Antigravity non-batch branch (injected deleteProviderSession): cancel during recheck -> zero deleteNative calls`
-  - `server/service-cancel-gate.test.ts` :: `Antigravity batch branch: cancel during the batch-phase recheck -> zero deleteNativeBatch and zero deleteNative calls`
-  - `server/service-cancel-gate.test.ts` :: `Antigravity fallback worst case ②: batch leaves the target unsettled, cancel during the fallback recheck -> zero per-item deleteNative calls`
-  - `server/service-batch-fallback-guard.test.ts` :: `worst case ②: batch unsettled + cancel during fallback recheck await -> per-item deleteNative 0, native files remain`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `cancellation during the prewrite await never calls purge and leaves the record pending`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `cancellation before any work returns remainingIds and starts nothing; committed purge still settles`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `restored/unarchived while the Paseo delete is about to commit → receipt cancelled, Paseo record kept`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `cancel before the gate: zero purge, record stays pending; cancel after commit settles clean`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `ephemeral purge goes through commitGate + fresh inspect; guard refusal and leftover residue are never 'deleted'`
+  - `tests/operation-manager.test.ts` :: `cancel aborts cooperatively: committed first item still settles truthfully, unstarted next item never reaches the engine`
 
 ### REQ-09：派单 220-A 阶段二 220-M 共享脱敏母版同步、444 向量与真实出口回归
 - 状态：`active`
@@ -291,8 +283,8 @@
   3. 旧 217-M `shared/private-text-redaction.ts` 副本上 220-M 用例红（引号本地部只遮内层 `"<EMAIL>"@example.org`），恢复 220-M 副本后绿（`fix218a-redaction` 3/3、`path-redaction-vectors` 2301/2301）；阶段一取消闸门与文档修复随全套门禁回归。证据 `artifacts/self-check-204/fix-220a/stage2/`（不入 Git）。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/fix218a-redaction.test.ts` :: `220-M display, display-error, log, audit and RPC diagnostic funnels mask quoted-@, domain-literal, Chinese-suffix and .mov exactly`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
+  - `server/fix218a-redaction.test.ts` :: `229-1 display, display-error, log, audit and RPC diagnostic funnels mask quoted-@, domain-literal, Chinese tail, .mov and clip@2x.mov exactly`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 560 shared vectors`
 
 ### REQ-10：派单 224-B 阶段一+阶段二 一致性修复取消闸门、旧残留指纹合同、复活出队告警节流与 224-M 母版同步
 - 状态：`active`
@@ -303,24 +295,20 @@
   2. **ASC-02**：`residualGenerationSchema` 的 `provider` 与 `detectedAt` 改为普通非空校验宽松的 `z.string()`（与 `uncleanedNativeResidualSchema` 一致），`agentId`/`nativeSessionId` 保留 `.min(1)`（真实迁移均要求非空）；真实 v0.2.0 `ledger.json` 的 `pending_retry` 条目迁移后 `provider:""` 在 dry-run 输出 `residualGenerations` 中保留原值，经 `consistencyRepairRpc.output.parse`、`operationSnapshotSchema.parse` 与确认输入 `consistencyRepairRpc.input.parse` 全部成功；执行确认时空 provider 条目因无适配器报 `Provider deletion unsupported` 并留在真实队列/磁盘，不被误删，正常 dsh 条目指纹与原删除行为不削弱；手写旧队列 `detectedAt:""` 同样 dry-run 并解析通过。
   3. **ASC-03**：`server/state/warning-throttle.ts` 新增按 (agentId, 代次) 的有界 LRU 告警节流（默认 64 键、60 秒窗口，优先使用 store 代次令牌比较，无令牌时按代次字段），`session-observer.ts` 持久化 remove 失败仅在允许时 `log.warn("[session-observer] resurrection dequeue failed", ...)`，首条无后缀，窗口到期输出 `[throttled: N suppressed, total M]`，窗口内被抑制的告警不落日志；remove 成功或捕获代次不再是当前队列代次时清除该状态，新代次首次失败立即告警；70 个不同会话持续失败时最旧键被淘汰、最近键仍被节流，内存有界。
   4. **阶段二 224-M 精准同步与零窗口边界**：`warning-throttle.ts` 的发散条件改为 `nowMs - existing.lastEmittedAt >= intervalMs`，`intervalMs:0` 时同一毫秒的连续失败也逐条 `emit:true`（不再被 `intervalMs > 0` 误抑制）；`fix224b-asc-warning-throttle.test.ts` 新增零窗口断言（旧条件红 → 修后绿）。仅经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,ctrl-click-explorer,paseo-mobile-file-open` 精准同步 224-M 定稿母版 `shared/private-text-redaction.ts`（SHA-256 `615c3d…`）与 475 条共享向量（SHA-256 `728c35…`，新增 31 条 `d224-*` 混合文字 IDN/punycode/版本前缀/com1 类末标签/非邮箱预发布版本向量）；`server/path-redaction-vectors.test.ts` 计数/标题更新 475、`NON_PATH_VECTOR` 增列 `d224-`，旧断言在 475 向量母版上先红 28 项（计数与 31 条中 27 条被 path-only 误跑）→ 更新后 2453/2453 绿；既有 `fix218a-redaction`、`email-redaction-regression`、`private-redaction-adoption` 及全部生产出口对 224-M 契约零修改通过，确认新收紧仅整封遮蔽邮箱、未误伤正常业务文本（`d224-nonemail-*` 非邮箱预发布版本与既有 `icon@2x.webp`/`left-pad@1.3.0-rc` 保持可读）。
+- 派单 232-B 更新：旧残留指纹合同与 pendingStore 代次删除；复活撤销为账本 revokeForAgent（仅移除该 agentId 的 pending/needs_attention，purging 永不撤；写失败保持原状且实时 guard 继续拒绝）；告警节流改为按会话的账本撤销写失败，成功清零，LRU 64 键不变。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `residual branch: abort during verifyLiveBeforeHardDelete's live-list read starts no deleteNative and writes no audit`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `ephemeral non-batch branch: abort inside deleteAndAudit's guard starts no deleteNative and writes no audit`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `ephemeral non-batch branch: abort inside the outer pre-check await starts no deleteNative`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `batch-mode perItem branch: abort during deleteAndAudit's guard starts no deleteNative`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `orphanWorkspaceAgents: abort during readArchiveList starts no archiveAgent and writes no audit`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `crossHostOrphanChildren: abort during readArchiveList starts no archiveAgent and writes no audit`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `already-started archiveAgent still settles and audits after cancellation lands mid-call`
-  - `server/audit/fix224b-asc-cancellation-gate.test.ts` :: `already-started residual deleteNative still dequeues and audits after cancellation lands mid-call`
-  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `residualGenerationSchema and the RPC output/input/snapshot contracts accept empty provider and detectedAt while keeping non-empty identity`
-  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `a residual migrated from the real v0.2.0 ledger (provider:'') flows through runConsistencyRepair output, both SDK contracts, and confirmation without being deleted`
-  - `server/audit/fix224b-asc-legacy-residual-contract.test.ts` :: `a persisted queue entry with empty detectedAt still previews and parses through the output contracts`
-  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `persistent persistence failure warns immediately, then at most once per 60s with the suppressed count`
-  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `success resets the streak so a later failure warns immediately again`
-  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `a newer generation of the same session warns immediately instead of inheriting the old throttle`
   - `server/state/fix224b-asc-warning-throttle.test.ts` :: `the throttle key table is bounded: the oldest session is evicted while recent sessions stay throttled`
   - `server/state/fix224b-asc-warning-throttle.test.ts` :: `intervalMs: 0 never suppresses a repeated failure, even within the same millisecond`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `persistent ledger write failure warns immediately, then at most once per 60s with the suppressed count`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `a successful revoke resets the streak so a later failure warns immediately again`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `a different throttle key does not inherit an old failure streak`
+  - `server/state/residual-ledger.test.ts` :: `migrates the v1 queue entry-by-entry behind a byte-exact backup; complete→pending, invalid→needs_attention`
+  - `server/state/residual-ledger.test.ts` :: `missing v2 adopts historical v0.2.0 pending_retry entries; provider:'' becomes needs_attention; legacy file untouched`
+  - `server/cleanup/r3-core.test.ts` :: `r3-6 commitGate rechecks isStillAllowed after prewrite await and withdraws intent`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `rejects old-client confirmations (agentId only / legacy fingerprint only) and missing confirmTargetIds`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `prewrite ledger write failure: zero purge, record stays pending on disk, receipt says persistence`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge success but residue still present is a retryable failure, never completion; retry after manual clean completes without another purge`
 
 ### REQ-11：派单 228-B 阶段一 ASC-1 OpenCode 重试报 not found 仍必须验证 DB 行并清理全部 storage 残留
 - 状态：`active`
@@ -333,12 +321,12 @@
   4. **其余 provider 适配器横扫**：Codex/Antigravity 仅调用 provider CLI 删除自身全部原生数据，无插件自管附属残留，CLI 明确 not found 时返回 `missing` 属最终成功；Claude 不调用 CLI，`missing` 由实际磁盘枚举（零匹配且无未验证符号链接）得出，subagent/衍生目录与 byproduct 先删、唯一 transcript 锚点最后删，任一副产物失败时锚点仍在、重试仍可定位续清；DSH 不调用 CLI，原先把 try 内任意文件系统错误按自由文本 `isMissingSessionError` 改写成 `missing` 的兜底已移除（改为原样抛错保留记录可重试）；registry facade 不再把适配器抛出的任意错误按自由文本改写成 `missing`（适配器是唯一分类者）。结论：除已修的 OpenCode 外无同类「重试报 not found 早退跳过自管附属残留清理」缺陷；DSH/registry 的文本重分类隐患一并加固。
 - 验证级别：`auto`
 - 自动化验证：
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `two failed retries keep the Paseo record and residue; only the clean third retry reports missing and deletes it`
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found but the DB row survives: throws still-present, never returns missing, touches no storage and keeps the Paseo record`
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found, DB row is really gone and storage cleanup succeeds: all session residue is removed before missing is returned`
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `CLI says not found while the DB cannot be verified: fails closed as unverified, never missing`
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `a mid-cleanup failure on part/<msgId> keeps message/<sid> as the retry index; the not-found retry still fails until the obstacle is cleared, then cleans every part before missing`
-  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `deleteProviderSession propagates an adapter failure that merely mentions a missing-session phrase`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `1. two failed retries keep the Paseo record and all residue; only the clean third retry deletes Paseo`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `2. CLI says not found but the DB row survives: storage cleanup may run, yet fresh inspect stays present, purge reports no clean, and the Paseo record is retained`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `3. CLI says not found, DB row is really gone and storage cleanup succeeds: purge returns {} only after removing all residue, inspect is clean, engine then deletes Paseo`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `4. CLI says not found while the DB cannot be verified: terminal unknown, zero CLI calls, zero Paseo deletion`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `5. a part/<msgId> symlink obstacle refuses with message/<sid> kept as the retry index; retry still refuses, and after the obstacle is cleared every part is removed before the index`
+  - `server/adapters/fix228b-asc-opencode-retry.test.ts` :: `6. a thrown storage error whose text contains 'not found' is never re-typed: purge rejects, engine re-inspects and keeps the record failed, retry after clearing succeeds`
 
 ### REQ-12：派单 228-B 阶段二 同步 228-M 母版（PEM 私钥整块脱敏、SDK 诊断日志隐藏非主目录路径）与 487 向量
 - 状态：`active`
@@ -355,14 +343,125 @@
   - `server/fix228b-stage2-redaction.test.ts` :: `truncated/unclosed private-key header is fail-closed while surrounding diagnostics survive`
   - `server/fix228b-stage2-redaction.test.ts` :: `POSIX /etc and /opt, C:\\ProgramData, custom-drive secrets and UNC share paths never reach the sink; home stays ~`
   - `server/fix228b-stage2-redaction.test.ts` :: `SDK logger masks PEM private-key blocks whole (even inside Error.message) and keeps legacy direct redactAndCapLog diagnostics-only`
-  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 487 shared vectors`
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 560 shared vectors`
+
+### REQ-13：派单 232-B（229-5 服务端接线）——v2 三态残余账本、唯一 commitGate 与引擎化归档清理/一致性修复
+- 状态：`active`
+- 来源：派单 232（artifacts/self-check-204/redesign-229/dispatch-232-asc.md）、design-229-5.md §2–§5、review-229-5-r2/r3 必改项；用户原始指令：B 路负责服务端接线并以完整证明任何删除都只经过 commitGate。
+- 原始需求：把已实现的 229-5 核心（server/atomic-write.ts、server/cleanup/**）接入 archived-session-cleanup 服务端；所有原生 purge 与 Paseo 删除只能由唯一 commitGate 发起；取消、写盘失败、重启、重复确认四种情况下都不误删，也不把没清干净的记录当完成；严格遵守文件边界、不触碰真实会话数据。
+- 验收场景与真实宿主契约：
+  1. 账本：旧 pending-native-cleanups.json 先逐字节备份再写 v2（完整条目→pending，缺字段/空 provider/单条损坏→needs_attention 占位且不丢弃兄弟条目）；历史 v0.2.0 pending_retry 只读迁移；v2 损坏按原始 Buffer 隔离备份一次后立即持久化空账本；写盘复用 atomic-write，写失败 reject 且 committed 不变（仅 enqueue 保留内存待写重试）。
+  2. 命令与身份：入队/复活撤销/开始尝试/清净完成/转需处理/记录失败/撤销尝试/重开全部是 recordId（r-<generation>-<uuid>）+generation 条件事务；不存在按裸 agentId 的删除；损坏重建后旧引用一律 not_found；同 id 新代取代 pending/U，purging 不被撤销或误删。
+  3. observer：外部删除经 ledger enqueue 入队；snapshot/update/create/open 观察到存活只撤销该 id 的 revocable 记录且零 purge；一次性 markOwnDeletion/clearOwnDeletion 回执替换 suppression 集合；启动 reconcileResurrected 在 ledger.load 后撤销先到快照中的复活条目；成功撤销或删除才清理告警节流，写失败保持记录且实时 guard 拒绝。
+  4. commitGate 与 isStillAllowed：闸门在 beginAttempts 落盘 await 之后同步复查取消与 observer 内存状态；预写期间目标恢复/取消归档/重新运行时 PURGE/PURGE_BATCH/DELETE_PASEO 都不调用 run，ledger-backed 意图 abortAttempts 退回 pending（若 observer 撤销先落盘则记录被撤销移除，同样零 purge）；已提交原生 purge 继续结算，但归档记录在 DELETE_PASEO 新闸门被取消/恢复时保留 Paseo 记录。
+  5. 引擎化归档清理：cleanupArchived 只读 inspect → 实时 guard（refresh + 全量 listLocalAgents + 共享/身份/归档校验，失败 fail-closed）→ commitGate(PURGE) → 无条件重新 inspect → clean 才 completeClean/进入第二次 guard 与 commitGate(DELETE_PASEO)；报告成功/异常永不作为清净结论；阻断残留仍在时 failed 或 refused→needs_attention，不删 Paseo；仅附属数据仍 clean 且回执/审计带 deleted_with_ancillary_residue notice「会话已删除，仍有附属数据」与体检提示。
+  6. service：调度器保留预算/并发/输入顺序/即时 onResult 与进度；所有目标交引擎（Antigravity 走 cleanupArchivedBatch 25 项分片入口），移除 cancellationGate 散落检查、agCandidates/verified/batchSettled 回退与 cleanupArchivedAgent；旧 client 兼容字段与权威 receipt 同时返回。
+  7. reconciler：快照唯一来源为已提交账本，列出全部未被共享/复活排除的 pending/purging/needs_attention 记录及 ref/state/reason/residueLocations；干跑仅 pending 行 planned 并带 ref；执行以 confirmResidualRefs 为权威集合且先经层 2 实时共享/复活预过滤再到引擎；拒绝缺 refs 的旧确认；层 3 由引擎实时 guard fail-closed；空壳经 engine.cleanupEphemeral 同一闸门与重新 inspect；归档修复保留既有 fail-closed 守卫、取消闸门、共享排除与跨主机回收；U 的只读重新检查只 inspect/记账绝不 purge。
+  8. 启动恢复与运维：index.server 启动只做 ledger.load → observer.reconcileResurrected → recoverInterrupted（只读 inspect：clean→verified_absent 且 providerDeleted=false 移除；present→pending 记中断；unknown 终态→U/可重试→pending）；不自动 purge/删除；recheckResidual RPC 只读；operation-manager dispose 最多等已提交 5 秒、超时不写伪终态；engine 审计行携带 recordId/generation/attemptId/verdict/notice/residues；引擎回执错误经共享脱敏与严格上限；RPC 注册边界同样脱敏新增诊断字段 reason（含 receipt/repair/残余行嵌套），并覆盖新增 recheckResidualRpc。
+  9. 清理旧实现：pending-native-cleanup-store.ts 与旧警告令牌合同删除，全仓零代码引用；旧断言逐条映射于 asc-232/B/assertion-map.md；红基线日志在 asc-232/B/logs/red-baseline-*.log，绿日志在 green-b-targeted.log。
+  10. 边界与遗留（232 final 收口更新）：B 阶段未改冻结 server/cleanup/types.ts，测试全部使用 os.tmpdir() 合成夹具、不触碰真实会话。主控核验后授权 final 收口：Antigravity `brain_orphan` 与 `jetbox_tmp_orphan` 分别经专门导出的 guarded 原语在 engine.cleanupEphemeral 的 commitGate + fresh inspect 内执行；五个适配器旧三态接口与旧兼容类型已删净，服务端不再有任何旧 deleteNative/deleteNativeBatch/deleteProviderSession 依赖；生产绑定的 runCommand/launchResolver 防止裸 PATH 回退。完整全量 npm test、真实宿主 RPC/真实删除不在本轮已跑范围，推 dev 后分流远端主机/发版前必跑。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/cleanup/r3-core.test.ts` :: `r3-6 commitGate rechecks isStillAllowed after prewrite await and withdraws intent`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `external deletion enqueues a generation through the ledger and persists pending`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `a live upsert revokes pending / needs_attention for the same agent id, never purging records`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `startup reconciliation revokes records loaded after the first live snapshot (no I/O before load)`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `one-shot own-deletion receipt absorbs only this plugin's echo and is cleared on failure`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `residual restored/unarchived while the purging intent is being persisted never reaches purge`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `gate withdrawal returns the intent to pending when only the synchronous memory verdict turned negative`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `archived target restored during/after purge is never deleted from Paseo (DELETE_PASEO gate)`
+  - `server/cleanup/observer-ledger-232.test.ts` :: `cancellation during the prewrite await never calls purge and leaves the record pending`
+  - `server/state/residual-ledger.test.ts` :: `migrates the v1 queue entry-by-entry behind a byte-exact backup; complete→pending, invalid→needs_attention`
+  - `server/state/residual-ledger.test.ts` :: `missing v2 adopts historical v0.2.0 pending_retry entries; provider:'' becomes needs_attention; legacy file untouched`
+  - `server/state/residual-ledger.test.ts` :: `corrupt v2 is isolated byte-exact once, an empty v2 is persisted immediately and later restarts do not re-backup`
+  - `server/state/residual-ledger.test.ts` :: `write failure rejects transact and leaves committed state + disk unchanged; enqueue intent is retried later`
+  - `server/state/residual-ledger.test.ts` :: `unreadable v2 (path occupied by a directory) rejects load without clobbering or guessing`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `normal loop: inspect → gate → purge → fresh inspect → Paseo delete; receipt carries ancillary notice`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `already-clean native side skips purge yet still goes through the DELETE_PASEO gate`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge reports success but blocking residue remains → failed, record/Paseo untouched, never counted deleted`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `explicit purge refusal with residue → needs_attention receipt, no Paseo delete`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge throws a transient error but the fresh inspect is clean → clean wins (report is not the conclusion)`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `guard refusals (shared / unarchived / vanished) never purge and never delete Paseo`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `restored/unarchived while the Paseo delete is about to commit → receipt cancelled, Paseo record kept`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `cancellation before any work returns remainingIds and starts nothing; committed purge still settles`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `lists every non-excluded record (pending / purging / needs_attention) with ref/state/reason/locations`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `layer 2 also withholds execution: confirming a ref whose native session is now shared never reaches the engine`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `dry-run plans only pending rows with their ref/state; purging and needs_attention rows are non-confirmable skips`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `rejects old-client confirmations (agentId only / legacy fingerprint only) and missing confirmTargetIds`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `confirmResidualRefs is the authoritative target set; results/audit carry ref+receipt; other records stay untouched`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `a previewed ref superseded by a newer generation never deletes or removes the new generation`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `duplicate refs in one request execute once; ledger-less targets are never invented`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `prewrite ledger write failure: zero purge, record stays pending on disk, receipt says persistence`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge success but residue still present is a retryable failure, never completion; retry after manual clean completes without another purge`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `cancel before the gate: zero purge, record stays pending; cancel after commit settles clean`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `purge refusal with residue → needs_attention (U) with reason/locations; read-only recheck reopens without purging`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `ephemeral purge goes through commitGate + fresh inspect; guard refusal and leftover residue are never 'deleted'`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `repair executes ephemeral orphans via the engine receipt, audits category rows, and preview never purges`
+  - `server/cleanup/service-reconciler-232.test.ts` :: `startup recovery only inspects purging records: clean → removed; present → pending; unknown → pending/U; zero purge`
+  - `server/cleanup/runtime-real-232.test.ts` :: `archived cleanup: real DSH adapter bound to temp home purges the synthetic session, fresh inspect completes, then Paseo delete`
+  - `server/cleanup/runtime-real-232.test.ts` :: `observer enqueue → real DSH engine purge → ledger removed; unknown DSH root fails closed to U without purge`
+  - `server/cleanup/runtime-real-232.test.ts` :: `derived ephemeral DSH shell + Antigravity brain/jetbox orphans: real executor purges only through engine gate and fresh inspect`
+  - `server/service.test.ts` :: `runs independent dsh/claude/no-persistence targets with at most CLEANUP_CONCURRENCY active and returns input order`
+  - `server/service.test.ts` :: `Antigravity targets go through the engine batch entry in slices of 25; receipts settle into input slots`
+  - `server/service.test.ts` :: `maps engine receipts onto legacy status fields without hiding needs_attention/cancelled/failed`
+  - `tests/operation-manager.test.ts` :: `validates the residual confirmation gate at start (no snapshot is created on refusal)`
+  - `tests/operation-manager.test.ts` :: `forwards confirmResidualRefs to the repair executor and settles a receipt-bearing row`
+  - `tests/operation-manager.test.ts` :: `dispose waits at most OPERATION_DISPOSE_WAIT_MS for committed work; timeout leaves the task truthful, never faked`
+  - `server/state/session-observer.test.ts` :: `IRON RULE: snapshots, updates, hooks, pruning and archive transitions perform zero ledger/disk I/O`
+  - `server/state/session-observer.test.ts` :: `LAYER 1: a native session shared with another live session never enqueues (aliases share a namespace, other families do not)`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `persistent ledger write failure warns immediately, then at most once per 60s with the suppressed count`
+  - `server/state/fix224b-asc-warning-throttle.test.ts` :: `a successful revoke resets the streak so a later failure warns immediately again`
+  - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
+  - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
+  - `server/asc-a2-leak.test.ts` :: `a corrupt queue isolation log never carries the home username`
+  - `server/private-redaction-adoption.test.ts` :: `ASC04: a parsed-but-invalid legacy item is preserved as needs_attention; warning and persisted diagnostics never leak its cwd, credentials or e-mail`
+  - `server/private-redaction-adoption.test.ts` :: `E2E UI/result exit: a real cleanup provider failure keeps its reason while dropping spaced/apostrophe paths and PGPASSWORD`
+  - `server/error-log-sanitization.test.ts` :: `cleanup provider_failed result.error is redacted, never the raw CLI stderr`
+  - `server/error-log-sanitization.test.ts` :: `session-observer resurrection dequeue failure logs a sanitized string`
+  - `server/error-log-sanitization.test.ts` :: `batch paseo_failed after confirmed native delete is redacted and strictly capped at the settle exit`
+  - `server/email-redaction-regression.test.ts` :: `a durable audit entry and persisted residual lastError redact alice@example.com before persisting`
+
+### REQ-14：派单 232 final 收口——旧三态接口删净、Antigravity 对称空壳导出、229-1 母版（`70c3f6ab…`）接入与四条已知边界
+- 状态：`active`
+- 来源：主控核验 A/B/C 三路产出后的 232 final 授权裁决、C `coordination-needed.txt`、A `adapters-ready.txt`、`artifacts/self-check-204/redesign-229/impl-229-1/IMPLEMENTATION-229-1.md`、`template-ready.txt`；用户显式要求版本保持 `0.7.12`、不发版、不改 main/tag、不安装或重载插件，仅同步母版并推送 `origin/dev`。
+- 原始需求：独占仓库完成最后收口。旧三态接口彻底删净且不丢有效回归；`jetbox_tmp_orphan` 与 `deleteBrainOrphanBatch` 对称使用专门导出，不再借道旧适配器分支；同步 229-1 脱敏母版与 560 条向量，绝不删减或弱化任何隐私 `mustNotContain` 断言，文档追加接入记录与四条已知边界；全部门禁、定向测试与真实无头浏览器通过后正常提交并推送 `origin/dev`，完整全量 `npm test` 留待推 dev 后分流远端主机/发版前必跑。
+- 验收场景与真实宿主契约：
+  1. `deleteJetboxTmpOrphan(sessionId, deps)` 与 `deleteBrainOrphanBatch(ids, deps, hooks)` 均为 Antigravity 正式导出；引擎 `cleanupEphemeral` 的注入执行器只调用这两个专门原语或真实 DSH 新面，仍先过 `commitGate` 再 fresh inspect，绝不调用 `agy` CLI 清 brain/jetbox 无行空壳。
+  2. `server/adapters/{antigravity,claude,codex,dsh,opencode}.ts` 不再声明 `deleteNative`/`deleteNativeBatch`；`server/adapters/registry.ts` 不再导出 `deleteProviderSession`；`server/adapters/types.ts` 不再包含旧三态兼容面、旧 `NativeTarget`、`DirectoryIndex`、`DshSessionsIndex`、`claudeProjects`/`dshSessions` 注入；`LifecycleAdapter` 只保留新 inspect/purge 与 observer/registry/reconciler 所需的非破坏性元数据/扫描能力；`OpenCodeVersionProbe` 与新 purge 实际使用的 `isMissingSessionError` 保留。
+  3. 全 `server/` 与 `index.server.ts`（含测试、注释、非测试生产源码）对 `deleteNative|deleteNativeBatch|deleteProviderSession|cleanupArchivedAgent|pending-native-cleanup-store` grep 零命中；证据写入 `asc-232/final/grep-legacy.txt`。旧测试退役前迁移的回归全部实跑通过：Antigravity brain/jetbox fail-closed 与 rm handle-retry、brain 根逃逸、override root、共享 SQLite 批与 staleness；Claude sibling rm 失败保留唯一 transcript 锚点再重试；DSH/OpenCode 的 id 形状、root 沙箱红线、ephemeral 扫描；OpenCode --version 探测缓存三例；provider launch resolver（含 Antigravity 真实会话夹具）与 moved/missing cwd 的真实无害子进程启动；registry 归一化。
+  4. `server/cleanup/runtime.ts` 经 `getLifecycleAdapter(provider, adapterDependencies)` 绑定依赖；`index.server.ts` 生产注入 `env`、`defaultRunCommand`、`launchResolver`（旧的目录索引注入已删除），只读引擎同样绑定 `env`+`defaultRunCommand`，杜绝裸 PATH/未注入 runner 回退。
+  5. 229-1 母版由父目录唯一授权命令 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup` 同步：`shared/private-text-redaction.ts` SHA-256 `70c3f6abe7fc12ebbf4ea32269afcc7ed1c73404fdad4809de2a7cce48f0ba8f`（76,101 B），`server/__fixtures__/path-redaction-vectors.json` SHA-256 `dcb110af748cc42c63794c2e4fc6e9cf71c2c0580aa26a21a2a2e4971685524d`（560 条 = 旧 487 条 + 73 条 `d229-*`）；`server/local-daemon-connection.ts`、仓库内 `scripts/` 由 sync-gates 模板统一，父目录 `scripts/` 与其他仓未改。
+  6. 229-1 语义：e-mail/`@` 默认整段遮蔽且 `redactEmails:false` 不再关闭；闭集分隔符内保留标点，`-`、`.`、通配 `*` 及左侧反引号不作停止符；中文直接粘连随地址整段遮蔽；P2 只放行形如 `[@scope/]name@v?MAJOR.MINOR.PATCH[-prerelease][+build]` 且带 `+build` 或末点标签为全数字/含数字且非 `xn--` 的包坐标；资源名、`clip@2x.mov`、非标准/字母末标签版本默认按邮箱遮蔽；`network` 默认关闭且本仓不声明 per-repo network，显式 network/custom emailPlaceholder 向量只走共享权威 `vector.options` 精确校验，不冒充仓库默认漏斗；仓库显示/日志/RPC 漏斗用本仓占位符并保留全部 mustNotContain 断言；新增共享 parity `expectedOutput` 精确输出与幂等断言。
+  7. 脱敏回归测试与文档同步：`path-redaction-vectors.test.ts` 计数/标题 560、fixture integrity、共享 parity 全部 560 条 `mustNotContain/mustContain/expectedOutput/幂等`、path-only 排除 `d213-nonemail-`/`d229-`，display/log/RPC 对适用默认向量逐条脱敏并保留 expected 片段；`email-redaction-regression.test.ts` 与 `fix218a-redaction.test.ts` 旧向量保留隐私断言并把精确期望对齐 229-1（连字符/句点/中文尾/资源乘数/clip@2x.mov 整体遮蔽，允许的 P2 坐标原样）；`private-redaction-adoption`、`rpc-sanitize`、`error-log-sanitization` 等出口全绿。`REQUIREMENTS.md`/`OVERVIEW.md` 追加接入与边界记录。
+  8. 最终门禁直跑、不走旧 suite-lock：`npx tsc --noEmit`、`npm run build:check`、`node scripts/check-host-compile.mjs --managed-install`、`npm run check:requirements`、`npm run check:docs`、`npm run check:log-sanitize`、前端契约静态检查脚本、`node scripts/sync-gates.mjs --check --repos archived-session-cleanup` 0 violations；全套定向测试、真实无头渲染验证脚本（真实无头宿主容器）均全绿；证据日志存 `asc-232/final/` 不入 Git。
+  9. 交付：`git status` 干净无临时文件，版本号仍 `0.7.12`；正常提交（无 `--no-verify`）推送 `origin/dev`，`git ls-remote origin refs/heads/dev` 回读与本地 HEAD 一致；不发版、不改 main/tag、不安装或重载插件。
+- 四条已知边界（229-1 评审明确本轮不扩改，旧新版均漏；不得把新母版当作覆盖这四类的证明，若后续批准扩展应另开派单并同步测试/文档）：
+  1. `alice%40example.com`（百分号编码的本地部）不保证识别/遮蔽；
+  2. 全角 `＠` 分隔的地址不保证识别/遮蔽；
+  3. `alice(comment)@example.com`（RFC 5322 CFWS 注释形式）不保证识别/遮蔽；
+  4. `alice@10.0.0`（非点分四段且非标准版本域的尾标签）不保证识别/遮蔽。
+- 其他如实记录：U8 仅空白分隔的 `@`（`alice @example.com`、`alice@ example.com`）不覆盖；中文正文直接粘在地址左右且无闭集标点时随地址一起遮蔽（评审接受并向量锁定）；冒号是闭集分隔符，SCP remote 的隐私由专用结构化格式化器负责。以上口径与 229-1 母版/报告一致。
+- 验证级别：`auto`
+- 自动化验证：
+  - `server/path-redaction-vectors.test.ts` :: `the copied fixture carries all 560 shared vectors`
+  - `server/email-redaction-regression.test.ts` :: `229-1 U2/P2: asset multipliers and clip@2x.mov mask whole by default; package coordinates with numeric final labels stay readable`
+  - `server/email-redaction-regression.test.ts` :: `EMAIL-01 (215-A): sentence-final/dash/ellipsis/Markdown/CJK-adjacent and long-label addresses are fully masked by every shared funnel`
+  - `server/fix218a-redaction.test.ts` :: `229-1 display, display-error, log, audit and RPC diagnostic funnels mask quoted-@, domain-literal, Chinese tail, .mov and clip@2x.mov exactly`
+  - `server/rpc-sanitize.test.ts` :: `229-5 redacts reason at the top level and nested in receipts, repair rows and residual audit rows; machine tokens stay intact`
+  - `server/rpc-sanitize.test.ts` :: `index.server.ts has no bare server.handle and wraps all eight RPCs`
+  - `server/adapters/antigravity.test.ts` :: `brain repair refuses when recent activity appeared`
+  - `server/adapters/antigravity.test.ts` :: `jetbox repair refuses a fresh file and reports missing when gone`
+  - `server/adapters/claude.test.ts` :: `ASC-Z2-04 (218-A): sibling rm failure keeps the unique transcript anchor so the retry finds it and cleans sibling + byproducts + transcript`
+  - `server/adapters/provider-launch-integration.test.ts` :: `resolves agy through the provider id and prepends the launch prefix`
+  - `server/adapters/opencode.test.ts` :: `one successful probe serves a whole batch: two purges, one --version`
+  - `server/provider-delete-cwd.test.ts` :: `preserves an existing project directory`
 
 ## 非目标与显式取舍
 
 - 不恢复（unarchive）已归档会话：v0.6.0 起按用户决定移除恢复流程，Paseo 核心负责 unarchiving（OVERVIEW.md 批注 5）。
 - 不删除工作目录：清理只删 provider 原生会话数据与 Paseo 记录，工作目录永不删除（OVERVIEW.md「Working directories are never deleted」）。
 - 退役/未知 provider 报 unsupported 并保留：Devin adapter 已于 2026-12-16 移除；不做无硬删除能力 provider 的原生删除。
-- DSH rc.3 可选 SQLite 会话后端（sessions/.segments/sessions.sqlite）存在时 deleteNative fail-closed 拒绝、扫描暂缓并带 warning，不猜测删除（CL-F5）。
+- DSH rc.3 可选 SQLite 会话后端（sessions/.segments/sessions.sqlite）存在时生命周期 purge fail-closed 拒绝、扫描暂缓并带 warning，不猜测删除（CL-F5）。
 
 ## 需求变更记录
 

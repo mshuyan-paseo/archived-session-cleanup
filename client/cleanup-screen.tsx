@@ -35,7 +35,9 @@ import { View } from "react-native";
 import {
   cancelOperationRpc,
   getOperationStatusRpc,
+  isResidualRef,
   listArchivedSessions,
+  recheckResidualRpc,
   startOperationRpc,
   type ArchivedSessionItem,
   type AuditCategory,
@@ -44,11 +46,19 @@ import {
   type OperationSnapshot,
   type OperationStartInput,
   type RepairResult,
+  type ResidualRef,
 } from "../shared/contracts";
 import { PLUGIN_VERSION } from "../shared/version";
 import { sanitizeErrorForLog } from "../shared/sanitize";
 import { ArchivedList } from "./archived-list";
 import { AuditSection, type AuditSectionStyles, type HardDeleteConfirm } from "./audit-section";
+import {
+  collectPlannedResidualRefs,
+  describeRecheckReceipt,
+  presentCleanupResult,
+  presentRepairResult,
+  residualRefKey,
+} from "./outcome";
 
 /**
  * Kept re-export for backward compatibility: the screen itself no longer
@@ -127,6 +137,7 @@ export function ArchivedCleanupScreen({
   const startOperation = useRpc(startOperationRpc);
   const operationStatus = useRpc(getOperationStatusRpc);
   const cancelOperation = useRpc(cancelOperationRpc);
+  const recheckResidual = useRpc(recheckResidualRpc);
   const paseo = usePaseo();
   const toast = useToast();
   const [items, setItems] = useState<ArchivedSessionItem[]>([]);
@@ -142,6 +153,12 @@ export function ArchivedCleanupScreen({
   const [remainingCleanupIds, setRemainingCleanupIds] = useState<string[]>([]);
   /** Fix-ASC-Timeout: the adopted/started background task (latest snapshot). */
   const [operation, setOperation] = useState<OperationSnapshot | null>(null);
+  /**
+   * 229-5: the ref key (`recordId#generation`) of the residual whose read-only
+   * 重新检查 RPC is in flight, or null. Non-null keeps every other action
+   * disabled until the RPC settles (success or failure resets it).
+   */
+  const [recheckingKey, setRecheckingKey] = useState<string | null>(null);
   const loadGeneration = useRef(0);
   /** 218-A / ASC-Z2-03: incremented on every host.id change; all async responses check it. */
   const hostGeneration = useRef(0);
@@ -155,6 +172,9 @@ export function ArchivedCleanupScreen({
   const hardConfirmPending = useRef<AuditCategory | null>(null);
   /** The ids submitted to the current cleanup task (for the cancel remainder). */
   const cleanupIds = useRef<string[]>([]);
+  /** Single-flight guard + stale-response token for 重新检查. */
+  const recheckingRef = useRef<string | null>(null);
+  const recheckToken = useRef(0);
   /** Latest terminal-state handler (avoids useCallback dependency cycles). */
   const finalizeRef = useRef<(snapshot: OperationSnapshot) => void>(() => {});
 
@@ -260,6 +280,10 @@ export function ArchivedCleanupScreen({
         // into the next operation (e.g. a later pure dry-run preview).
         hardConfirmPending.current = null;
         preserveRepairResults.current = false;
+        // 229-5: a rejected start (e.g. stale confirmation) also dismisses the
+        // confirmation card so the user refreshes/re-previews instead of
+        // retrying a stale ref blindly.
+        setHardConfirm(null);
         toast.error(sanitizeErrorForLog(error));
       }
     },
@@ -283,6 +307,11 @@ export function ArchivedCleanupScreen({
     cleanupIds.current = [];
     hardConfirmPending.current = null;
     preserveRepairResults.current = false;
+    // 229-5: an in-flight 重新检查 belongs to the previous host/mount; its late
+    // answer must neither toast nor unlock/mutate anything on the new host.
+    recheckToken.current += 1;
+    recheckingRef.current = null;
+    setRecheckingKey(null);
     applyOperation(null);
     setAudit(null);
     setRepairResults([]);
@@ -431,7 +460,9 @@ export function ArchivedCleanupScreen({
   // (single-flight: any running task disables the other flows' triggers).
   const activeOperation = operation !== null && operation.status === "running" ? operation : null;
   const anyOperationRunning = activeOperation !== null;
-  const busy = anyOperationRunning;
+  /** 229-5: a read-only 重新检查 also locks every other action while in flight. */
+  const recheckBusy = recheckingKey !== null;
+  const busy = anyOperationRunning || recheckBusy;
   const auditBusy = activeOperation?.kind === "audit";
   const repairBusyKey =
     activeOperation?.kind === "repair"
@@ -514,7 +545,27 @@ export function ArchivedCleanupScreen({
    */
   const confirmHardRepair = useCallback(() => {
     if (!hardConfirm) return;
-    const { category, targets, residualGenerations } = hardConfirm;
+    const { category, targets, residualGenerations, residualRefs } = hardConfirm;
+    if (category === "uncleanedNativeResiduals") {
+      // 229-5: persisted residuals are confirmed ONLY by recordId + generation.
+      // A confirmation without a complete, valid ref list is cancelled locally
+      // and never downgraded to an agentId/fingerprint request.
+      const refs = (residualRefs ?? []).filter(isResidualRef);
+      if (refs.length === 0 || refs.length !== (residualRefs ?? []).length) {
+        setHardConfirm(null);
+        toast.error("确认缺少记录引用，已取消；请刷新后重新预览确认");
+        return;
+      }
+      void beginOperation({
+        kind: "repair",
+        categories: [category],
+        dryRun: false,
+        confirmTargetIds: targets,
+        confirmResidualRefs: refs,
+      });
+      return;
+    }
+    // Derived ephemeral shells (brain/jetbox orphans) keep the legacy gate.
     void beginOperation({
       kind: "repair",
       categories: [category],
@@ -524,7 +575,7 @@ export function ArchivedCleanupScreen({
         ? { confirmResidualGenerations: residualGenerations.filter((entry) => targets.includes(entry.agentId)) }
         : {}),
     });
-  }, [hardConfirm, beginOperation]);
+  }, [hardConfirm, beginOperation, toast]);
 
   /** Cooperative cancel of the running background task (audit/repair/cleanup). */
   const cancelRunningOperation = useCallback(() => {
@@ -543,6 +594,53 @@ export function ArchivedCleanupScreen({
       }
     })();
   }, [cancelOperation, toast, applyOperation]);
+
+  /**
+   * 229-5 E10: "重新检查" on one needs_attention residual. Read-only: the RPC
+   * only inspects the provider residue and updates the ledger entry. It never
+   * purges anything; after the receipt is announced the authoritative audit
+   * report is refreshed silently (repair results stay visible).
+   *
+   * Busy/failure recovery: the button is disabled while the single-flight RPC
+   * runs; both a returned receipt and a thrown transport error reset the busy
+   * state so the user can retry immediately. A late answer from another host
+   * (hostGen/token mismatch) or after unmount is ignored.
+   */
+  const recheckResidualRecord = useCallback(
+    (ref: ResidualRef) => {
+      if (!isResidualRef(ref)) return;
+      if (recheckingRef.current !== null) return;
+      const hostGen = hostGeneration.current;
+      const token = ++recheckToken.current;
+      const key = residualRefKey(ref);
+      recheckingRef.current = key;
+      setRecheckingKey(key);
+      const isStillCurrent = () =>
+        alive.current && hostGeneration.current === hostGen && recheckToken.current === token;
+      void (async () => {
+        try {
+          const { receipt } = await recheckResidual({
+            recordId: ref.recordId,
+            generation: ref.generation,
+          });
+          if (!isStillCurrent()) return;
+          recheckingRef.current = null;
+          setRecheckingKey(null);
+          const announcement = describeRecheckReceipt(receipt);
+          if (announcement.level === "error") toast.error(announcement.message);
+          else toast.show(announcement.message, { variant: announcement.level });
+          // Silent, read-only refresh of the ledger-backed audit list.
+          void beginOperation({ kind: "audit" }, { preserveRepairResults: true });
+        } catch (error) {
+          if (!isStillCurrent()) return;
+          recheckingRef.current = null;
+          setRecheckingKey(null);
+          toast.error(`重新检查失败：${sanitizeErrorForLog(error)}`);
+        }
+      })();
+    },
+    [recheckResidual, toast, beginOperation],
+  );
 
   // Terminal-state handler, refreshed every render so it always closes over
   // the latest callbacks/state without useCallback dependency cycles.
@@ -579,29 +677,68 @@ export function ArchivedCleanupScreen({
       const rows = snapshot.repairReport?.results ?? [];
       setRepairResults(rows);
       setRepairResultsExpanded(false);
-      const failures = rows.filter((result) => result.status === "failed");
+      // 229-5: classify every row through the receipt-aware outcome mapper.
+      // Stale confirmations (record changed / gone / purging) are reported as
+      // such and NEVER silently resent; the auto re-audit below refreshes the
+      // list so the user previews the current generation again.
+      const presentedRows = rows.map((result) => ({ result, view: presentRepairResult(result) }));
+      const failures = presentedRows.filter((row) => row.view.bucket === "failed");
+      const staleRows = presentedRows.filter((row) => row.view.stale);
+      const attentionRows = presentedRows.filter((row) => row.view.tone === "attention");
+      const noticeRows = presentedRows.filter((row) => row.view.notice !== null);
       if (snapshot.status === "failed") {
         toast.error(snapshot.error ?? "修复失败");
       } else if (snapshot.status === "cancelled") {
-        const executed = rows.filter((result) => result.status === "repaired").length;
+        const executed = presentedRows.filter((row) => row.view.bucket === "repaired").length;
         toast.show(`修复已取消，已执行 ${executed} 项`, { variant: "info" });
       } else if (failures.length > 0) {
-        toast.error(failures[0]?.error ?? "部分修复失败");
+        const first = failures[0]!;
+        const failureText =
+          first.result.receipt?.error ?? first.result.error ?? first.view.detail?.split("\n")[0] ?? "部分修复失败";
+        toast.error(
+          staleRows.length > 0
+            ? `${failureText}；另有 ${staleRows.length} 项确认已失效，请刷新后重新预览确认`
+            : failureText,
+        );
       } else if (snapshot.dryRun && !pendingCategory) {
         // Fix-ASC-Polish §4: only a pure eye-icon dry-run preview toasts here.
         toast.show(`干跑预览：${rows.length} 项计划动作`, { variant: "success" });
       } else if (!snapshot.dryRun) {
-        toast.show("修复完成", { variant: "success" });
+        if (staleRows.length > 0) {
+          toast.show(
+            staleRows.length === rows.length
+              ? "确认已失效，记录已变化，请刷新后重新预览确认"
+              : `已处理 ${rows.length - staleRows.length} 项，${staleRows.length} 项确认已失效，请刷新后重新预览确认`,
+            { variant: "info" },
+          );
+        } else if (attentionRows.length > 0 && noticeRows.length > 0) {
+          toast.show(`${attentionRows.length} 项需处理，${noticeRows.length} 项仍有附属数据`, { variant: "info" });
+        } else if (attentionRows.length > 0) {
+          toast.show(`${attentionRows.length} 项需处理，请查看原因与残留位置`, { variant: "info" });
+        } else if (noticeRows.length > 0) {
+          toast.show(`修复完成，${noticeRows.length} 项仍有附属数据`, { variant: "info" });
+        } else {
+          toast.show("修复完成", { variant: "success" });
+        }
       }
       // Fix-ASC-Polish §4: a wrench-triggered hard-delete preview (pendingCategory)
       // stays silent on success — 0 targets shows ONE "没有需要清理的项目" toast,
       // >0 targets silently opens the confirmation card (no extra preview toast).
       if (snapshot.status === "completed" && snapshot.dryRun && pendingCategory) {
-        const targets = rows
-          .filter((result) => result.status === "planned")
-          .map((result) => result.targetId);
-        if (targets.length === 0) {
+        const plannedRows = rows.filter((result) => result.status === "planned");
+        const targets = plannedRows.map((result) => result.targetId);
+        if (plannedRows.length === 0) {
           toast.show("没有需要清理的项目", { variant: "success" });
+        } else if (pendingCategory === "uncleanedNativeResiduals") {
+          // 229-5: persisted residuals are confirmed by recordId + generation.
+          // A preview without valid refs (older server) is never confirmed with
+          // agentId/fingerprints: refuse and ask for a refresh/re-preview.
+          const residualRefs = collectPlannedResidualRefs(rows);
+          if (residualRefs === null || residualRefs.length === 0) {
+            toast.error("确认缺少记录引用，未执行；请刷新页面或升级插件后重新预览");
+          } else {
+            setHardConfirm({ category: pendingCategory, targets, residualRefs });
+          }
         } else {
           const residualGenerations = snapshot.repairReport?.residualGenerations?.filter((entry) =>
             targets.includes(entry.agentId),
@@ -629,16 +766,20 @@ export function ArchivedCleanupScreen({
     cleanupIds.current = [];
     const processedIds = new Set(rows.map((result) => result.agentId));
     const remaining = submitted.filter((id) => !processedIds.has(id));
-    // L7: not_found is the idempotent "already cleaned by another client"
-    // outcome, NOT a deletion failure — never toast it as one.
-    const failures = rows.filter(
-      (result) => result.status !== "deleted" && result.status !== "not_found",
-    );
-    const notFoundCount = rows.filter((result) => result.status === "not_found").length;
+    // 229-5: classify through the receipt-aware mapper. not_found stays
+    // neutral (never "已清理"), needs_attention is surfaced as 需处理, and a
+    // deletion that left ancillary data says so in the toast (the persistent
+    // notice card in ArchivedList carries the details).
+    const presentedRows = rows.map((result) => ({ result, view: presentCleanupResult(result) }));
+    const failures = presentedRows.filter((row) => row.view.tone === "failure");
+    const attentionRows = presentedRows.filter((row) => row.view.tone === "attention");
+    const deletedCount = presentedRows.filter((row) => row.view.tone === "success").length;
+    const notFoundCount = presentedRows.filter((row) => row.view.status === "not_found").length;
+    const noticeCount = presentedRows.filter((row) => row.view.notice !== null).length;
     if (snapshot.status === "failed") {
       toast.error(snapshot.error ?? "清理失败");
     } else if (failures.length > 0) {
-      toast.error(failures[0]?.error ?? "部分会话删除失败");
+      toast.error(failures[0]?.view.detail?.split("\n")[0] ?? "部分会话删除失败");
     } else if (snapshot.status === "cancelled") {
       toast.show(
         `清理已取消，已处理 ${rows.length} 项${
@@ -651,13 +792,35 @@ export function ArchivedCleanupScreen({
         `已清理 ${rows.length} 项，剩余 ${remaining.length} 项未处理，可继续清理`,
         { variant: "info" },
       );
-    } else {
+    } else if (rows.length === 0) {
+      toast.show("已删除已归档会话", { variant: "success" });
+    } else if (noticeCount > 0 && attentionRows.length > 0) {
       toast.show(
-        notFoundCount > 0
-          ? `已删除已归档会话（${notFoundCount} 项此前已被清理）`
-          : "已删除已归档会话",
-        { variant: "success" },
+        `${deletedCount > 0 ? `已删除 ${deletedCount} 项` : "未删除会话"}，${noticeCount} 项仍有附属数据，${attentionRows.length} 项需处理`,
+        { variant: "info" },
       );
+    } else if (noticeCount > 0) {
+      toast.show(
+        `${deletedCount > 0 ? `已删除已归档会话，${noticeCount} 项仍有附属数据` : `${noticeCount} 项仍有附属数据`}${
+          notFoundCount > 0 ? `；${notFoundCount} 项记录已不存在，未执行删除` : ""
+        }`,
+        { variant: "info" },
+      );
+    } else if (attentionRows.length > 0) {
+      toast.show(
+        `${deletedCount > 0 ? `已删除 ${deletedCount} 项，` : ""}${attentionRows.length} 项需处理，请查看原因与残留位置`,
+        { variant: "info" },
+      );
+    } else if (notFoundCount === rows.length) {
+      toast.show(`未找到对应记录（${notFoundCount} 项已不存在），未执行删除`, { variant: "info" });
+    } else if (notFoundCount > 0) {
+      toast.show(`已删除 ${deletedCount} 项，另有 ${notFoundCount} 项记录已不存在，未执行删除`, {
+        variant: "success",
+      });
+    } else if (deletedCount === rows.length) {
+      toast.show("已删除已归档会话", { variant: "success" });
+    } else {
+      toast.show(`未删除任何会话（${rows.length - deletedCount} 项未处理），请查看结果`, { variant: "info" });
     }
     if (remaining.length > 0) {
       setRemainingCleanupIds(remaining);
@@ -691,6 +854,9 @@ export function ArchivedCleanupScreen({
         repairResults={repairResults}
         repairResultsExpanded={repairResultsExpanded}
         hardConfirm={hardConfirm}
+        residuals={audit?.uncleanedNativeResiduals ?? []}
+        recheckingKey={recheckingKey}
+        onRecheckResidual={recheckResidualRecord}
         operation={activeOperation}
         onRunAudit={runAudit}
         onRunRepair={runRepair}

@@ -5,9 +5,14 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { ArchivedAgentRecord } from "../cleanup";
 import type { RunCommand } from "../run-command";
-import { antigravityAdapter, directoryStaleness } from "./antigravity";
+import type { AdapterDependencies } from "./types";
+import {
+  antigravityAdapter,
+  deleteBrainOrphanBatch,
+  deleteJetboxTmpOrphan,
+  directoryStaleness,
+} from "./antigravity";
 import { ownershipOfIds } from "./registry";
-import type { NativeTarget } from "./types";
 
 // Fix-ASC-Timeout: wrap ONLY `rm` with a recording spy (delegating to the real
 // implementation) so the brain-orphan delete's Windows handle-retry options
@@ -44,10 +49,6 @@ function recordWith(sessionId: string, provider = "antigravity"): ArchivedAgentR
   };
 }
 
-function targetFor(record: ArchivedAgentRecord): NativeTarget {
-  return { record, nativeSessionId: antigravityAdapter.extractNativeSessionId(record) };
-}
-
 function recordingRunCommand(outcome: { stdout: string; stderr: string } | Error) {
   const calls: Array<{ command: string; args: string[] }> = [];
   const runCommand: RunCommand = async (command, args) => {
@@ -82,99 +83,6 @@ describe("antigravityAdapter", () => {
       hardDelete: true,
       detectEphemeral: true,
     });
-  });
-
-  test("deletes through agy conversations clean with --yes", async () => {
-    const { calls, runCommand } = recordingRunCommand({ stdout: "Cleaned 1 conversation", stderr: "" });
-    const result = await antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), {
-      runCommand,
-      env: {},
-    });
-    expect(result).toBe("deleted");
-    expect(calls).toHaveLength(1);
-    expect(path.basename(calls[0]!.command)).toMatch(/^agy(\.cmd|\.exe)?$/);
-    expect(calls[0]!.args).toEqual(["conversations", "clean", "--yes", UUID]);
-  });
-
-  test("treats 'not found' output as missing", async () => {
-    const { runCommand } = recordingRunCommand({ stdout: "Conversation not found", stderr: "" });
-    const result = await antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), {
-      runCommand,
-      env: {},
-    });
-    expect(result).toBe("missing");
-  });
-
-  test("treats a missing-session error as missing", async () => {
-    const { runCommand } = recordingRunCommand(new Error("Session not found"));
-    const result = await antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), {
-      runCommand,
-      env: {},
-    });
-    expect(result).toBe("missing");
-  });
-
-  test("refuses to treat a flag-order error as missing", async () => {
-    const { runCommand } = recordingRunCommand(
-      new Error('Error: conversation "--yes" not found'),
-    );
-    await expect(
-      antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), { runCommand, env: {} }),
-    ).rejects.toThrow(/--yes/);
-  });
-
-  test("retries once after a transient lock then succeeds", async () => {
-    const calls: Array<{ command: string; args: string[] }> = [];
-    let attempt = 0;
-    const runCommand: RunCommand = async (command, args) => {
-      calls.push({ command, args });
-      attempt++;
-      if (attempt === 1) throw new Error("database is locked");
-      return { stdout: "", stderr: "" };
-    };
-    const result = await antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), {
-      runCommand,
-      env: {},
-    });
-    expect(result).toBe("deleted");
-    expect(calls).toHaveLength(2);
-  });
-
-  test("gives up after a bounded number of lock retries", async () => {
-    const calls: Array<{ command: string; args: string[] }> = [];
-    const runCommand: RunCommand = async (command, args) => {
-      calls.push({ command, args });
-      throw new Error("database is locked");
-    };
-    await expect(
-      antigravityAdapter.deleteNative(targetFor(recordWith(UUID)), { runCommand, env: {} }),
-    ).rejects.toThrow(/locked/);
-    expect(calls).toHaveLength(4);
-  });
-
-  test.each(["../evil", "not-a-uuid", "--yes"])(
-    "refuses unsafe id %s before calling the CLI",
-    async (badId) => {
-      const calls: Array<{ command: string; args: string[] }> = [];
-      const runCommand: RunCommand = async (command, args) => {
-        calls.push({ command, args });
-        return { stdout: "", stderr: "" };
-      };
-      await expect(
-        antigravityAdapter.deleteNative(targetFor(recordWith(badId)), { runCommand, env: {} }),
-      ).rejects.toThrow();
-      expect(calls).toEqual([]);
-    },
-  );
-
-  test("unwraps the plugin envelope to the UUID before deleting", async () => {
-    const envelope = `plugin:{"version":1,"data":{"sessionId":"${UUID}"}}`;
-    const record = recordWith(envelope);
-    expect(antigravityAdapter.extractNativeSessionId(record)).toBe(UUID);
-    const { calls, runCommand } = recordingRunCommand({ stdout: "", stderr: "" });
-    const result = await antigravityAdapter.deleteNative(targetFor(record), { runCommand, env: {} });
-    expect(result).toBe("deleted");
-    expect(calls[0]!.args).toEqual(["conversations", "clean", "--yes", UUID]);
   });
 
   test("scan reports zero-step conversations not owned by Paseo", async () => {
@@ -336,11 +244,6 @@ async function makeJetboxTmp(home: string, id: string, stale = true): Promise<st
   return file;
 }
 
-function orphanTarget(id: string, reason: "brain_orphan" | "jetbox_tmp_orphan"): NativeTarget {
-  const record = { ...recordWith(id), metadata: { cleanupOrphanReason: reason } };
-  return { record, nativeSessionId: id };
-}
-
 describe("antigravity brain/jetbox orphan scan (CL-F4)", () => {
   test("reports a stale brain orphan with no summary row and no conversation files", async () => {
     await makeSummaryDb(root, [[OTHER_UUID, 3]]);
@@ -442,6 +345,22 @@ describe("antigravity brain/jetbox orphan scan (CL-F4)", () => {
   });
 });
 
+/** 232 final: brain repair is reached only through the dedicated guarded export. */
+async function repairBrain(
+  id: string,
+  dependencies: AdapterDependencies,
+): Promise<"deleted" | "missing" | "unsupported" | undefined> {
+  let captured: { status: "deleted" | "missing" | "failed"; error: string | null } | undefined;
+  await deleteBrainOrphanBatch([id], dependencies, {
+    onResult: (result) => {
+      captured = result;
+    },
+  });
+  if (!captured) throw new Error("brain repair produced no result");
+  if (captured.status === "failed") throw new Error(captured.error ?? "brain repair failed");
+  return captured.status;
+}
+
 describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
   test("brain repair re-verifies the signature, removes the directory and never calls the CLI", async () => {
     await makeSummaryDb(root, [[OTHER_UUID, 3]]);
@@ -451,7 +370,7 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
       calls.push(args);
       return { stdout: "", stderr: "" };
     };
-    const result = await antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), {
+    const result = await repairBrain(UUID, {
       home: root,
       runCommand,
       env: {},
@@ -465,7 +384,7 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
     await makeSummaryDb(root, [[UUID, 0]]);
     const dir = await makeBrainDir(root, UUID);
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), { home: root, env: {} }),
+      repairBrain(UUID, { home: root, env: {} }),
     ).rejects.toThrow(/summary row reappeared/);
     await expect(stat(dir)).resolves.toBeDefined(); // nothing was deleted
   });
@@ -477,7 +396,7 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
     await mkdir(convDir, { recursive: true });
     await writeFile(path.join(convDir, `${UUID}.pb`), "");
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), { home: root, env: {} }),
+      repairBrain(UUID, { home: root, env: {} }),
     ).rejects.toThrow(/conversation files reappeared/);
   });
 
@@ -486,13 +405,13 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
     const dir = await makeBrainDir(root, UUID);
     await writeFile(path.join(dir, "fresh.txt"), "fresh");
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), { home: root, env: {} }),
+      repairBrain(UUID, { home: root, env: {} }),
     ).rejects.toThrow(/recent activity/);
   });
 
   test("brain repair reports missing when the directory is already gone", async () => {
     await makeSummaryDb(root, []);
-    const result = await antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), {
+    const result = await repairBrain(UUID, {
       home: root,
       env: {},
     });
@@ -507,7 +426,7 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
       calls.push(args);
       return { stdout: "", stderr: "" };
     };
-    const result = await antigravityAdapter.deleteNative(orphanTarget(UUID, "jetbox_tmp_orphan"), {
+    const result = await deleteJetboxTmpOrphan(UUID, {
       home: root,
       runCommand,
       env: {},
@@ -521,11 +440,11 @@ describe("antigravity brain/jetbox manual repair (CL-F4)", () => {
     await makeSummaryDb(root, []);
     await makeJetboxTmp(root, UUID, false);
     await expect(
-      antigravityAdapter.deleteNative(orphanTarget(UUID, "jetbox_tmp_orphan"), { home: root, env: {} }),
+      deleteJetboxTmpOrphan(UUID, { home: root, env: {} }),
     ).rejects.toThrow(/recent activity/);
 
     const freshId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-    const result = await antigravityAdapter.deleteNative(orphanTarget(freshId, "jetbox_tmp_orphan"), {
+    const result = await deleteJetboxTmpOrphan(freshId, {
       home: root,
       env: {},
     });
@@ -602,7 +521,7 @@ describe("brain orphan rm handle retries (Fix-ASC-Timeout)", () => {
     await makeSummaryDb(root, [[OTHER_UUID, 3]]);
     const dir = await makeBrainDir(root, UUID);
     fsMocks.rm.mockClear();
-    const result = await antigravityAdapter.deleteNative(orphanTarget(UUID, "brain_orphan"), {
+    const result = await repairBrain(UUID, {
       home: root,
       env: {},
     });

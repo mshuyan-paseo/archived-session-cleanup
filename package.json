@@ -17,7 +17,10 @@
     "test:ui-structure": "vitest run --config vitest.ui-structure.config.ts",
     "verify:ui": "node --test tests/ui-browser/verify-ui.mjs",
     "typecheck": "tsc --noEmit",
-    "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs"
+    "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
+    "check:requirements": "node scripts/check-requirements.mjs",
+    "check:docs": "node scripts/check-docs.mjs",
+    "check:log-sanitize": "node scripts/check-log-sanitize.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.22.4",
