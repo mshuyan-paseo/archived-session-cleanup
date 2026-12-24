@@ -36,7 +36,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased
+### v0.7.14（2026-12-25）
 
 - **R76 终审共享脱敏母版同步（派单 258-C，2026-12-25，仅推 `origin/dev`）**：经 `node scripts/sync-gates.mjs --apply --repos session-workbench,archived-session-cleanup,antigravity-accounts` 将 `shared/private-text-redaction.ts` 更新为全舰队终审权威母版 **`8d87cd8229261e8ac6f418ca1302c677956d0cc1e108b0af4896ad2806face6a`**（`8d87cd82…`），`server/__fixtures__/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）；`sync-gates --check` 三仓对齐，`server/rpc-sanitize.test.ts` 等 8 个脱敏直接关联测试文件 2891/2891、`typecheck`、`build:check`、日志脱敏/需求/文档门禁通过。开发期未改版本号、`main`/tag，未安装或重载插件。
 
