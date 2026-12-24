@@ -142,6 +142,10 @@ export default function contribute(server: PluginServerContext) {
     // debounced merged pass, which runs asynchronously after this handler
     // returns (the daemon keeps the hook's AbortController alive until the
     // plugin is disposed, and the reclaimer fails closed on its own dispose).
+    // Z2-211-05: the reclaimer persists and logs every host/directory-level
+    // warning and skipped host through the shared redaction funnel before it
+    // resolves, so resolving outcomes are never silently discarded by this hook;
+    // only a rejected promise still needs this catch.
     server.addHook("agent.archive.after", async ({ agent }, context) => {
       hookApi = context.paseo;
       void reclaimer.reclaimChildrenOfArchivedParent(agent.id).catch((error) =>

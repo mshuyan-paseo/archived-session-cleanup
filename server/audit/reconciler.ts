@@ -1290,7 +1290,9 @@ export async function runConsistencyRepair(
             // store keeps it retryable and the warning is sanitized; the
             // live-list guard above stays fail-closed on every later pass.
             try {
-              await dependencies.pendingStore.remove(item.agentId);
+              // Z2-211-03: revoke only the exact generation captured before the
+              // live guard ran; a newer same-id residual queued meanwhile stays.
+              await dependencies.pendingStore.remove(item.agentId, entry);
             } catch (error) {
               console.warn(
                 "[archived-session-cleanup] resurrection revocation failed",
@@ -1337,8 +1339,10 @@ export async function runConsistencyRepair(
               error: "Provider deletion unsupported",
             });
           } else {
-            // deleted/missing: the residual is gone — dequeue immediately.
-            await dependencies.pendingStore.remove(item.agentId);
+            // deleted/missing: the residual is gone — dequeue immediately. Only
+            // the exact generation this deleteNative call cleaned is eligible;
+            // a newer same-id generation queued meanwhile must remain queued.
+            await dependencies.pendingStore.remove(item.agentId, entry);
             pushWithProgress(category, item.agentId, action, "repaired");
             await audit({
               category,

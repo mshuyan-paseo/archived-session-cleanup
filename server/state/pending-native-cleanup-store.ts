@@ -49,6 +49,43 @@ export interface PendingNativeCleanupItem {
   lastError: string | null;
 }
 
+/**
+ * Z2-211-03: compare two entry snapshots for the same queued generation. Copies
+ * returned by `get()` carry an opaque token; plain snapshots fall back to the
+ * immutable generation-bearing fields (lastError is excluded on purpose:
+ * setError keeps the same queued residual).
+ */
+export function isSamePendingCleanupGeneration(
+  a: PendingNativeCleanupItem | null | undefined,
+  b: PendingNativeCleanupItem | null | undefined,
+): boolean {
+  if (!a || !b) return a === b;
+  const aToken = (a as GenerationStampedItem)[ENTRY_GENERATION];
+  const bToken = (b as GenerationStampedItem)[ENTRY_GENERATION];
+  if (aToken !== undefined || bToken !== undefined) return aToken === bToken;
+  return (
+    a.agentId === b.agentId &&
+    a.provider === b.provider &&
+    a.nativeSessionId === b.nativeSessionId &&
+    a.cwd === b.cwd &&
+    a.detectedAt === b.detectedAt
+  );
+}
+
+/**
+ * Z2-211-03 (dispatch 215-A): non-enumerable generation token attached to the
+ * copies returned by `get()`. Every new enqueue of an agent id (and every item
+ * adopted from disk) gets a fresh identity; `setError` keeps it. A conditional
+ * `remove(agentId, expected)` only deletes when the stored entry still carries
+ * the exact expected identity, so a delayed dequeue/revocation can never delete
+ * a newer residual written for the same agent id in the meantime.
+ */
+const ENTRY_GENERATION = Symbol("pending-native-cleanup-generation");
+type GenerationToken = { readonly agentId: string; readonly seq: number };
+interface GenerationStampedItem extends PendingNativeCleanupItem {
+  readonly [ENTRY_GENERATION]?: GenerationToken;
+}
+
 interface PendingNativeCleanupSnapshot {
   version: 1;
   items: PendingNativeCleanupItem[];
@@ -62,8 +99,13 @@ export interface PendingNativeCleanupStore {
   get(agentId: string): PendingNativeCleanupItem | undefined;
   /** Enqueue (or replace) one residual; writes only when the set changes. */
   add(item: PendingNativeCleanupItem): Promise<void>;
-  /** Dequeue; resolves true when an item was actually removed. */
-  remove(agentId: string): Promise<boolean>;
+  /**
+   * Dequeue; resolves true when an item was actually removed. With `expected`
+   * (a copy previously obtained from `get()`), removal is generation-conditional:
+   * if the current entry is a newer generation the call is a silent no-op that
+   * returns false and never touches memory or disk.
+   */
+  remove(agentId: string, expected?: PendingNativeCleanupItem): Promise<boolean>;
   /** Record a retry failure while keeping the item queued. */
   setError(agentId: string, lastError: string | null): Promise<void>;
 }
@@ -180,6 +222,9 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   private readonly log: { warn: (...args: unknown[]) => void };
 
   private itemsMap = new Map<string, PendingNativeCleanupItem>();
+  /** Z2-211-03: per-entry generation identity, never serialized to disk. */
+  private generations = new Map<string, GenerationToken>();
+  private generationSeq = 0;
   private queue: Promise<unknown> = Promise.resolve();
   private loadPromise: Promise<void> | null = null;
   /** True once the first loadFromDisk (incl. migration) completed. */
@@ -228,6 +273,59 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
     return JSON.stringify({ version: 1, items: [...this.itemsMap.values()] });
   }
 
+  private nextGeneration(agentId: string): GenerationToken {
+    this.generationSeq += 1;
+    return Object.freeze({ agentId, seq: this.generationSeq });
+  }
+
+  /** Assign fresh identities to adopted disk items while keeping the listed memory entries' tokens. */
+  private adoptGenerations(keepExisting: ReadonlySet<string> = new Set()): void {
+    const next = new Map<string, GenerationToken>();
+    for (const agentId of this.itemsMap.keys()) {
+      const existing = keepExisting.has(agentId) ? this.generations.get(agentId) : undefined;
+      next.set(agentId, existing ?? this.nextGeneration(agentId));
+    }
+    this.generations = next;
+  }
+
+  /** A copy for callers carrying the entry's current generation identity. */
+  private viewWithGeneration(agentId: string, item: PendingNativeCleanupItem): PendingNativeCleanupItem {
+    const copy: GenerationStampedItem = { ...item };
+    const token = this.generations.get(agentId);
+    if (token) {
+      Object.defineProperty(copy, ENTRY_GENERATION, {
+        value: token,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      });
+    }
+    return copy;
+  }
+
+  /**
+   * True only when `expected` still names the entry currently stored for
+   * `agentId`. Copies returned by `get()` carry the opaque generation token;
+   * a plain snapshot without the hidden token (tests, reconstructed values)
+   * falls back to the immutable generation-bearing fields (lastError excluded
+   * because setError keeps the same queued residual).
+   */
+  private isExpectedGeneration(
+    agentId: string,
+    current: PendingNativeCleanupItem,
+    expected: PendingNativeCleanupItem,
+  ): boolean {
+    const expectedToken = (expected as GenerationStampedItem)[ENTRY_GENERATION];
+    if (expectedToken !== undefined) return this.generations.get(agentId) === expectedToken;
+    return (
+      current.agentId === expected.agentId &&
+      current.provider === expected.provider &&
+      current.nativeSessionId === expected.nativeSessionId &&
+      current.cwd === expected.cwd &&
+      current.detectedAt === expected.detectedAt
+    );
+  }
+
   /** Atomic persist, skipped entirely when the collection did not change. */
   private async persistIfDirty(): Promise<void> {
     // Never write while an unreadable or not-yet-isolated original is in place.
@@ -265,6 +363,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       // locked or temporarily unreadable). Never start empty and overwrite it.
       this.persistBlocked = "unreadable";
       this.itemsMap = new Map();
+      this.generations = new Map();
       this.lastPersistedSignature = null;
       this.log.warn(
         `[archived-session-cleanup] Could not read pending cleanup queue ${this.logPath(this.filePath)}; refusing to overwrite it until it becomes readable`,
@@ -286,6 +385,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       return;
     }
     this.itemsMap = buildItemMap(items, this.log);
+    this.adoptGenerations();
     this.lastPersistedSignature = this.signature();
   }
 
@@ -293,6 +393,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   private async startEmptyAfterIsolation(reason: string): Promise<void> {
     await this.isolateCorruptFile(reason);
     this.itemsMap = new Map();
+    this.generations = new Map();
     this.lastPersistedSignature = null;
   }
 
@@ -379,7 +480,11 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       for (const [agentId, item] of this.itemsMap) {
         if (!diskMap.has(agentId)) merged.set(agentId, item);
       }
+      const memoryIds = new Set(this.itemsMap.keys());
       this.itemsMap = merged;
+      // Z2-211-03: memory entries keep their exact generation; disk-only items
+      // adopted by this merge receive fresh identities.
+      this.adoptGenerations(memoryIds);
       // Dirty check against what is on disk now; memory-only items force a write.
       this.lastPersistedSignature = JSON.stringify({ version: 1, items: [...diskMap.values()] });
       this.unblock(`${this.logPath(this.filePath)} is readable again; ${diskMap.size} queued item(s) merged`);
@@ -415,6 +520,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       // The legacy file is intentionally preserved for rollback compatibility.
     }
     this.itemsMap = migrated;
+    this.adoptGenerations();
     this.lastPersistedSignature = null;
     if (migrated.size > 0) {
       await this.persistIfDirty();
@@ -467,7 +573,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
 
   get(agentId: string): PendingNativeCleanupItem | undefined {
     const item = this.itemsMap.get(agentId);
-    return item ? { ...item } : undefined;
+    return item ? this.viewWithGeneration(agentId, item) : undefined;
   }
 
   async add(item: PendingNativeCleanupItem): Promise<void> {
@@ -476,15 +582,23 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       const existing = this.itemsMap.get(item.agentId);
       if (existing && JSON.stringify(existing) === JSON.stringify(item)) return;
       this.itemsMap.set(item.agentId, { ...item });
+      // Any actual enqueue/replace is a new generation, even for the same id or
+      // an identical timestamp. The no-op add above keeps the existing identity.
+      this.generations.set(item.agentId, this.nextGeneration(item.agentId));
       await this.persistIfDirty();
     });
   }
 
-  async remove(agentId: string): Promise<boolean> {
+  async remove(agentId: string, expected?: PendingNativeCleanupItem): Promise<boolean> {
     return this.enqueue(async () => {
       await this.ensureLoadedLocked();
       const previous = new Map(this.itemsMap);
-      if (!previous.has(agentId)) return false;
+      const previousGenerations = new Map(this.generations);
+      const current = previous.get(agentId);
+      if (!current) return false;
+      // Z2-211-03: a stale dequeue/revocation for an older generation must never
+      // delete the newer residual currently queued under the same agent id.
+      if (expected !== undefined && !this.isExpectedGeneration(agentId, current, expected)) return false;
       this.itemsMap.delete(agentId);
       try {
         await this.persistIfDirty();
@@ -497,12 +611,34 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
           throw new Error("Pending cleanup queue removal was not persisted");
         }
       } catch (error) {
-        // Restore the exact prior map (order included): a failed write leaves
-        // the residual queued in memory so a later resurrection retry can
-        // dequeue it again instead of only a stale copy surviving on disk.
-        this.itemsMap = previous;
+        // Z2-211-04: roll back ONLY this removal. persistIfDirty() may have run
+        // attemptRecoveryLocked(), which merged disk-only items into `itemsMap`
+        // and adopted them. Restoring the pre-call map wholesale would silently
+        // drop those recovered items (and the next write would erase them on
+        // disk). Start from the current (possibly merged) map, restore the
+        // removed entry with its prior in-memory value at its original relative
+        // position, and keep every disk-only item appended in merge order.
+        const mergedAfterFailure = this.itemsMap;
+        const restored = new Map<string, PendingNativeCleanupItem>();
+        for (const [key, priorItem] of previous) {
+          if (key === agentId) restored.set(key, priorItem);
+          else if (mergedAfterFailure.has(key)) restored.set(key, mergedAfterFailure.get(key)!);
+          else restored.set(key, priorItem);
+        }
+        for (const [key, mergedItem] of mergedAfterFailure) {
+          if (!restored.has(key)) restored.set(key, mergedItem);
+        }
+        this.itemsMap = restored;
+        const restoredGenerations = new Map<string, GenerationToken>();
+        for (const key of restored.keys()) {
+          const priorToken = previous.has(key) ? previousGenerations.get(key) : undefined;
+          const token = priorToken ?? this.generations.get(key) ?? this.nextGeneration(key);
+          restoredGenerations.set(key, token);
+        }
+        this.generations = restoredGenerations;
         throw error;
       }
+      this.generations.delete(agentId);
       return true;
     });
   }
@@ -516,6 +652,7 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
       const sanitized = sanitizeAuditError(lastError);
       if (!existing || existing.lastError === sanitized) return;
       this.itemsMap.set(agentId, { ...existing, lastError: sanitized });
+      if (!this.generations.has(agentId)) this.generations.set(agentId, this.nextGeneration(agentId));
       await this.persistIfDirty();
     });
   }

@@ -56,8 +56,9 @@
  *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
  *    neither is ever reported as `missing`. This `unknown` degradation is
  *    kept as defense in depth for any host where an official query is
- *    unavailable or fails. `requirements.paseo` is `>=0.22.0` (the
- *    fleet-unified floor, dispatch 100-A); the official workspace
+ *    unavailable or fails. `requirements.paseo` is `>=0.22.4` (the current
+ *    fleet-unified floor, raised from the historical 0.22.0/0.22.2/0.22.3
+ *    baselines); the official workspace
  *    queries the real workspace-orphan audit relies on exist since 0.21.3.
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and

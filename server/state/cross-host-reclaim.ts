@@ -106,6 +106,12 @@ export interface CrossHostReclaimResult {
   warnings: string[];
 }
 
+/** Z2-211-05: host/directory-level outcomes recorded once per pass (never per parent). */
+interface HostOutcomeReporter {
+  warning(message: string, targetId: string): Promise<void>;
+  skipped(skip: { serverId: string | null; label: string | null; reason: string }): Promise<void>;
+}
+
 export interface CrossHostReclaimer {
   /**
    * Collect the parent into the debounce window and resolve with its
@@ -199,6 +205,7 @@ export function createCrossHostReclaimer(
   async function runPass(
     parentIds: string[],
     results: Map<string, CrossHostReclaimResult>,
+    report: HostOutcomeReporter,
   ): Promise<void> {
     let api: PaseoApi;
     let directory: HostDirectory;
@@ -215,6 +222,7 @@ export function createCrossHostReclaimer(
       // consistency audit's crossHostOrphanChildren category is the fallback.
       const message = `local hosts directory unavailable: ${errorMessage(error, "unknown error")}; reclaim skipped`;
       for (const result of results.values()) result.warnings.push(message);
+      await report.warning(message, parentIds[0] ?? "local-hosts-directory");
       return;
     }
     if (disposed) return;
@@ -225,13 +233,13 @@ export function createCrossHostReclaimer(
       if (disposed) break;
       if (!host.serverId || host.serverId === selfServerId) continue;
       if (!host.enabled || host.status !== "online") {
-        for (const result of results.values()) {
-          result.hostsSkipped.push({
-            serverId: host.serverId,
-            label: host.label ?? null,
-            reason: !host.enabled ? "host disabled" : `host status "${host.status}"`,
-          });
-        }
+        const skip = {
+          serverId: host.serverId,
+          label: host.label ?? null,
+          reason: !host.enabled ? "host disabled" : `host status "${host.status}"`,
+        };
+        for (const result of results.values()) result.hostsSkipped.push({ ...skip });
+        await report.skipped(skip);
         continue;
       }
       let remoteApi: PaseoApi | null = null;
@@ -248,6 +256,8 @@ export function createCrossHostReclaimer(
             reason: message,
           });
         }
+        await report.warning(message, host.serverId);
+        await report.skipped({ serverId: host.serverId, label: host.label ?? null, reason: message });
         continue;
       }
       if (disposed) {
@@ -311,11 +321,9 @@ export function createCrossHostReclaimer(
           }
         }
       } catch (error) {
-        for (const result of results.values()) {
-          result.warnings.push(
-            `host ${host.label ?? host.serverId} child scan failed: ${errorMessage(error, "unknown error")}`,
-          );
-        }
+        const message = `host ${host.label ?? host.serverId} child scan failed: ${errorMessage(error, "unknown error")}`;
+        for (const result of results.values()) result.warnings.push(message);
+        await report.warning(message, host.serverId);
       } finally {
         await remoteApi.dispose().catch(() => {});
       }
@@ -329,18 +337,77 @@ export function createCrossHostReclaimer(
     const parentIds = [...batch.keys()];
     const results = new Map<string, CrossHostReclaimResult>();
     for (const parentId of parentIds) results.set(parentId, emptyResult(parentId));
+    // Z2-211-05: host/directory-level warnings and skipped hosts used to live
+    // only in the resolved result, which the archive hook discarded. Record each
+    // distinct outcome once per pass through the shared redaction funnel: a
+    // structured logger line for plugin logs AND a durable cross_host_reclaim
+    // audit row. Per-child guard failures stay child-scoped (already audited at
+    // child granularity) and are not duplicated here.
+    const reportedWarnings = new Set<string>();
+    const reportedSkips = new Set<string>();
+    const report: HostOutcomeReporter = {
+      warning: async (message, targetId) => {
+        if (reportedWarnings.has(message)) return;
+        reportedWarnings.add(message);
+        try {
+          const safeMessage = sanitizeErrorForLog(message);
+          log.warn("[cross-host-reclaim] reclaim warning", safeMessage);
+          await audit({
+            category: "crossHostReclaimHost",
+            targetId,
+            provider: null,
+            nativeSessionId: null,
+            status: "failed",
+            error: safeMessage,
+          });
+        } catch (reportError) {
+          try {
+            log.warn("[cross-host-reclaim] outcome reporting failed", sanitizeErrorForLog(reportError));
+          } catch {
+            // Logging must never break the reclaim pass or leave waiters hanging.
+          }
+        }
+      },
+      skipped: async (skip) => {
+        const key = `${skip.serverId ?? ""}\u0000${skip.reason}`;
+        if (reportedSkips.has(key)) return;
+        reportedSkips.add(key);
+        try {
+          const safeReason = sanitizeErrorForLog(skip.reason);
+          const label = skip.label ?? skip.serverId ?? "unknown-host";
+          log.warn("[cross-host-reclaim] host skipped", sanitizeErrorForLog(`${label}: ${safeReason}`));
+          await audit({
+            category: "crossHostReclaimHost",
+            targetId: skip.serverId ?? skip.label ?? "unknown-host",
+            provider: null,
+            nativeSessionId: null,
+            status: "skipped",
+            error: safeReason,
+          });
+        } catch (reportError) {
+          try {
+            log.warn("[cross-host-reclaim] outcome reporting failed", sanitizeErrorForLog(reportError));
+          } catch {
+            // Logging must never break the reclaim pass or leave waiters hanging.
+          }
+        }
+      },
+    };
     try {
-      await runPass(parentIds, results);
+      await runPass(parentIds, results, report);
     } catch (error) {
       // Defensive containment: a pass failure settles every waiter with a
       // warning instead of leaving promises hanging or poisoning the chain.
+      const message = `reclaim pass failed: ${errorMessage(error, "unknown error")}`;
       for (const result of results.values()) {
-        result.warnings.push(`reclaim pass failed: ${errorMessage(error, "unknown error")}`);
+        result.warnings.push(message);
       }
+      await report.warning(message, parentIds[0] ?? "cross-host-reclaim");
     } finally {
       for (const [parentId, waiters] of batch) {
         const result = results.get(parentId)!;
         if (disposed) result.warnings.push("reclaimer disposed during reclaim pass");
+        if (disposed) await report.warning("reclaimer disposed during reclaim pass", parentIds[0] ?? "cross-host-reclaim");
         for (const resolve of waiters) resolve(result);
       }
     }

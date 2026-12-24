@@ -131,4 +131,64 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
     // Functional fields survive the diagnostic redaction.
     expect(output.results[0]!.agentId).toBe("agent-1");
   });
+
+  test("EMAIL-01 (215-A): sentence-final/dash/ellipsis/Markdown/CJK-adjacent and long-label addresses are fully masked by every shared funnel", () => {
+    const longLocal = `${"a".repeat(36)}@example.com`;
+    const longLabel = `alice@${"d".repeat(40)}.example.com`;
+    const cases: Array<[string, string]> = [
+      ["contact alice@example.com.", "contact <EMAIL>."],
+      ["contact alice@example.com-", "contact <EMAIL>-"],
+      ["contact alice@example.com...", "contact <EMAIL>..."],
+      ["**alice@example.com.**", "**<EMAIL>.**"],
+      ["`alice@example.com.`", "`<EMAIL>.`"],
+      ["联系 alice@example.com.谢谢", "联系 <EMAIL>.谢谢"],
+      ['"alice@example.com."', '"<EMAIL>."'],
+      ["first alice@example.com. second bob@example.org- done", "first <EMAIL>. second <EMAIL>- done"],
+      ["numeric domain user@163.com.", "numeric domain <EMAIL>."],
+      [`contact ${longLocal}.`, "contact <EMAIL>."],
+      [`contact ${longLabel}.`, "contact <EMAIL>."],
+    ];
+    for (const [raw, expected] of cases) {
+      expect(sanitizeDisplayText(raw)).toBe(expected);
+      expect(sanitizeErrorForLog(new Error(raw))).toBe(expected);
+      expect(sanitizeDisplayError(new Error(raw), "fallback")).toBe(expected);
+      expect(sanitizeAuditError(raw)).toBe(expected);
+      for (const fragment of ["alice", "bob@", "example.com", "example.org", "163.com", "aaaa", "dddddddd", "first.last"]) {
+        expect(sanitizeDisplayText(raw)).not.toContain(fragment);
+        expect(sanitizeErrorForLog(raw)).not.toContain(fragment);
+      }
+    }
+  });
+
+  test("EMAIL-01 (215-A): redaction precedes the strict 500-char cap for display/log/audit exits at every straddling boundary", () => {
+    const filler = "neutral ".repeat(80);
+    for (let prefixLength = 0; prefixLength <= 540; prefixLength += 1) {
+      const raw = `${filler.slice(0, prefixLength)}alice@example.com.`;
+      for (const out of [
+        sanitizeDisplayText(raw),
+        sanitizeErrorForLog(new Error(raw)),
+        sanitizeDisplayError(new Error(raw), "fallback"),
+        sanitizeAuditError(raw)!,
+      ]) {
+        expect(out.length).toBeLessThanOrEqual(500);
+        for (const fragment of ["alice", "example.com", "example.co", "@ex", "lice@", "e.com"]) {
+          expect(out).not.toContain(fragment);
+        }
+      }
+    }
+    expect(sanitizeDisplayText("SMTP rejected alice@example.com.")).toBe("SMTP rejected <EMAIL>.");
+  });
+
+  test("EMAIL-01 (215-A): asset multipliers and semver coordinates are not misread as email by the shared funnel", () => {
+    for (const raw of [
+      "Cannot decode icon@2x.webp or sprite@3x.png",
+      "Cannot decode assets/icon@2x.png",
+      "Cannot resolve package left-pad@1.3.0-rc from registry",
+      "mypkg@1.2.3-rc.1",
+    ]) {
+      expect(sanitizeDisplayText(raw)).toBe(raw);
+      expect(sanitizeErrorForLog(new Error(raw))).toBe(raw);
+      expect(sanitizeDisplayText(raw)).not.toContain("<EMAIL>");
+    }
+  });
 });

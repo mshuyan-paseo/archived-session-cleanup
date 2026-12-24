@@ -327,6 +327,108 @@ describe("host availability and failure containment", () => {
     expect(listResult.warnings[0]).toContain("daemon busy");
   });
 
+  test("Z2-211-05: offline/disabled host skips are no longer silent — each lands in a sanitized cross_host_reclaim audit record and a structured log line", async () => {
+    const fixture = makeFixture({
+      hosts: [
+        { serverId: "srv_off", label: "离线主机", status: "offline" },
+        { serverId: "srv_disabled", label: "停用主机", enabled: false },
+        { serverId: null },
+      ],
+      remotes: {},
+    });
+    const result = await fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    expect(result.hostsSkipped).toHaveLength(2);
+    const hostAudits = fixture.auditEntries.filter((entry) => entry.category === "crossHostReclaimHost");
+    expect(hostAudits).toEqual([
+      expect.objectContaining({ source: "cross_host_reclaim", category: "crossHostReclaimHost", targetId: "srv_off", status: "skipped", provider: null, nativeSessionId: null, error: 'host status "offline"' }),
+      expect.objectContaining({ source: "cross_host_reclaim", category: "crossHostReclaimHost", targetId: "srv_disabled", status: "skipped", error: "host disabled" }),
+    ]);
+    const logged = fixture.warnings.map((args) => args.map((arg) => String(arg)).join(" ")).join("\n");
+    expect(logged).toContain("[cross-host-reclaim] host skipped");
+    expect(logged).toContain('离线主机: host status "offline"');
+    expect(logged).toContain("停用主机: host disabled");
+  });
+
+  test("Z2-211-05: unreachable host, directory failure and child-scan failure warnings are persisted and logged through the redaction funnel", async () => {
+    const secretError = "connect failed for alice@example.com. at C:\\Users\\private-user\\Vault\\queue.json; token=SUPERSECRET123";
+    const forbidden = ["alice", "example.com", "private-user", "Vault", "queue.json", "SUPERSECRET123"];
+    const assertSanitized = (fixture: ReturnType<typeof makeFixture>) => {
+      const audits = JSON.stringify(fixture.auditEntries);
+      const logs = fixture.warnings.map((args) => args.map((arg) => String(arg)).join(" ")).join("\n");
+      for (const fragment of forbidden) {
+        expect(audits).not.toContain(fragment);
+        expect(logs).not.toContain(fragment);
+      }
+      expect(audits).toContain("<EMAIL>");
+      expect(audits).toContain("〔路径已脱敏〕");
+      expect(logs).toContain("[cross-host-reclaim]");
+      return { audits, logs };
+    };
+
+    const unreachable = makeFixture({
+      hosts: [{ serverId: "srv_bad", label: "bad" }],
+      remotes: {},
+      clientError: () => new Error(secretError),
+    });
+    const unreachableResult = await unreachable.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    expect(unreachableResult.warnings).toHaveLength(1);
+    const unreachableChecked = assertSanitized(unreachable);
+    const warningAudit = unreachable.auditEntries.find((entry) => entry.category === "crossHostReclaimHost" && entry.status === "failed");
+    expect(warningAudit).toMatchObject({ source: "cross_host_reclaim", targetId: "srv_bad", provider: null, nativeSessionId: null });
+    expect(warningAudit!.error).toContain("bad unreachable");
+    expect(unreachable.auditEntries.some((entry) => entry.category === "crossHostReclaimHost" && entry.status === "skipped" && entry.targetId === "srv_bad")).toBe(true);
+    expect(unreachableChecked.logs).toContain("host skipped");
+
+    const directoryFailure = makeFixture({ hosts: [], remotes: {}, localApiError: new Error(secretError) });
+    const directoryResult = await directoryFailure.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    expect(directoryResult.warnings).toHaveLength(1);
+    assertSanitized(directoryFailure);
+    expect(directoryFailure.auditEntries).toEqual([
+      expect.objectContaining({ source: "cross_host_reclaim", category: "crossHostReclaimHost", targetId: PARENT, status: "failed" }),
+    ]);
+
+    const scanFailure = makeFixture({
+      hosts: [{ serverId: "srv_home", label: "home" }],
+      remotes: { srv_home: { agents: [] } },
+    });
+    (scanFailure.gateway.listAgents as ReturnType<typeof vi.fn>).mockRejectedValue(new Error(secretError));
+    const scanResult = await scanFailure.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    expect(scanResult.warnings[0]).toContain("child scan failed");
+    assertSanitized(scanFailure);
+    expect(scanFailure.auditEntries).toEqual([
+      expect.objectContaining({ source: "cross_host_reclaim", category: "crossHostReclaimHost", targetId: "srv_home", status: "failed" }),
+    ]);
+  });
+
+  test("Z2-211-05: merged multi-parent pass reports a shared host-level failure once, not once per parent", async () => {
+    const clock = makeFakeClock();
+    const fixture = makeFixture({
+      hosts: [{ serverId: "srv_bad", label: "bad" }, { serverId: "srv_off", label: "off", status: "offline" }],
+      remotes: {},
+      clientError: () => new Error("route closed for alice@example.com."),
+      scheduler: clock.scheduler,
+      nowFn: clock.now,
+    });
+    const first = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT);
+    const second = fixture.reclaimer.reclaimChildrenOfArchivedParent(PARENT_2);
+    await fixture.reclaimer.flush();
+    const [resultA, resultB] = await Promise.all([first, second]);
+    expect(resultA.warnings).toHaveLength(1);
+    expect(resultB.warnings).toHaveLength(1);
+    expect(resultA.hostsSkipped).toHaveLength(2);
+    expect(resultB.hostsSkipped).toHaveLength(2);
+    const hostAudits = fixture.auditEntries.filter((entry) => entry.category === "crossHostReclaimHost");
+    expect(hostAudits.map((entry) => [entry.targetId, entry.status])).toEqual([
+      ["srv_bad", "failed"],
+      ["srv_bad", "skipped"],
+      ["srv_off", "skipped"],
+    ]);
+    expect(hostAudits.every((entry) => entry.error !== null && !entry.error.includes("alice") && !entry.error.includes("example.com"))).toBe(true);
+    const logged = fixture.warnings.map((args) => args.map((arg) => String(arg)).join(" "));
+    expect(logged.filter((line) => line.includes("[cross-host-reclaim] reclaim warning"))).toHaveLength(1);
+    expect(logged.filter((line) => line.includes("[cross-host-reclaim] host skipped"))).toHaveLength(2);
+  });
+
   test("audit write failures are logged but never break the reclaim pass", async () => {
     const warnings: unknown[][] = [];
     const archive = vi.fn(async () => {});

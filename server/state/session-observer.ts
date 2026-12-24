@@ -30,7 +30,11 @@ import type { PluginHookAgent, PluginSessionOpenRequest } from "@getpaseo/plugin
 import { extractNativeSessionId, getAdapter as registryGetAdapter, resolveProviderFamily, sameNativeSessionId } from "../adapters/registry";
 import type { ProviderLifecycleAdapter } from "../adapters/types";
 import type { PaseoAgentRecord } from "../paseo/gateway";
-import type { PendingNativeCleanupStore } from "./pending-native-cleanup-store";
+import {
+  isSamePendingCleanupGeneration,
+  type PendingNativeCleanupItem,
+  type PendingNativeCleanupStore,
+} from "./pending-native-cleanup-store";
 import { sanitizeErrorForLog } from "../../shared/sanitize";
 
 export interface ObservedAgentEntry {
@@ -110,8 +114,18 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   // removal is remembered for retry instead of being lost to a fire-and-forget
   // `void remove`.
   let dequeueChain: Promise<void> = Promise.resolve();
-  const failedDequeues = new Set<string>();
-  const queuedDequeues = new Set<string>();
+  /**
+   * Z2-211-03: retries are tracked per generation, never by bare agent id. A
+   * failure marker only describes the exact residual generation whose removal
+   * failed; a newer same-id residual written afterwards must stay untouched.
+   */
+  const failedDequeues = new Map<string, PendingNativeCleanupItem | null>();
+  /**
+   * Generations already scheduled on the serial chain. Identical-generation
+   * events coalesce (no duplicate remove); a strictly newer generation of the
+   * same id is appended as its own guarded task instead of being swallowed.
+   */
+  const queuedDequeues = new Map<string, Array<PendingNativeCleanupItem | null>>();
 
   /**
    * Resurrection dequeue: the queue premise is "Paseo record externally
@@ -125,22 +139,49 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
    * in `failedDequeues`; the next event, reconcileResurrected() or the flush
    * helper retries it.
    */
-  function scheduleResurrectionDequeue(agentId: string): void {
-    if (queuedDequeues.has(agentId)) return;
-    queuedDequeues.add(agentId);
+  function scheduleResurrectionDequeue(agentId: string, expected: PendingNativeCleanupItem | null): void {
+    const queued = queuedDequeues.get(agentId) ?? [];
+    const alreadyScheduled = queued.some((pendingExpected) =>
+      pendingExpected === null || expected === null
+        ? pendingExpected === expected
+        : isSamePendingCleanupGeneration(pendingExpected, expected),
+    );
+    if (alreadyScheduled) return;
+    queued.push(expected);
+    queuedDequeues.set(agentId, queued);
     const task = dequeueChain.then(async () => {
       try {
-        if (!pendingStore.get(agentId)) {
-          failedDequeues.delete(agentId);
+        if (!expected) {
+          // Nothing was queued when this event was observed; a stale failure
+          // marker for a missing entry is obsolete.
+          if (failedDequeues.get(agentId) === null) failedDequeues.delete(agentId);
           return;
         }
-        await pendingStore.remove(agentId);
-        failedDequeues.delete(agentId);
+        // Generation-conditional removal: the store checks the expected entry
+        // identity atomically inside its own serial queue. If the old residual
+        // was already dequeued or replaced by a newer generation, this is a
+        // silent no-op that preserves the new entry in memory and on disk.
+        const removed = await pendingStore.remove(agentId, expected);
+        if (removed) {
+          failedDequeues.delete(agentId);
+        } else {
+          const failed = failedDequeues.get(agentId);
+          if (failed && isSamePendingCleanupGeneration(failed, expected)) failedDequeues.delete(agentId);
+        }
       } catch (error) {
-        failedDequeues.add(agentId);
+        failedDequeues.set(agentId, expected);
         log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error));
       } finally {
-        queuedDequeues.delete(agentId);
+        const remaining = queuedDequeues.get(agentId);
+        if (remaining) {
+          const index = remaining.findIndex((pendingExpected) =>
+            pendingExpected === null || expected === null
+              ? pendingExpected === expected
+              : isSamePendingCleanupGeneration(pendingExpected, expected),
+          );
+          if (index >= 0) remaining.splice(index, 1);
+          if (remaining.length === 0) queuedDequeues.delete(agentId);
+        }
       }
     });
     // The chain itself never rejects; individual task failures are contained
@@ -152,8 +193,16 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   }
 
   function maybeDequeueResurrected(agentId: string): void {
-    if (pendingStore.get(agentId) || failedDequeues.has(agentId)) {
-      scheduleResurrectionDequeue(agentId);
+    const current = pendingStore.get(agentId);
+    if (current) {
+      // A live agent invalidates the queue premise for whatever generation is
+      // currently stored, so capture that exact generation for this dequeue.
+      failedDequeues.delete(agentId);
+      scheduleResurrectionDequeue(agentId, current);
+    } else if (failedDequeues.has(agentId)) {
+      // The failed entry is already gone (or a newer generation is not live);
+      // never retry a stale failure marker against something it did not observe.
+      failedDequeues.delete(agentId);
     }
   }
 
@@ -242,10 +291,26 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
    * lookup; remove runs only for actual hits).
    */
   async function reconcileResurrected(): Promise<void> {
-    const ids = new Set<string>([...index.keys(), ...failedDequeues]);
+    const ids = new Set<string>([...index.keys(), ...failedDequeues.keys()]);
     for (const agentId of ids) {
-      if (pendingStore.get(agentId) || failedDequeues.has(agentId)) {
-        scheduleResurrectionDequeue(agentId);
+      const current = pendingStore.get(agentId);
+      const failed = failedDequeues.get(agentId);
+      if (index.has(agentId)) {
+        // Live again: dequeue the exact generation currently queued.
+        if (current) {
+          failedDequeues.delete(agentId);
+          scheduleResurrectionDequeue(agentId, current);
+        } else {
+          failedDequeues.delete(agentId);
+        }
+      } else if (failed !== undefined) {
+        // Retry only the exact generation whose removal failed. If a newer
+        // same-id residual replaced it, drop the stale marker without touching it.
+        if (current && failed !== null && isSamePendingCleanupGeneration(failed, current)) {
+          scheduleResurrectionDequeue(agentId, failed);
+        } else {
+          failedDequeues.delete(agentId);
+        }
       }
     }
     // Await the whole serialized dequeue chain (including failures already

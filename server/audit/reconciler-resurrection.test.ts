@@ -320,13 +320,13 @@ describe("ASC-01: native residual resurrection race (real queue + observer + rec
     // the second must be the reconciler's awaited revocation.
     const removeCalls: Array<{ agentId: string; pendingInMemory: boolean; transcriptExists: boolean }> = [];
     const realRemove = store.remove.bind(store);
-    store.remove = async (agentId: string): Promise<boolean> => {
+    store.remove = async (agentId: string, expected?: PendingNativeCleanupItem): Promise<boolean> => {
       removeCalls.push({
         agentId,
         pendingInMemory: store.get(agentId) !== undefined,
         transcriptExists: existsSync(transcript),
       });
-      return realRemove(agentId);
+      return realRemove(agentId, expected);
     };
 
     const deps = makeDeps({
@@ -506,5 +506,107 @@ describe("ASC-01: native residual resurrection race (real queue + observer + rec
     expect(await nativeFilesIntact()).toBe(true);
     expect(blocked.get(VICTIM)).toBeUndefined();
     expect(await readQueueIds()).not.toContain(VICTIM);
+  });
+
+  test("Z2-211-03 observer adversarial: a delayed resurrection dequeue cannot swallow the newer generation written by a second external deletion", async () => {
+    const oldDetectedAt = store.get(VICTIM)!.detectedAt;
+    const hold = holdPendingWrites();
+    const earlierPersist = store.setError("other-agent", "delayed persist ahead in the serial queue");
+    await hold.entered;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const revived = record(VICTIM);
+    // Resurrection of the old generation schedules its dequeue on the observer chain.
+    observer.applySnapshot([revived]);
+    // Before that stale dequeue can settle, the same agent id is externally deleted
+    // again: handleDeletion writes a brand-new pending generation.
+    const secondDeletion = observer.handleDeletion(VICTIM);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    } finally {
+      hold.release();
+    }
+    await secondDeletion;
+    await earlierPersist;
+    await observer.flushResurrectionDequeues();
+
+    const current = store.get(VICTIM);
+    expect(current).toBeDefined();
+    expect(current!.detectedAt).not.toBe(oldDetectedAt);
+    expect(current!.nativeSessionId).toBe(SESSION_ID);
+    expect(current!.lastError).toBeNull();
+    expect(await readQueueIds()).toContain(VICTIM);
+  });
+
+  test("Z2-211-03 reconciler revocation: a stale resurrected verdict cannot revoke a newer generation queued while the guard was reading", async () => {
+    const revived = record(VICTIM);
+    const newGeneration: PendingNativeCleanupItem = {
+      ...residual(VICTIM),
+      detectedAt: "2026-12-23T00:00:05.000Z",
+      lastError: null,
+    };
+    let reads = 0;
+    let injected = false;
+    const listLocalAgents = async (): Promise<PaseoAgentRecord[]> => {
+      reads += 1;
+      if (reads === 1) return [];
+      if (!injected) {
+        injected = true;
+        await store.add(newGeneration);
+      }
+      return [revived];
+    };
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: [VICTIM] },
+      makeDeps({ pendingStore: store, listLocalAgents }),
+    );
+    expect(injected).toBe(true);
+    expect(report.results.filter((result) => result.targetId === VICTIM)).toEqual([
+      expect.objectContaining({
+        status: "skipped",
+        error: "Residual session was resurrected; refusing native delete",
+      }),
+    ]);
+    expect(await nativeFilesIntact()).toBe(true);
+    // The late revocation carried the old generation token and left the new residual queued.
+    expect(store.get(VICTIM)).toEqual(newGeneration);
+    expect(await readQueueIds()).toContain(VICTIM);
+  });
+
+  test("Z2-211-03 reconciler dequeue: a successful native cleanup cannot dequeue a newer same-id generation queued while deleteNative was in flight", async () => {
+    const newGeneration: PendingNativeCleanupItem = {
+      ...residual(VICTIM, "native-new-generation"),
+      detectedAt: "2026-12-23T00:00:06.000Z",
+      lastError: null,
+    };
+    const deps = makeDeps({ pendingStore: store, listLocalAgents: async () => [] });
+    const baseGetAdapter = deps.getAdapter!;
+    let injected = false;
+    deps.getAdapter = (provider: string) => {
+      const adapter = baseGetAdapter(provider);
+      if (!adapter) return null;
+      return {
+        ...adapter,
+        deleteNative: async (...args: Parameters<typeof adapter.deleteNative>) => {
+          const result = await adapter.deleteNative(...args);
+          if (!injected) {
+            injected = true;
+            await store.add(newGeneration);
+          }
+          return result;
+        },
+      };
+    };
+    const report = await runConsistencyRepair(
+      { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: [VICTIM] },
+      deps,
+    );
+    expect(injected).toBe(true);
+    expect(report.results.filter((result) => result.targetId === VICTIM)).toEqual([
+      expect.objectContaining({ status: "repaired" }),
+    ]);
+    // Old-generation cleanup succeeded for its own native session; the freshly queued
+    // second generation stays in memory and on disk for its own cleanup pass.
+    expect(store.get(VICTIM)).toEqual(newGeneration);
+    expect(await readQueueIds()).toContain(VICTIM);
   });
 });

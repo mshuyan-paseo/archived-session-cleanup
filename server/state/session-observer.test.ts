@@ -282,7 +282,7 @@ describe("resurrection dequeue", () => {
     const observer = createSessionObserver({ pendingStore: store });
     observer.applySnapshot([record("revived")]);
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(store.remove).toHaveBeenCalledWith("revived");
+    expect(store.remove).toHaveBeenCalledWith("revived", expect.objectContaining({ agentId: "revived", nativeSessionId: "native-revived" }));
     expect(items.has("revived")).toBe(false);
   });
 
@@ -500,7 +500,7 @@ describe("startup reconciliation (reconcileResurrected)", () => {
     // Then the queue load finishes and the startup reconciliation runs.
     await store.load();
     await observer.reconcileResurrected();
-    expect(store.remove).toHaveBeenCalledWith("revived");
+    expect(store.remove).toHaveBeenCalledWith("revived", expect.objectContaining({ agentId: "revived", nativeSessionId: "native-revived" }));
     expect(items.has("revived")).toBe(false);
     expect(items.has("other")).toBe(false);
   });

@@ -665,4 +665,87 @@ describe("corrupt queue file", () => {
     expect(store.list().map((entry) => entry.agentId)).toEqual(["good"]);
     expect(warn).toHaveBeenCalled();
   });
+
+  test("Z2-211-03 store: a conditional remove never deletes a newer same-id generation; the current generation still dequeues", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    const original = path.join(queueDir, "pending-native-cleanups.json");
+    const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+    await store.load();
+    const oldGeneration = item("same-id", { detectedAt: "2026-12-23T00:00:00.000Z" });
+    await store.add(oldGeneration);
+    const expectedOld = store.get("same-id");
+    expect(expectedOld).toEqual(oldGeneration);
+
+    // setError keeps the same generation (only the retry error changed).
+    await store.setError("same-id", "transient retry failure");
+    expect(store.get("same-id")?.lastError).toBe("transient retry failure");
+
+    // External deletion writes a brand-new generation with the same agent id.
+    const newGeneration = item("same-id", { detectedAt: "2026-12-23T00:00:01.000Z", lastError: null });
+    await store.add(newGeneration);
+    expect(store.get("same-id")).toEqual(newGeneration);
+
+    // A late dequeue carrying the old generation token must be a silent no-op.
+    await expect(store.remove("same-id", expectedOld)).resolves.toBe(false);
+    expect(store.get("same-id")).toEqual(newGeneration);
+    expect(JSON.parse(await readFile(original, "utf8")).items).toEqual([newGeneration]);
+
+    // Capturing the current generation succeeds even after setError modified lastError.
+    const expectedNew = store.get("same-id");
+    await store.setError("same-id", "second retry failure");
+    await expect(store.remove("same-id", expectedNew)).resolves.toBe(true);
+    expect(store.get("same-id")).toBeUndefined();
+    expect(JSON.parse(await readFile(original, "utf8")).items).toEqual([]);
+  });
+
+  test("Z2-211-04: a failed conditional remove rollback restores only the removed entry and keeps disk-only items merged by recovery", async () => {
+    const queueDir = path.join(home, "plugin-data", "archived-session-cleanup");
+    await mkdir(queueDir, { recursive: true });
+    const original = path.join(queueDir, "pending-native-cleanups.json");
+    const diskIds = async (): Promise<string[]> =>
+      JSON.parse(await readFile(original, "utf8")).items.map((entry: { agentId: string }) => entry.agentId);
+    const handRepaired = item("hand-repaired");
+    await writeFile(original, JSON.stringify({ version: 1, items: [item("victim"), handRepaired] }), "utf8");
+    failReadsOf(original, "EBUSY", Number.POSITIVE_INFINITY);
+    const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+    await store.load();
+    expect(store.list()).toEqual([]);
+
+    // Items recorded in memory while persistence is blocked.
+    await store.add(item("victim", { lastError: "newer in-memory copy" }));
+    await store.add(item("newcomer"));
+    const expected = store.get("victim");
+
+    // The file becomes readable right as remove() tries to persist: recovery merges
+    // the disk-only hand-repaired item, and the removal cannot be persisted because
+    // the stale on-disk victim copy is merged back.
+    harness.readFailures.length = 0;
+    await expect(store.remove("victim", expected)).rejects.toThrow(/was not persisted/);
+
+    // Rollback restores the removed in-memory victim only; the disk-only item merged
+    // during recovery and the other in-memory item both survive in memory.
+    expect(store.get("victim")?.lastError).toBe("newer in-memory copy");
+    expect(store.get("hand-repaired")).toEqual(handRepaired);
+    expect(store.get("newcomer")).toEqual(item("newcomer"));
+    expect(store.list().map((entry) => entry.agentId).sort()).toEqual(["hand-repaired", "newcomer", "victim"]);
+    // The recovery merge persisted the union before remove() detected that the
+    // stale on-disk victim copy made the dequeue unprovable: every item is on disk.
+    expect((await diskIds()).sort()).toEqual(["hand-repaired", "newcomer", "victim"]);
+
+    // A retry with the still-current generation persists the removal and writes every
+    // surviving item: the disk-only hand-repaired residual is never silently dropped.
+    await expect(store.remove("victim", store.get("victim"))).resolves.toBe(true);
+    expect(store.get("victim")).toBeUndefined();
+    expect(store.get("hand-repaired")).toEqual(handRepaired);
+    expect(store.get("newcomer")).toEqual(item("newcomer"));
+    expect((await diskIds()).sort()).toEqual(["hand-repaired", "newcomer"]);
+
+    // No stale error is recorded for the new generation: a fresh same-id item is
+    // untouched by the old failed removal token.
+    await store.add(item("victim", { detectedAt: "2026-12-23T01:00:00.000Z" }));
+    await expect(store.remove("victim", expected)).resolves.toBe(false);
+    expect(store.get("victim")?.detectedAt).toBe("2026-12-23T01:00:00.000Z");
+    expect((await diskIds()).sort()).toEqual(["hand-repaired", "newcomer", "victim"]);
+  });
 });
