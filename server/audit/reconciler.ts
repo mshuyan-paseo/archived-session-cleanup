@@ -689,6 +689,11 @@ export async function runConsistencyRepair(
           error,
           ...(receipt?.attemptId ? { attemptId: receipt.attemptId } : {}),
           ...(receipt?.residues ? { residues: receipt.residues } : {}),
+          // R86-R2 [必修-2] / I10: the engine receipt and the durable audit row
+          // must agree on ancillary residue. The notice carries only the
+          // adapter's relative sanitized residue labels (no absolute paths);
+          // it is persisted through the same appendDeletionAuditEntry channel.
+          ...(receipt?.notice ? { notice: receipt.notice } : {}),
           ...(receipt ? { verdict: receipt.status } : {}),
         });
       for (const item of report.ephemeralOrphans) {

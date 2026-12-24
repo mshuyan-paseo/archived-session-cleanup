@@ -376,4 +376,126 @@ describe("243-R86 blocking regressions", () => {
     expect(cliCalls).toEqual([["conversations", "clean", "--yes", zeroId]]);
     expect(await exists(multiDb)).toBe(true);
   });
+
+  it("R2 [必修-2] zero_step cleanup with surviving ancillary residue persists the same deleted_with_ancillary_residue notice in audit-log.jsonl (categories + relative sanitized locations), not only in the receipt", async () => {
+    const home = await temp("ancillary-zero-home");
+    const stateDir = await temp("ancillary-zero-audit-home");
+    const root = path.join(home, ".gemini", "antigravity-cli");
+    await mkdir(path.join(root, "conversations"), { recursive: true });
+    const zeroId = randomUUID();
+    const dbPath = path.join(root, "conversation_summaries.db");
+    const seed = new DatabaseSync(dbPath);
+    seed.exec("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, step_count INTEGER)");
+    seed.prepare("INSERT INTO conversation_summaries (conversation_id, step_count) VALUES (?, ?)").run(zeroId, 0);
+    seed.close();
+    const zeroDb = path.join(root, "conversations", `${zeroId}.db`);
+    await writeFile(zeroDb, "synthetic zero-step conversation with ancillary data");
+    // Non-blocking ancillary data that the official conversations clean leaves
+    // untouched; the post-purge inspect is clean WITH ancillary, so the engine
+    // receipt and the persisted audit row must both carry the notice.
+    const brainDir = path.join(root, "brain", zeroId);
+    await mkdir(brainDir, { recursive: true });
+    await writeFile(path.join(brainDir, "notes.txt"), "synthetic brain sidecar");
+    await mkdir(path.join(root, "annotations"), { recursive: true });
+    const annotationFile = path.join(root, "annotations", `${zeroId}.pbtxt`);
+    await writeFile(annotationFile, "synthetic annotations");
+
+    const cliCalls: string[][] = [];
+    const runCommand: RunCommand = async (_command, args) => {
+      cliCalls.push([...args]);
+      const id = args.at(-1)!;
+      const db = new DatabaseSync(dbPath);
+      try {
+        db.prepare("DELETE FROM conversation_summaries WHERE conversation_id = ?").run(id);
+      } finally {
+        db.close();
+      }
+      await rm(path.join(root, "conversations", `${id}.db`), { force: true });
+      return { stdout: "Cleaned", stderr: "" };
+    };
+    const deps = { home, env: {}, runCommand };
+    const ledger = await newLedger(stateDir);
+    const gateway = emptyGateway();
+    const engine: RecordEngine = createSessionEngine({
+      ledger,
+      gateway,
+      adapterDependencies: deps,
+      ephemeral: createEphemeralExecutor(deps),
+      persistentAudit: false,
+    });
+    const report = await runConsistencyRepair(
+      { categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: [zeroId] },
+      {
+        paseo: {} as never,
+        gateway,
+        ledger,
+        engine,
+        adapters: [antigravityAdapter],
+        home,
+        env: {},
+        paseoHome: stateDir,
+        now: NOW,
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+      },
+    );
+    expect(cliCalls).toEqual([["conversations", "clean", "--yes", zeroId]]);
+    expect(report.results).toHaveLength(1);
+    const receipt = report.results[0]!.receipt!;
+    expect(report.results[0]).toMatchObject({
+      category: "ephemeralOrphans",
+      targetId: zeroId,
+      status: "repaired",
+      error: null,
+      receipt: { status: "deleted", providerDeleted: true, nativeClean: true, paseoDeleted: false },
+    });
+    expect(receipt.notice).toMatchObject({
+      code: "deleted_with_ancillary_residue",
+      categories: ["antigravity.brain", "antigravity.annotations"],
+      residues: [
+        { category: "antigravity.brain", location: `brain/${zeroId}/` },
+        { category: "antigravity.annotations", location: `annotations/${zeroId}.pbtxt` },
+      ],
+    });
+    // The real default audit writer persisted to PASEO_HOME/plugin-data/.../audit-log.jsonl.
+    const auditPath = path.join(stateDir, "plugin-data", "archived-session-cleanup", "audit-log.jsonl");
+    const rawAudit = await readFile(auditPath, "utf8");
+    const auditLines = rawAudit.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(auditLines).toHaveLength(1);
+    const auditRow = auditLines[0]!;
+    expect(auditRow).toMatchObject({
+      source: "consistency_repair",
+      category: "ephemeralOrphans",
+      targetId: zeroId,
+      provider: "antigravity",
+      nativeSessionId: zeroId,
+      status: "deleted",
+      error: null,
+      verdict: "deleted",
+      notice: receipt.notice,
+    });
+    expect(auditRow.notice).toMatchObject({
+      code: "deleted_with_ancillary_residue",
+      message: "会话已删除，仍有附属数据",
+      categories: ["antigravity.brain", "antigravity.annotations"],
+      residues: [
+        { category: "antigravity.brain", location: `brain/${zeroId}/` },
+        { category: "antigravity.annotations", location: `annotations/${zeroId}.pbtxt` },
+      ],
+    });
+    // Relative redacted labels only: the sandbox absolute data root never leaks
+    // into either the receipt notice or the persisted audit line.
+    const persistedNotice = (auditRow.notice as { residues: Array<{ location: string }>; hint: string }).residues;
+    for (const residue of persistedNotice) {
+      expect(residue.location.startsWith("/")).toBe(false);
+      expect(residue.location).not.toMatch(/^[A-Za-z]:/);
+      expect(residue.location).not.toContain(home);
+    }
+    expect(rawAudit).not.toContain(home);
+    expect(rawAudit).not.toContain("synthetic brain sidecar");
+    // The ancillary data really survived the official CLI cleanup, and was not
+    // removed by either the runtime executor or the engine.
+    expect(await exists(brainDir)).toBe(true);
+    expect(await readFile(annotationFile, "utf8")).toBe("synthetic annotations");
+    expect(await exists(zeroDb)).toBe(false);
+  });
 });
