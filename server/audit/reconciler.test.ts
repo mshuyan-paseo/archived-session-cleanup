@@ -1166,10 +1166,12 @@ describe("ownerless sharing predicate (O1: no synthetic-id string convention)", 
     expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", undefined, [other])).toBe(false);
   });
 
-  test("with an owner, only that owner is excluded (residual semantics unchanged)", () => {
+  test("ASC-01: a live record carrying the residual owner's same agentId is never excluded", () => {
     const owner = record("owner-agent", { persistence: { provider: "dsh", sessionId: "shell-x" } });
     const sharer = record("other-agent", { persistence: { provider: "dsh", sessionId: "shell-x" } });
-    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner])).toBe(false);
+    // The archived historical self record is absent from the live list; a live
+    // record with the same id is a revived session and must count as a holder.
+    expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner])).toBe(true);
     expect(isNativeSessionSharedWithLiveAgents("dsh", "shell-x", "owner-agent", [owner, sharer])).toBe(true);
   });
 });
@@ -1253,8 +1255,8 @@ describe("session- cross-form sharing protection (F2 / G2-B)", () => {
       persistence: { provider: "dsh-managed", sessionId: `session-${uuid}` },
     });
     expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, undefined, [aliasHolder])).toBe(true);
-    // Owner exclusion still works across spellings.
-    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, "holder", [prefixedHolder])).toBe(false);
+    // ASC-01: a same-id live holder still counts across spellings (no self-skip).
+    expect(isNativeSessionSharedWithLiveAgents("dsh", uuid, "holder", [prefixedHolder])).toBe(true);
     // A different session is never shared.
     const other = record("other", {
       persistence: { provider: "dsh", sessionId: "session-66666666-7777-8888-9999-aaaaaaaaaaaa" },

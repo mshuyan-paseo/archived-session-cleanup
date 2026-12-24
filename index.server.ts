@@ -271,7 +271,10 @@ export default function contribute(server: PluginServerContext) {
   }));
 
   return async () => {
-    stopObservation();
+    // ASC-02: stop() returns an awaitable observation-release settlement. Kick
+    // it off first (no more callbacks/events), finish the other teardown, and
+    // AWAIT it before gateway.dispose() closes the shared transport.
+    const observationStopped = stopObservation();
     // Fix-ASC-Speedup §3: stop observation invalidates live-list reuse.
     observer.setObservationHealthy(false);
     for (const remove of hookRemovers) {
@@ -287,6 +290,7 @@ export default function contribute(server: PluginServerContext) {
     // Fix-ASC-Timeout: abort + await any in-flight background task BEFORE the
     // gateway is disposed, so no executor keeps deleting against a dead client.
     await operationManager.dispose();
+    await observationStopped;
     await gateway.dispose();
   };
 }

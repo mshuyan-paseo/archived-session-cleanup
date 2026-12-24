@@ -628,6 +628,27 @@ describe("corrupt queue file", () => {
       const corruptEntries = (await readdir(path.dirname(original))).filter((name) => name.includes(".corrupt-"));
       expect(corruptEntries).toEqual([path.basename(blocker)]);
     });
+
+    test("ASC-01: a remove that recovers/merges mid-call still reports failure and stays retryable", async () => {
+      const original = await queueFile(JSON.stringify({ version: 1, items: [item("victim")] }));
+      failReadsOf(original, "EBUSY", Number.POSITIVE_INFINITY);
+      const store = createPendingNativeCleanupStore({ paseoHome: home, logger: { warn: vi.fn() } });
+      await store.load();
+      // The item is recorded in memory while persistence is blocked.
+      await store.add(item("victim", { lastError: "newer in-memory copy" }));
+      expect(store.get("victim")?.lastError).toBe("newer in-memory copy");
+      // The file becomes readable right as remove() tries to persist: the
+      // recovery merge would otherwise restore the stale on-disk item and the
+      // unchanged signature could masquerade as a successful dequeue.
+      harness.readFailures.length = 0;
+      await expect(store.remove("victim")).rejects.toThrow(/was not persisted/);
+      expect(store.get("victim")?.lastError).toBe("newer in-memory copy");
+      expect(idsOf(await readFile(original, "utf8"))).toEqual(["victim"]);
+      // A retry now persists the removal to disk.
+      await expect(store.remove("victim")).resolves.toBe(true);
+      expect(store.get("victim")).toBeUndefined();
+      expect(idsOf(await readFile(original, "utf8"))).toEqual([]);
+    });
   });
 
   test("invalid items are skipped while valid ones survive", async () => {

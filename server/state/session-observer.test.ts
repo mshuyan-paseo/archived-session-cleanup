@@ -322,6 +322,77 @@ describe("resurrection dequeue", () => {
     observer.noteCreated(hookAgent("a3"));
     expect(store.remove).not.toHaveBeenCalled();
   });
+
+  test("ASC-01: resurrection dequeues are serialized, awaitable and never concurrent", async () => {
+    const { store, items } = makeStoreStub();
+    for (const id of ["rev-a", "rev-b"]) {
+      items.set(id, {
+        agentId: id,
+        provider: "dsh",
+        nativeSessionId: `native-${id}`,
+        cwd: "C:\\project",
+        detectedAt: "2026-11-06T00:00:00.000Z",
+        lastError: null,
+      });
+    }
+    let active = 0;
+    let maxActive = 0;
+    const order: string[] = [];
+    store.remove = vi.fn(async (agentId: string) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push(`start:${agentId}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      items.delete(agentId);
+      order.push(`end:${agentId}`);
+      active -= 1;
+      return true;
+    });
+    const observer = createSessionObserver({ pendingStore: store });
+    observer.applySnapshot([record("rev-a"), record("rev-b")]);
+    await observer.flushResurrectionDequeues();
+    expect(maxActive).toBe(1);
+    expect(order).toEqual(["start:rev-a", "end:rev-a", "start:rev-b", "end:rev-b"]);
+    expect(items.size).toBe(0);
+  });
+
+  test("ASC-01: a failed dequeue warns once with sanitized text and is retried by flushResurrectionDequeues", async () => {
+    const { store, items } = makeStoreStub();
+    items.set("revived", {
+      agentId: "revived",
+      provider: "dsh",
+      nativeSessionId: "native-revived",
+      cwd: "C:\\project",
+      detectedAt: "2026-11-06T00:00:00.000Z",
+      lastError: null,
+    });
+    let failuresLeft = 1;
+    const realRemove = store.remove;
+    store.remove = vi.fn(async (agentId: string) => {
+      if (failuresLeft > 0) {
+        failuresLeft -= 1;
+        throw new Error("disk busy token=SUPERSECRET123 at C:\\Users\\private-user\\queue.json");
+      }
+      return realRemove(agentId);
+    });
+    const warn = vi.fn();
+    const observer = createSessionObserver({ pendingStore: store, logger: { warn } });
+    observer.applyUpdate(record("revived"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // Failure kept the item queued and produced one sanitized warning.
+    expect(store.remove).toHaveBeenCalledTimes(1);
+    expect(items.has("revived")).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(1);
+    const warningText = warn.mock.calls[0]!.map((arg) => String(arg)).join(" ");
+    expect(warningText).toContain("resurrection dequeue failed");
+    expect(warningText).not.toContain("SUPERSECRET123");
+    expect(warningText).not.toContain("private-user");
+
+    // No new event is needed: the awaitable flush retries the failed id.
+    await observer.flushResurrectionDequeues();
+    expect(store.remove).toHaveBeenCalledTimes(2);
+    expect(items.has("revived")).toBe(false);
+  });
 });
 
 describe("snapshot pruning (memory only, P2)", () => {

@@ -1,7 +1,7 @@
 # 归档会话清理 — 原始需求档案
 
 - 插件 ID：`archived-session-cleanup`
-- 最后更新：`2026-12-23`（派单 152-A：SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.3`，`requirements.paseo` 保持 `>=0.22.2`；前次 144-M：接入舰队共享脱敏模块并关闭 ASC01–04）
+- 最后更新：`2026-12-24`（派单 207-D：ASC-01 原生残留复活竞态与 ASC-02 观察停止生命周期根治；SDK `@getpaseo/plugin`/`client`/`protocol` 精确对齐 `0.22.4`，`requirements.paseo` 抬升 `>=0.22.4`；版本保持 `0.7.12`。前次 152-A：对齐 `0.22.3`；144-M：接入共享脱敏）
 - 维护规范：遵循 `paseo-island/requirements-spec.md`；凡需求新增、修改、纠偏或退役，须在同一次改动提交中同步更新本文件及对应自动化测试绑定。
 
 ## 需求条目
@@ -23,6 +23,7 @@
   10. 卸载防错位 Toast（`G1-ASC-06`）：`cleanup-screen.tsx` 卸载时递增 `loadGeneration` 并于 `try`/`catch`/`finally` 检查 `alive.current`。
   11. 派单 137-A M2（audit-136-z1 必修，adapter 内部回退绕过 live 复检根治）：`antigravityAdapter.deleteNativeBatch` 在批量 CLI 失败/残留/不可验证时**绝不**在 adapter 内部逐项物理删除并结算 `deleted`——未确认消失的目标一律保持未结算，交回调用方单源权威复检（`service.ts` `recheckLiveBeforeDelete` / `reconciler.ts` `deleteAndAudit` → `verifyLiveBeforeHardDelete`）紧邻逐项 `deleteNative`（含锁退避）前执行。最坏时序对抗：批量 CLI 瞬时锁失败、锁窗在回退前结束（逐项 CLI 可成功）、晚到共享者在批量失败窗口内认领同一原生 ID → 回退拒绝 `provider_shared`，原生数据与 Paseo 记录完好，且绝无针对被认领 ID 的逐项 CLI 调用；无共享者时调用方回退仍正常删除（不过度拒绝）。
   12. 派单 137-A S1/O7（verify:ui 门禁稳健与移动覆盖）：verify:ui 收尾移植 SW-01 有界模式（每步 5s 超时帽 + SIGKILL 兜底 + `server.closeAllConnections()` + try/catch 故障隔离，不吞主失败、不翻退出码），顶层 setup 抛错同样清理 server/浏览器句柄不泄漏；新增 `390×844` 手机视口真实浏览器用例（真实宿主窄屏 `layout.compact:true` 契约）：document/宿主滚动壳体零横向溢出、内容/行/内联确认框无裁切、真实勾选→内联确认→取消点击流保数据。
+  13. **ASC-01 原生残留复活竞态（派单 207-D，先红后绿）**：已归档会话外部删除进入真实 `pendingStore` 队列后，同 `agentId` 经 snapshot/update/open 复活为活跃记录。层 2 审计与干跑预览必须隐藏该残留，不展示为可清理/planned 目标（真正无主的其他残留仍正常显示）；层 3 在紧邻 `deleteNative` 前最后一次 live-list 读取中若 owner `agentId` 重新存在（即使同 id 复活发生在条目快照之后）必须硬拒绝：结果 `skipped` + 明确复活拒绝文案、审计 `skipped`、`deleteNative` 0 次、真实 Claude 转录与附属目录完好、复活 Paseo 记录仍在；以可等待的 `pendingStore.remove` 撤销队列条目（内存与磁盘均移除）。最坏时序均须成立：撤销出队仍排在慢串行队列前序延迟落盘之后（内存条目尚未删除）；写盘失败时 observer 告警已脱敏且内存回滚保持可重试；重启新 store 重新载入旧磁盘条目、或不可读队列恢复合并把旧磁盘条目合并回内存后，层 2 仍隐藏、层 3 仍拒绝并在持久化恢复后撤销旧条目。合法已归档目标（历史记录不在 live list 且无共享者）仍可正常清理；共享判定 `isNativeSessionSharedWithLiveAgents` 不再跳过同 `agentId` 活跃记录。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/cleanup.test.ts` :: `deletes the provider session before deleting Paseo data`
@@ -66,6 +67,14 @@
   - `tests/teardown-bounded.test.ts` :: `S1-U4: teardown diagnostics are home-redacted and capped`
   - `tests/teardown-bounded.test.ts` :: `S1-W1 wiring: verify-ui.mjs uses the bounded SW-01 teardown`
   - `tests/ui-browser/verify-ui.mjs` :: `390×844 移动窄屏`
+  - `server/audit/reconciler-resurrection.test.ts` :: `layer 2 hides a revived same-agentId residual from audit and dry-run preview while dequeue is still queued`
+  - `server/audit/reconciler-resurrection.test.ts` :: `layer 3 refuses the irreversible delete when the same agentId revives mid-repair, revokes the queued entry and audits the refusal`
+  - `server/audit/reconciler-resurrection.test.ts` :: `a persist failure warns, rolls back the queued removal, and a restarted store that restores the stale on-disk item is still refused at layer 3`
+  - `server/audit/reconciler-resurrection.test.ts` :: `a recovery merge after an unreadable queue restores the stale item, yet layer 3 still refuses and the revocation persists once readable`
+  - `server/state/session-observer.test.ts` :: `ASC-01: resurrection dequeues are serialized, awaitable and never concurrent`
+  - `server/state/session-observer.test.ts` :: `ASC-01: a failed dequeue warns once with sanitized text and is retried by flushResurrectionDequeues`
+  - `server/audit/reconciler.test.ts` :: `ASC-01: a live record carrying the residual owner's same agentId is never excluded`
+  - `server/state/pending-native-cleanup-store.test.ts` :: `ASC-01: a remove that recovers/merges mid-call still reports failure and stays retryable`
 
 ### REQ-02：深层孙代保护与并发/批量删除前复核（批中状态切换不漏判）
 - 状态：`active`
@@ -116,7 +125,7 @@
   5. 出口边界结构守卫（派单 93 / R4-A-01）：任何离开 `server/service.ts` `settle()` 或 `server/cleanup.ts` `result()` 的 `CleanupResult.error` 非空即经 `sanitizeDisplayText` 脱敏且**严格 ≤500 字（截断标记计入上限）**，与构造点无关（覆盖 Antigravity 批量 `paseo_failed`、前缀拼接拒绝路径与未来新增构造点）；静态拒绝文案不被误伤；漏斗双重应用幂等。
   6. **主目录/全部绝对路径脱敏边界收口（ASC-A2，派单 140-B；144-M 统一到共享模块）**：诊断文本绝不暴露私有主目录路径（OS 用户名）或任何其它绝对路径。① 适配器扫描警告与 dsh SQLite 后端拒绝错误/拒绝删除错误在构造点经 `redactAbsolutePaths`（`shared/sanitize.ts` 门面 → 共享 `redactPaths` mode `all`，遮罩全部绝对路径，占位符 `〔路径已脱敏〕`；`redactHomePath` 仅保留为 mode `home` 的兼容辅助，生产出口不再使用）脱敏后再呈现给用户（实际渲染由 REQ-01/REQ-06 的真实浏览器用例与 144-M 真实出口回归覆盖）；② `pending-native-cleanup-store` 日志嵌入的队列/备份/legacy 路径经共享 `redactAbsolutePaths`（原始 filePath 仍用于全部 fs 操作与路径比较，Windows 临时目录位于主目录下不破坏依赖路径文本的逻辑）；③ 全部 7 个 RPC 经 `server/rpc-sanitize.ts` `handleSanitized` 注册边界统一包装：抛错脱敏 message 但保留 Error 实例/name/code 与固定中文文案（取消类不降级），成功返回仅脱敏诊断字段（error/detail/lastError/message/warnings），功能字段（agentId/cwd/title/nativeSessionId/targetId 等用于操作或回传的路径与 id）原样保留；先脱敏后限长 500。契约级泄漏测试对每个 RPC 抛错/返回注入私有路径标记，功能字段外出现标记即失败；结构锁断言 index.server.ts 无裸 `server.handle(`、7 个 RPC 全经 `handleSanitized`，未来新增未包装 RPC 自动变红。
   7. **全部绝对路径脱敏 + 统一样例验收（ASC-A2 补充，派单 140-B / 139 §5；144-M 升级为 237 条共享向量）**：诊断文本不仅主目录，**任何绝对路径**（含非主目录如 `E:\私有目录\文件`）都不得出现在错误/告警文本。`shared/sanitize.ts` 的 `redactAbsolutePaths`（客户端安全、零 node 导入）委托共享 `redactPaths` mode `all` 并接入 `sanitizeDisplayText`/`sanitizeDisplayError`/`sanitizeErrorForLog`/`sanitizeAuditError` 与 RPC 诊断边界（`redactPrivateText` 依次绝对路径 → 凭据 → 邮箱 → 限长）：引号/无引号撇号路径整段遮（`O'Brien` 不截断）、冒号紧邻 POSIX 路径与 `file:/` 单斜杠、词后盘符路径均遮；Windows 盘符正反斜杠、UNC `\\srv\share`、扩展 `\\?\C:\`、POSIX `/home//Users//opt//srv/`；无引号含空格路径在 `: `/`; ` 等句子边界或全角标点/引号/控制符停止，真实告警保留 `EACCES: permission denied`/`scandir`/SQLite 拒绝删除说明；正常 URL（含带引号 `https://`）、MIME（`audio/mpeg`）、含 `/` 普通词（`and/or`、`n/a`）与命令保持原样；占位符 `〔路径已脱敏〕` 使处理后的英文告警保留可读细节并附中文说明。构造点（antigravity/dsh 扫描警告与拒绝错误、pending-store 日志）经 `redactAbsolutePaths`。用户可见错误/告警出口（reconciler.ts:331 审计告警经 audit-section.tsx:389 / archived-list.tsx:171 渲染，cleanup-screen.tsx:533/547/552/595/597 的 snapshot.error 与 failures[0].error）均渲染服务端漏斗产出字符串，故服务端收口即覆盖（实际渲染由 REQ-01/REQ-06 真实浏览器用例覆盖）；archived-list 会话 hint 的 `cwd` 为功能字段（用于识别/操作）原样保留。夹具 `path-redaction-vectors.json` 已同步为共享母版 237 条合成样例（入仓 `server/__fixtures__/`，运行时不引用仓外文件）：逐条验证共享权威 `redactPrivateText(input, options)` 契约，并在本仓展示/日志/RPC 三漏斗按本仓占位符映射（凭据 `<REDACTED>`、邮箱 `<EMAIL>`、路径 `〔路径已脱敏〕`；本仓始终遮罩邮箱，故 `email-default-kept` 期望为 `<EMAIL>`）断言 mustNotContain/mustContain/幂等，且加长前缀使路径跨越本仓 500 截断边界仍无残留（先脱敏后限长）。日志漏斗同样启用全部绝对路径遮罩（选择更严口径，主目录类样例在日志中亦达标）。
-  8. **共享脱敏模块唯一权威，关闭 ASC01–04（派单 144-M）**：`shared/sanitize.ts` 不再自带任何路径/凭据正则，只保留 ANSI/控制符预清理（保留 TAB/LF/CR）、占位符（路径 `〔路径已脱敏〕`，home 类同占位；凭据 `<REDACTED>`；邮箱 `<EMAIL>`）、截断标记 `…[truncated]` 计入上限、Error→message 与导出名；全部规则来自 `shared/private-text-redaction.ts`（由 `sync-gates --apply --repos archived-session-cleanup` 同步，三个模板 SHA-256 与 `fix-144/shared-ready.md` 一致）。① 日志/展示/RPC 抛错与诊断字段/审计落盘（`sanitizeAuditError`）/残留队列 `setError`/浏览器收尾诊断全部经共享全漏斗（mode `all` + 凭据 + 邮箱 + 严格 ≤500，收尾为 200）；② `pending-native-cleanup-store` 对 `JSON.parse` 成功但 `coerceItem` 失败的非法项 warn 由仅凭据改为 `sanitizeErrorForLog(JSON.stringify(rawItem), 500)` 全漏斗，合法 `cwd` 绝对路径/凭据/邮箱不再进 daemon 日志（ASC04）；③ 错误类型/固定文案/取消类判定仍在脱敏前用原对象完成（`sanitizeDisplayError` 先选 message，`sanitizeThrownError` 保留实例/name/code，`handleSanitized` 功能字段原样）；④ `package.json paseoGates.sanitizers` 由母版冻结的 `scripts/repos.mjs` `REPO_SANITIZERS` 经 `sync-gates --apply --repos archived-session-cleanup` 写回，`--check` 强制等于母版名单 `sanitizeErrorForLog`、`sanitizeAuditError`、`redactSecretText`、`capText`、`redactAndCapLog`；本轮无权改母版，故未收窄声明，而是让名单内每个函数都通过 `check-log-sanitize` 行为探针：`redactSecretText` 保留为共享全漏斗兼容别名（不再仅凭据、仓库出口不再直接调用它），`capText` 仍仅截断且从不作为唯一脱敏器（实际出口先经共享漏斗再限长），`sanitizeDisplayError`/`sanitizeDisplayText` 虽未列入母版名单但同为真实共享脱敏出口；⑤ 本次仅改脱敏与错误出口，删除/归档判定、共享保护、实时复核、项目根/数据根解析等业务逻辑零改动。
+  9. **生产漏斗普通邮箱脱敏回归（派单 207-D）**：`shared/sanitize.ts` 的生产配置已启用 `redactEmails:true` 与 `emailPlaceholder:"<EMAIL>"`；新增普通地址 `alice@example.com` 回归（不依赖凭据/URL 上下文）：展示错误/文本、日志、持久审计日志、残留队列 `setError` 落盘与 RPC 注册边界（抛错 + 返回诊断字段）全部遮蔽该地址为 `<EMAIL>`，保留原因可读、占位符幂等、严格 ≤500，功能字段（agentId/nativeSessionId 等）原样保留；不削弱既有凭据/路径断言。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/state/pending-native-cleanup-store.test.ts` :: `G1-05: setError redacts credential material before persisting lastError`
@@ -151,6 +160,9 @@
   - `server/private-redaction-adoption.test.ts` :: `E2E log exit: archive-guard refresh failure log drops spaced/apostrophe paths and PGPASSWORD while keeping the refusal reason`
   - `server/private-redaction-adoption.test.ts` :: `E2E UI/result exit: a real cleanup provider failure keeps its reason while dropping spaced/apostrophe paths and PGPASSWORD`
   - `server/private-redaction-adoption.test.ts` :: `E2E RPC exit: a thrown real RPC failure is redacted at the registration boundary while keeping its code and reason`
+  - `server/email-redaction-regression.test.ts` :: `display error/text and log funnels replace alice@example.com with <EMAIL> and stay idempotent`
+  - `server/email-redaction-regression.test.ts` :: `a durable audit entry and the residual queue setError redact alice@example.com before persisting`
+  - `server/email-redaction-regression.test.ts` :: `the sanitized RPC registration boundary masks alice@example.com on thrown errors and returned diagnostic fields`
 
 ### REQ-05：卸载/停止彻底清理（订阅、定时器、在途任务、连接）
 - 状态：`active`
@@ -159,11 +171,17 @@
 - 验收场景与真实宿主契约：
   1. stop 释放订阅；dispose 停观察并关闭连接，关闭一次后再调 fail-closed；in-flight connect 期间 dispose 关闭实例并使 pending 调用 fail-closed。
   2. operationManager.dispose 中止在途任务并 AWAITS settlement；无任务时立即 resolve；取消保留已产生的部分结果。
+  3. **ASC-02 观察停止期 SDK 生命周期（派单 207-D，先红后绿）**：真实 `@getpaseo/client` 0.22.4 `createPaseoApi` 的 agents/events 观察句柄 `release()` 延迟或拒绝时，`stop()` 返回可等待的 settlement promise，`dispose()` 等待全部 release 结算（有界超时，默认 5s）后才 `close()` 连接；插件不再把可中止 `AbortSignal` 交给 SDK 并 `abort()`，零裸 `console.error`、零 `AggregateError` 栈；拒绝/超时被吞并为最多一条经共享脱敏限长的单行告警（节流）；`index.server.ts` 卸载 await 观察停止后再关闭 gateway。托管 lean client 注入共享 `createSanitizedSdkLogger`（SDK 诊断自身脱敏/限长/节流，健康连接后 `reset()`）。既有释放/重试/分页停止行为保持。
 - 验证级别：`auto`
 - 自动化验证：
   - `server/paseo/gateway.test.ts` :: `stop releases subscriptions; dispose also stops observation and closes`
   - `server/paseo/gateway.test.ts` :: `dispose closes once and later calls fail closed`
   - `tests/operation-manager.test.ts` :: `dispose aborts the in-flight task and AWAITS its settlement`
+  - `server/paseo/gateway-lifecycle.test.ts` :: `stop() and dispose() are awaitable and wait for delayed handle.release settlement before closing`
+  - `server/paseo/gateway-lifecycle.test.ts` :: `a rejecting handle.release is swallowed as one sanitized warning: no bare console.error/AggregateError, close still after settlement`
+  - `server/paseo/gateway-lifecycle.test.ts` :: `the managed connection injects the shared sanitized SDK logger and resets it when a healthy connect is established`
+  - `server/paseo/gateway-lifecycle.test.ts` :: `a directly rejecting API dispose is reduced to one redacted warning before close (secrets never logged)`
+  - `server/paseo/gateway-lifecycle.test.ts` :: `a wedged observation dispose is bounded by the shutdown timeout, then close proceeds`
 
 ### REQ-06：四类一致性体检与预览确认硬删除（dry-run 不改数据）
 - 状态：`active`
@@ -175,7 +193,7 @@
   3. 真实浏览器忠实 PageLayout 壳体内：体检→干跑预览断言数据零变更→硬删除确认框真实点击「取消」保留目标→「确认删除」执行并写审计、自动复检计数归零；205 条长列表在宿主滚动容器内可滚动触底、确认按钮像素可见（getBoundingClientRect）；设置屏内部 0 嵌套 ScrollView（宿主负责滚动）。
   4. ANTIGRAVITY_HOME 覆盖根 parity（派单 100-A G1-03）：注入 env 权威 → 注入 home 沙箱不逃逸真实 env → 真实 process.env → homedir 默认；扫描/brain/jetbox/批量预探针全部跟随覆盖根，默认根 fixture 行为不变（与 dsh/claude/opencode 的 *_HOME 镜像同构）。
   5. projectless 一致性（派单 100-A G1-05，宿主 0.22.0 COMPAT 门控）：托管 lean 连接 opt-in projectless_workspaces；完整性关键的全量活跃列表与工作区状态读取统一路由同一 opted-in 连接（createPaseoApi(leanClient)），context.paseo 保留给 hooks/config/hosts/单目标 refresh；未 opt-in 客户端收 remove 降级/过滤、opt-in 收完整 upsert（替身忠实宿主 compat 源码）；projectless 活跃会话进入共享保护（layer-2 残留排除、layer-3 硬删拒绝、清理 provider_shared），归档 projectless 会话可观察并可清理；跨主机 hosts.client 远端读取为宿主控制的上游边界（如实注明，不自建绕行）。
-  6. 宿主底线 >=0.22.2（派单 137-A C1 抬升，原 100-A >=0.22.0）：0.22.2/0.23.0/1.0.0 可用，0.22.1 及以下拒绝（compatibility 测试随清单同步）。
+  6. 宿主底线 >=0.22.4（派单 207-D ASC-04/X-01 抬升，原 137-A C1 >=0.22.2 / 100-A >=0.22.0）：0.22.4/0.23.0/1.0.0 可用，0.22.3 及以下拒绝（`paseo-plugin.json requirements.paseo`、compatibility 测试与 OVERVIEW 现时态同步；SDK 三包及传递 relay 精确锁定 0.22.4）。
   7. 慢快照不饿死首个批量硬删目标（`G1-ASC-04`）：`reconciler.ts` 将 `hardDeletesStarted` 递增从前置收集循环移至实际发起删除执行边界，确保首个 `brain_orphan` 或 `zero_step` 目标永不饿死。
   8. 派单 137-A S8（brain 根符号链接/junction 防逃逸，audit-136-z1）：scan/delete 前 `lstat(<root>/brain)` 拒绝任何符号链接/junction，且 `realBrainDir` 必须严格包含于 `realpath(baseDir)` 内；指向数据根外部的链接根 → 扫描拒报 brain_orphan 并带 escape guard 警告、确认式手动修复 fail-closed 拒绝且外部用户数据完好；指向数据根内部的链接亦一律拒绝（fail-closed）；正常真实 brain 根扫描/删除行为不变。
 - 验证级别：`auto`
@@ -197,7 +215,7 @@
   - `server/paseo/gateway-projectless.test.ts` :: `an archived PROJECTLESS session is observable and cleanable`
   - `server/paseo/gateway-projectless.test.ts` :: `repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)`
   - `server/paseo/gateway-projectless.test.ts` :: `repair refuses an ephemeral hard delete shared by a PROJECTLESS active agent (layer 3)`
-  - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.2 requirement`
+  - `shared/compatibility.test.ts` :: `rejects clients below the >=0.22.4 requirement`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single brain_orphan still executes the first target`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with a single zero_step target still executes the first target`
   - `server/audit/reconciler-execution-guard.test.ts` :: `G1-ASC-04: slow snapshot with 1 brain_orphan + 1 zero_step executes the first and budget-skips the second`
@@ -214,6 +232,8 @@
 - DSH rc.3 可选 SQLite 会话后端（sessions/.segments/sessions.sqlite）存在时 deleteNative fail-closed 拒绝、扫描暂缓并带 warning，不猜测删除（CL-F5）。
 
 ## 需求变更记录
+
+- `2026-12-24`（派单 207-D，基线 dev `cb34f959` / v0.7.12，仅推 dev 不发版、不改版本号/不打 tag、不提交）：① **ASC-01（先红后绿）**——原生残留复活竞态根治：`reconciler.ts` 层 2 隐藏 owner `agentId` 已在 live list 的残留（含同 id 复活），`isNativeSessionSharedWithLiveAgents` 不再按 id 跳过任何 live 记录；层 3 `verifyLiveBeforeHardDelete` 在 owner `agentId` 重新存在于紧邻删除前最新 live-list 读取时返回 `skipped` + `"Residual session was resurrected; refusing native delete"`，残留分支以 awaited `pendingStore.remove` 撤销条目并写 skipped 审计，`deleteNative` 零调用；`pending-native-cleanup-store.ts` 的 `remove` 在写盘异常或持久化受阻时回滚内存并 reject（保持可重试、内存与磁盘一致）；`session-observer.ts` 复活出队改为独立串行链（失败脱敏告警一次并记入重试集），`reconcileResurrected` 等待整条链，新增 `flushResurrectionDequeues()`。新增对抗回归 `server/audit/reconciler-resurrection.test.ts` 4 条（真实 temp pending 队列/observer/reconciler/Claude adapter 转录夹具：层 2 隐藏、层 3 批中复活拒绝+撤销+审计、写盘失败+重启恢复旧磁盘条目仍拒绝、不可读队列恢复合并旧条目仍拒绝）与 observer 2 条、共享判定语义更新 1 条。旧代码红基线 4/4 失败（层 2 仍展示、层 3 返回 `repaired` 并真实调用 `deleteNative`），证据 `artifacts/self-check-204/fix-207d/archived-session-cleanup/red-baseline-asc01-asc02.log`。② **ASC-02（先红后绿）**——`gateway.ts` 不再向 `createPaseoApi`/`observeEvents` 传可中止 signal 或 `abort()`；`startObservation` 返回可等待 `stop()`，显式有界 `await observationApi.dispose()`（默认 5s，可注入 `observationShutdownTimeoutMs`），失败/超时仅记一条共享脱敏限长的单行节流告警，绝不触发 SDK 内置裸 `console.error("API subscription cleanup failed", AggregateError)`；`gateway.dispose()` 等待全部观察释放后先等在途 connect 再 `close()`；`index.server.ts` 卸载 `await observationStopped` 后才 `await gateway.dispose()`；托管 lean client 注入共享 `createSanitizedSdkLogger()` 并在健康连接建立后 `reset()`。新增 `server/paseo/gateway-lifecycle.test.ts` 5 条（真实 SDK `createPaseoApi` + 延迟/拒绝 `handle.release` 的假 daemon：stop/dispose 等待结算后 close、零裸 console.error/AggregateError 且最多一条脱敏告警、logger 注入/脱敏/reset；另有注入 API 直接拒绝含敏感信息错误的脱敏告警、永不结算 dispose 的有界超时后仍 close）。旧代码红基线 3/3 失败（提前 close、`console.error("API subscription cleanup failed", AggregateError)`、无 logger），证据同上。③ **ASC-03/ASC-04/X-01**——`package.json` 三处精确 pin `@getpaseo/plugin`/`client`/`protocol` 0.22.3→0.22.4，`npm install` 同步 `package-lock.json`（含传递 `@getpaseo/relay` 0.22.4）与 `node_modules`；`paseo-plugin.json requirements.paseo` `>=0.22.2`→`>=0.22.4`；`shared/compatibility.test.ts` 正例 0.22.4 起、反例含 0.22.3 及以下；`node scripts/sync-gates.mjs --apply --repos archived-session-cleanup` 仅同步本仓门禁/共享脱敏/向量/`server/local-daemon-connection.ts`（母版已含 `createSanitizedSdkLogger` 与 0.22.4 宿主仍保留 `worker-owner-endpoint.json` COMPAT 记录的措辞，兼容分支未删）；OVERVIEW 现时态改为逐项 `ref.refresh()` + 观察序列门控 `liveList.read()` 全量复核（缓存仅健康/无 mutation/2s TTL 内复用，失败 fail-closed），fleet 0.22.2→0.22.4，新增 `### Unreleased`；新增 `server/email-redaction-regression.test.ts` 3 条（普通 `alice@example.com` 经生产展示/日志/审计落盘/残留队列 setError/RPC 边界全部遮为 `<EMAIL>`）。REQ-01 增场景 13、REQ-04 增场景 9、REQ-05 增场景 3、REQ-06 场景 6 同步并补绑定。门禁证据见 `artifacts/self-check-204/fix-207d/archived-session-cleanup/`（不入 Git）。
 
 - `2026-12-23`（派单 152-A 前置分批对齐，基线 dev `a842c96` / v0.7.11，仅推 dev 不发版）：`package.json` 的 `@getpaseo/plugin`（devDependencies）、`@getpaseo/client`、`@getpaseo/protocol`（dependencies）由精确 `0.22.2` 升精确 `0.22.3`，`package-lock.json` 同步；`paseo-plugin.json` 的 `requirements.paseo` 保持 `>=0.22.2`；`OVERVIEW.md` 现时态 SDK 叙述同步为 0.22.3，历史记录保留。未改业务代码/版本号/母版。
 

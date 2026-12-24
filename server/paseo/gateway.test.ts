@@ -531,7 +531,14 @@ describe("startObservation", () => {
     const api = {
       agents: { list, ref: vi.fn() },
       observeEvents: vi.fn(() => eventsSubscription),
-      dispose: vi.fn(async () => {}),
+      // ASC-02: faithful SDK contract — dispose releases every API-owned
+      // subscription handle (the gateway no longer releases them separately).
+      dispose: vi.fn(async () => {
+        await Promise.all([
+          ...subscriptions.map((sub) => sub.release()),
+          eventsSubscription.release(),
+        ]);
+      }),
     };
     return { api, handlers, subscription, subscriptions, eventsSubscription, list };
   }
@@ -640,7 +647,7 @@ describe("startObservation", () => {
     const { gateway, obs, callbacks } = makeGatewayWithObservation([agentSnapshot("a1")]);
     const stop = gateway.startObservation(callbacks);
     await flush();
-    stop();
+    await stop();
     expect(obs.subscription.release).toHaveBeenCalledTimes(1);
     expect(obs.eventsSubscription.release).toHaveBeenCalledTimes(1);
 

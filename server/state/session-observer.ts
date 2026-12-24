@@ -70,6 +70,11 @@ export interface SessionObserver {
    * indexed agent that is still queued (resurrected while the queue loaded).
    */
   reconcileResurrected(): Promise<void>;
+  /**
+   * Await every scheduled resurrection dequeue and retry ids whose removal
+   * failed while the store still holds them (ASC-01).
+   */
+  flushResurrectionDequeues(): Promise<void>;
   /** Handle agent_deleted / agent_update remove; may enqueue one residual. */
   handleDeletion(agentId: string): Promise<void>;
   /** Layer-1 shared-native check against the live in-memory index. */
@@ -100,18 +105,55 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   // Fix-ASC-Speedup §3: live-list reuse gate state.
   let mutationSeq = 0;
   let observationHealthy = false;
+  // ASC-01 (dispatch 207-D): resurrection dequeues are serialized on their own
+  // chain so callers can await settlement (reconcileResurrected) and a failed
+  // removal is remembered for retry instead of being lost to a fire-and-forget
+  // `void remove`.
+  let dequeueChain: Promise<void> = Promise.resolve();
+  const failedDequeues = new Set<string>();
+  const queuedDequeues = new Set<string>();
 
   /**
    * Resurrection dequeue: the queue premise is "Paseo record externally
    * deleted". A record that exists again invalidates that premise. The check
    * is a synchronous in-memory lookup; disk is touched only for an id that is
-   * actually queued.
+   * actually queued (or whose earlier removal failed and is being retried).
+   *
+   * Removal runs through the store's own serial queue; these tasks are
+   * serialized here too so multiple resurrection events cannot interleave
+   * removal attempts. A rejection is logged once (sanitized) and the id stays
+   * in `failedDequeues`; the next event, reconcileResurrected() or the flush
+   * helper retries it.
    */
+  function scheduleResurrectionDequeue(agentId: string): void {
+    if (queuedDequeues.has(agentId)) return;
+    queuedDequeues.add(agentId);
+    const task = dequeueChain.then(async () => {
+      try {
+        if (!pendingStore.get(agentId)) {
+          failedDequeues.delete(agentId);
+          return;
+        }
+        await pendingStore.remove(agentId);
+        failedDequeues.delete(agentId);
+      } catch (error) {
+        failedDequeues.add(agentId);
+        log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error));
+      } finally {
+        queuedDequeues.delete(agentId);
+      }
+    });
+    // The chain itself never rejects; individual task failures are contained
+    // above and surfaced through the warning + retry set.
+    dequeueChain = task.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
   function maybeDequeueResurrected(agentId: string): void {
-    if (pendingStore.get(agentId)) {
-      void pendingStore.remove(agentId).catch((error) =>
-        log.warn("[session-observer] resurrection dequeue failed", agentId, sanitizeErrorForLog(error)),
-      );
+    if (pendingStore.get(agentId) || failedDequeues.has(agentId)) {
+      scheduleResurrectionDequeue(agentId);
     }
   }
 
@@ -200,11 +242,23 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
    * lookup; remove runs only for actual hits).
    */
   async function reconcileResurrected(): Promise<void> {
-    for (const agentId of [...index.keys()]) {
-      if (pendingStore.get(agentId)) {
-        await pendingStore.remove(agentId);
+    const ids = new Set<string>([...index.keys(), ...failedDequeues]);
+    for (const agentId of ids) {
+      if (pendingStore.get(agentId) || failedDequeues.has(agentId)) {
+        scheduleResurrectionDequeue(agentId);
       }
     }
+    // Await the whole serialized dequeue chain (including failures already
+    // logged/retried here); a later event may enqueue new tasks afterwards.
+    await dequeueChain;
+  }
+
+  /**
+   * Await settlement of every resurrection dequeue scheduled so far, retrying
+   * ids whose earlier removal rejected while the store still reports them.
+   */
+  async function flushResurrectionDequeues(): Promise<void> {
+    await reconcileResurrected();
   }
 
   function isNativeSessionShared(
@@ -261,6 +315,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     suppressAgentDeletion,
     unsuppressAgentDeletion,
     reconcileResurrected,
+    flushResurrectionDequeues,
     handleDeletion,
     isNativeSessionShared,
     get: (agentId) => {

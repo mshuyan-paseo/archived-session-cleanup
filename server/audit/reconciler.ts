@@ -20,13 +20,19 @@
  *
  * Shared-native protection keeps its full 3-layer defense:
  *   layer 1 — session-observer refuses to enqueue shared sessions;
- *   layer 2 — the audit filters queued items still shared with live agents;
+ *   layer 2 — the audit filters queued items still shared with live agents AND
+ *             any residual whose owning agentId is present in the live list
+ *             again (a revived session invalidates the queued "record gone"
+ *             premise even though it carries the SAME agentId);
  *   layer 3 — repair checks EVERY irreversible deleteNative call (ephemeral
  *             orphans and uncleanedNativeResiduals share one guard) against
  *             a REAL-TIME live agent list re-read immediately before the
  *             delete (CL-F1 unified pre-delete re-check, the same pattern as
  *             the cleanup batch), skipping shared sessions and failing closed
- *             when the list is unavailable. Dispatch 100-A G1-01: the REAL
+ *             when the list is unavailable. For residuals the guard also
+ *             hard-asserts that the owning agentId is still absent: a revived
+ *             same-id live record refuses the delete and revokes the queued
+ *             entry (ASC-01, dispatch 207-D). Dispatch 100-A G1-01: the REAL
  *             batch execution paths re-verify too — every brain item before
  *             deleteBrainOrphanBatch, every CLI slice item before
  *             deleteNativeBatch, and every per-item / fallback delete inside
@@ -208,23 +214,27 @@ const ARCHIVE_REPAIR_BUDGET_EXHAUSTED =
   "Archive repair batch time budget exhausted; rerun the repair to continue";
 
 /**
- * Layer 2/3 helper: is this native session still owned by another live agent?
- * `excludeAgentId` is the owning Paseo agent id to ignore (residuals). Pass
- * `undefined` for an OWNERLESS target (ephemeral shell): no agent is excluded,
- * so ANY live holder of the native session counts as a sharer — the decision
- * never depends on a synthetic-id string convention. Id spellings are
- * canonicalized through the adapter registry (`sameNativeSessionId`), so
- * dsh's optional `session-` prefix never splits the comparison (G2-B).
+ * Layer 2/3 helper: is this native session still owned by a live agent?
+ *
+ * ASC-01 (dispatch 207-D): ANY live record whose native session id matches is
+ * a holder — including a record carrying the residual owner's own agentId.
+ * The queued residual's premise is that its archived Paseo record is gone;
+ * that historical self entry is absent from the live list, so a same-id
+ * record observed there is a revived/active session that must block cleanup.
+ * `_excludeAgentId` is retained in the signature for the residual call sites
+ * and for documentation of the target kind; it must never skip a live record.
+ * Ownerless ephemeral shells omit it entirely. Id spellings are canonicalized
+ * through the adapter registry (`sameNativeSessionId`), so dsh's optional
+ * `session-` prefix never splits the comparison (G2-B).
  */
 export function isNativeSessionSharedWithLiveAgents(
   provider: string,
   nativeSessionId: string,
-  excludeAgentId: string | undefined,
+  _excludeAgentId: string | undefined,
   agents: readonly PaseoAgentRecord[],
 ): boolean {
   const family = resolveProviderFamily(provider);
   return agents.some((agent) => {
-    if (excludeAgentId !== undefined && agent.id === excludeAgentId) return false;
     if (resolveProviderFamily(agent.provider) !== family) return false;
     const agentNativeId = extractNativeSessionId(agent);
     return agentNativeId !== null && sameNativeSessionId(family, agentNativeId, nativeSessionId);
@@ -244,7 +254,11 @@ function ephemeralRecordId(nativeSessionId: string): string {
 /** Outcome of the pre-delete live re-check shared by EVERY irreversible delete. */
 type HardDeleteLiveGuard =
   | { ok: true }
-  | { ok: false; status: "failed" | "skipped"; error: string };
+  | { ok: false; status: "failed" | "skipped"; error: string; resurrected?: true };
+
+/** Static refusal for a residual whose owner agentId is live again (ASC-01). */
+export const RESIDUAL_RESURRECTED_ERROR =
+  "Residual session was resurrected; refusing native delete";
 
 /**
  * Shared-native protection layer 3 (defense in depth), the ONE guard every
@@ -255,9 +269,12 @@ type HardDeleteLiveGuard =
  * re-check): fail closed when that read fails, skip when another live agent
  * still owns the native session, so a sharer appearing mid-batch is seen.
  * Ownerless targets (ephemeral shells) OMIT `excludeAgentId`, so the sharing
- * check excludes nobody and ANY live holder counts as a sharer; residuals pass
- * their owning agent id. The caller settles (push + audit) with its own
- * targetId semantics; the guard never deletes.
+ * check excludes nobody and ANY live holder counts as a sharer. Residuals
+ * pass their owning agent id: that owner must still be ABSENT from the fresh
+ * list — if the same agentId exists again (revived active session) the guard
+ * refuses with `resurrected: true` before any shared-holder check. The caller
+ * settles (push + audit + queued-entry revocation) with its own targetId
+ * semantics; the guard never deletes.
  */
 async function verifyLiveBeforeHardDelete(
   dependencies: AuditDependencies,
@@ -271,6 +288,17 @@ async function verifyLiveBeforeHardDelete(
       : await dependencies.gateway.listLocalAgents();
   } catch {
     return { ok: false, status: "failed", error: LIVE_LIST_UNAVAILABLE_ERROR };
+  }
+  if (
+    target.excludeAgentId !== undefined &&
+    agents.some((agent) => agent.id === target.excludeAgentId)
+  ) {
+    return {
+      ok: false,
+      status: "skipped",
+      error: RESIDUAL_RESURRECTED_ERROR,
+      resurrected: true,
+    };
   }
   if (
     isNativeSessionSharedWithLiveAgents(
@@ -431,14 +459,19 @@ async function collectConsistencySnapshot(
     }
   }
   // Shared-native protection layer 2: a queued residual still owned by another
-  // live Paseo agent must never surface as a cleanup target. When the live list
-  // is unavailable, sharing cannot be verified: items stay visible alongside
-  // the degraded-snapshot warning, but repair refuses to delete (fail-closed).
+  // live Paseo agent must never surface as a cleanup target. ASC-01: a
+  // residual whose owning agentId exists again in the live list (a revived
+  // session, even with the SAME agentId) is equally excluded — its archived
+  // historical record is gone, so any present record owns the native data.
+  // When the live list is unavailable, sharing cannot be verified: items stay
+  // visible alongside the degraded-snapshot warning, but repair refuses to
+  // delete (fail-closed).
   const uncleanedNativeResiduals: ConsistencyAuditReport["uncleanedNativeResiduals"] = [];
   for (const item of pendingItems) {
     if (
       agentsAvailable &&
-      isNativeSessionSharedWithLiveAgents(item.provider, item.nativeSessionId, item.agentId, agents)
+      (agents.some((agent) => agent.id === item.agentId) ||
+        isNativeSessionSharedWithLiveAgents(item.provider, item.nativeSessionId, item.agentId, agents))
     ) {
       continue;
     }
@@ -1250,6 +1283,22 @@ export async function runConsistencyRepair(
           excludeAgentId: entry.agentId,
         }, liveList);
         if (!guard.ok) {
+          if (guard.resurrected) {
+            // ASC-01: the owner is live again. Revoke the queued residual with
+            // an AWAITED removal (never fire-and-forget) so the dangerous
+            // entry disappears from memory/disk. If persistence fails the
+            // store keeps it retryable and the warning is sanitized; the
+            // live-list guard above stays fail-closed on every later pass.
+            try {
+              await dependencies.pendingStore.remove(item.agentId);
+            } catch (error) {
+              console.warn(
+                "[archived-session-cleanup] resurrection revocation failed",
+                item.agentId,
+                sanitizeErrorForLog(error),
+              );
+            }
+          }
           pushWithProgress(category, item.agentId, action, guard.status, guard.error);
           await audit({
             category,

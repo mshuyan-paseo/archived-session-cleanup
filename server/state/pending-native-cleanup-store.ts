@@ -483,9 +483,26 @@ class FilePendingNativeCleanupStore implements PendingNativeCleanupStore {
   async remove(agentId: string): Promise<boolean> {
     return this.enqueue(async () => {
       await this.ensureLoadedLocked();
-      if (!this.itemsMap.has(agentId)) return false;
+      const previous = new Map(this.itemsMap);
+      if (!previous.has(agentId)) return false;
       this.itemsMap.delete(agentId);
-      await this.persistIfDirty();
+      try {
+        await this.persistIfDirty();
+        // ASC-01 (dispatch 207-D): a blocked/unreadable persistence layer makes
+        // persistIfDirty return WITHOUT writing. A dequeue that did not reach
+        // the disk must not look successful: the stale on-disk entry would be
+        // merged/restored later, so fail this removal explicitly and roll the
+        // in-memory item back (keeping the queue equal to disk and retryable).
+        if (this.itemsMap.has(agentId) || this.signature() !== this.lastPersistedSignature) {
+          throw new Error("Pending cleanup queue removal was not persisted");
+        }
+      } catch (error) {
+        // Restore the exact prior map (order included): a failed write leaves
+        // the residual queued in memory so a later resurrection retry can
+        // dequeue it again instead of only a stale copy surviving on disk.
+        this.itemsMap = previous;
+        throw error;
+      }
       return true;
     });
   }

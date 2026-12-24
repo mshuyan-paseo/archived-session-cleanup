@@ -78,6 +78,10 @@ import {
 import { createLeanHostClient } from "@getpaseo/client/node/lean";
 
 import { sanitizeAuditError } from "../audit/audit-log";
+import {
+  createSanitizedSdkLogger,
+  type SanitizedSdkLogger,
+} from "../local-daemon-connection";
 import { sanitizeDisplayError, sanitizeErrorForLog } from "../../shared/sanitize";
 import type { ArchivedAgentPersistence, ArchivedAgentRuntimeInfo } from "../cleanup";
 import { assertSafeId } from "../safe-id";
@@ -180,6 +184,14 @@ const MAX_PAGES = 1000;
  */
 const OBSERVATION_INIT_BASE_DELAY_MS = 1_000;
 const OBSERVATION_INIT_MAX_DELAY_MS = 60_000;
+/**
+ * ASC-02 (dispatch 207-D): upper bound on awaiting observation API disposal
+ * before the transport may be closed. Release settlement normally resolves
+ * immediately; a wedged handle must not block plugin unload past this bound.
+ */
+const OBSERVATION_SHUTDOWN_TIMEOUT_MS = 5_000;
+/** At most one observation-cleanup warning per minute (sanitized, single line). */
+const OBSERVATION_CLEANUP_WARNING_INTERVAL_MS = 60_000;
 
 export interface GatewayObservationCallbacks {
   /** Full snapshot: initial connect, reconnect restore, or server_info resync. */
@@ -206,6 +218,12 @@ export interface GatewayClientConfig {
    */
   capabilities?: { projectless_workspaces?: boolean };
   /**
+   * ASC-02: sanitized, length-capped, throttled SDK logger injected into the
+   * managed lean client (`DaemonClientConfig.logger`) so SDK diagnostics never
+   * reach the default raw console logger.
+   */
+  logger?: SanitizedSdkLogger;
+  /**
    * Re-resolves `paseo.pid` on EVERY connect/reconnect attempt (Windows binds
    * a new random owner pipe per daemon start) and falls back once from a stale
    * ownerEndpoint to the validated local listen.
@@ -230,6 +248,8 @@ export interface PaseoGatewayOptions {
   logger?: { warn: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   /** P2-D: override the observation init retry backoff (tests use tiny delays). */
   observationRetry?: { baseDelayMs?: number; maxDelayMs?: number };
+  /** ASC-02: override the bounded observation release await (tests use tiny delays). */
+  observationShutdownTimeoutMs?: number;
 }
 
 export interface PaseoGateway {
@@ -270,8 +290,11 @@ export interface PaseoGateway {
     paseo: PaseoApi,
     workspaceIds: readonly string[],
   ): Promise<WorkspaceStatusResolution>;
-  /** Long-lived observation on the same managed connection; returns stop(). */
-  startObservation(callbacks: GatewayObservationCallbacks): () => void;
+  /**
+   * Long-lived observation on the same managed connection; returns an
+   * awaitable stop() that waits for the observation API's release settlement.
+   */
+  startObservation(callbacks: GatewayObservationCallbacks): () => Promise<void>;
   /** Release every subscription and close the managed connection. */
   dispose(): Promise<void>;
 }
@@ -282,14 +305,67 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   const clientFactory: GatewayClientFactory =
     options.createDaemonClient ?? ((address, config) => createLeanHostClient(address, config));
   const apiFactory: GatewayApiFactory =
-    options.createApi ?? ((client, signal) => createPaseoApi(client, { signal }));
+    // ASC-02: never hand the SDK an abortable signal. Its abort listener calls
+    // dispose().catch(console.error) with an AggregateError stack; the gateway
+    // owns the single explicit dispose() await in stop()/dispose() instead.
+    options.createApi ?? ((client) => createPaseoApi(client));
   const retryBaseDelayMs = options.observationRetry?.baseDelayMs ?? OBSERVATION_INIT_BASE_DELAY_MS;
   const retryMaxDelayMs = options.observationRetry?.maxDelayMs ?? OBSERVATION_INIT_MAX_DELAY_MS;
+  const observationShutdownTimeoutMs =
+    options.observationShutdownTimeoutMs ?? OBSERVATION_SHUTDOWN_TIMEOUT_MS;
+  // ASC-02: one shared sanitized SDK logger per gateway, reset on healthy connect.
+  const sdkLogger = createSanitizedSdkLogger();
 
   let client: GatewayDaemonClient | null = null;
   let connectPromise: Promise<GatewayDaemonClient> | null = null;
   let disposed = false;
-  const observationStops = new Set<() => void>();
+  let disposePromise: Promise<void> | null = null;
+  const observationStops = new Set<() => Promise<void>>();
+  let lastObservationCleanupWarningAt = Number.NEGATIVE_INFINITY;
+
+  /** One sanitized, capped, single-line warning at most once per throttle window. */
+  const warnObservationCleanupFailure = (detail: unknown): void => {
+    const nowMs = Date.now();
+    if (nowMs - lastObservationCleanupWarningAt < OBSERVATION_CLEANUP_WARNING_INTERVAL_MS) return;
+    lastObservationCleanupWarningAt = nowMs;
+    log.warn(
+      `[archived-session-cleanup] observation API cleanup failed: ${sanitizeErrorForLog(detail, 300)}`,
+    );
+  };
+
+  /**
+   * ASC-02: explicitly release the observation API (all SDK-owned handles),
+   * awaiting settlement up to a bounded timeout. Rejections/timeouts are
+   * swallowed after one sanitized throttled warning — never a raw SDK
+   * console.error/AggregateError stack. Always settles so close() can proceed.
+   */
+  const disposeObservationApi = async (api: PaseoApi): Promise<void> => {
+    let disposal: Promise<void>;
+    try {
+      disposal = Promise.resolve(api.dispose());
+    } catch (error) {
+      warnObservationCleanupFailure(error);
+      return;
+    }
+    const tracked = disposal.then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<{ timedOut: true }>((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), observationShutdownTimeoutMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+    });
+    const outcome = await Promise.race([tracked, timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    if ("timedOut" in outcome) {
+      warnObservationCleanupFailure(
+        new Error(`timed out after ${observationShutdownTimeoutMs}ms waiting for observation release`),
+      );
+      return;
+    }
+    if (!outcome.ok) warnObservationCleanupFailure(outcome.error);
+  };
 
   /** Lazy connect with concurrent-connect dedup; reconnects after drops. */
   async function ensureClient(): Promise<GatewayDaemonClient> {
@@ -311,13 +387,21 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           // (public hello capability merge); observation and every local
           // integrity read below share this one opted-in world.
           capabilities: { projectless_workspaces: true },
+          // ASC-02: every SDK diagnostic funnels through the shared sanitized,
+          // length-capped, throttled logger instead of the SDK's raw console.
+          logger: sdkLogger,
           transportFactory: createLocalDaemonTransportFactory(paseoHome),
         });
       }
       const instance = client;
       connectPromise = instance
         .connect()
-        .then(() => instance)
+        .then(() => {
+          // ASC-02: a healthy (re)connect clears the SDK logger's throttle table
+          // so the next failure streak logs its first occurrence immediately.
+          sdkLogger.reset();
+          return instance;
+        })
         .catch((error) => {
           // Connect failed: release the stale instance so the NEXT attempt
           // re-runs resolveLocalDaemonEndpoint / clientFactory and picks up an
@@ -516,11 +600,18 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     );
   }
 
-  function startObservation(callbacks: GatewayObservationCallbacks): () => void {
+  function startObservation(callbacks: GatewayObservationCallbacks): () => Promise<void> {
     let stopped = false;
-    const abort = new AbortController();
-    const releasers: Array<() => void> = [];
+    // Local (non-SDK) teardown callbacks: only the daemon's normalized event
+    // unsubscribe. SDK-owned agent/event observation handles are released by
+    // the ONE explicit observationApi.dispose() below (ASC-02).
+    const unsubscribers: Array<() => void> = [];
     let observationApi: PaseoApi | null = null;
+    let stopPromise: Promise<void> | null = null;
+    // Every observation API disposal started for this observation (including a
+    // cleanupPartial retry release) so stop()/dispose() never close the shared
+    // transport while ANY release is still settling.
+    const pendingDisposals = new Set<Promise<void>>();
     let resyncInFlight = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let initAttempt = 0;
@@ -559,29 +650,50 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       })();
     };
 
-    // Release any partially-built observation before a retry or give-up so a
-    // failed attempt never leaks an api instance or subscription.
-    const cleanupPartial = (): void => {
-      for (const release of releasers) {
+    const releaseLocalUnsubscribers = (): void => {
+      for (const unsubscribe of unsubscribers.splice(0)) {
         try {
-          release();
+          unsubscribe();
         } catch {
           // already released
         }
       }
-      releasers.length = 0;
-      if (observationApi) {
-        void observationApi.dispose().catch(() => {});
-        observationApi = null;
+    };
+
+    const runDisposal = (api: PaseoApi): Promise<void> => {
+      const task = disposeObservationApi(api);
+      pendingDisposals.add(task);
+      void task.then(
+        () => pendingDisposals.delete(task),
+        () => pendingDisposals.delete(task),
+      );
+      return task;
+    };
+
+    const awaitPendingDisposals = async (): Promise<void> => {
+      while (pendingDisposals.size > 0) {
+        await Promise.allSettled([...pendingDisposals]);
       }
+    };
+
+    // Release any partially-built observation before a retry or give-up so a
+    // failed attempt never leaks an api instance or subscription. The API
+    // disposal is awaited (bounded) so a retry cannot race the previous scope.
+    const cleanupPartial = async (): Promise<void> => {
+      releaseLocalUnsubscribers();
+      const api = observationApi;
+      observationApi = null;
+      if (api) await runDisposal(api);
     };
 
     const setup = async (): Promise<void> => {
       const daemon = await ensureClient();
       if (stopped) return;
-      const api = apiFactory(daemon, abort.signal);
+      // A fresh, never-aborted signal for custom factories; the default
+      // factory ignores it and gives the SDK no lifecycle-owning signal.
+      const api = apiFactory(daemon, new AbortController().signal);
       if (stopped) {
-        void api.dispose().catch(() => {});
+        await runDisposal(api);
         return;
       }
       observationApi = api;
@@ -591,17 +703,14 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         subscribe: {},
       });
       if (stopped) {
-        await listed.subscription.release().catch(() => {});
+        // stop() already awaits the API disposal that releases this handle.
         return;
       }
-      releasers.push(() => void listed.subscription.release().catch(() => {}));
       await emitSnapshot(api, listed);
       // R17 R2-1: stop() may have run during the pagination await above. Recheck
       // BEFORE registering any listener so recovery never depends on the SDK's
-      // throw-on-released-subscribe fallback; release is idempotent (stop already
-      // released this handle via releasers).
+      // throw-on-released-subscribe fallback; stop() already owns disposal.
       if (stopped) {
-        await listed.subscription.release().catch(() => {});
         return;
       }
 
@@ -630,7 +739,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       });
 
       // `agent_deleted` is delivered on the driver's normalized event stream.
-      releasers.push(
+      unsubscribers.push(
         daemon.subscribe((event) => {
           if (!stopped && event.type === "agent_deleted") callbacks.onDeleted(event.agentId);
         }),
@@ -638,8 +747,8 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
       // server_info observation: after a daemon (re)start, resync the full
       // snapshot so the in-memory index converges even if events were missed.
-      const events = api.observeEvents(["status.server_info"], { signal: abort.signal });
-      releasers.push(() => void events.release().catch(() => {}));
+      // ASC-02: no abort signal here either — API disposal settles it.
+      const events = api.observeEvents(["status.server_info"]);
       events.subscribe({
         snapshot: () => {},
         update: (message) => {
@@ -678,7 +787,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         }
       } catch (error) {
         if (stopped) return;
-        cleanupPartial();
+        await cleanupPartial();
         // Dispatch 51-A G1-12: a throwing onError must not break the retry chain or escape as an
         // unhandledRejection from `void runAttempt()`. Contain it, then re-check stopped (onError may
         // have synchronously stopped observation) before arming the next retry.
@@ -708,44 +817,48 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
 
     void runAttempt();
 
-    const stop = (): void => {
-      if (stopped) return;
+    const stop = (): Promise<void> => {
+      if (stopPromise) return stopPromise;
       stopped = true;
-      abort.abort();
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
       }
-      for (const release of releasers) {
-        try {
-          release();
-        } catch {
-          // already released
-        }
-      }
-      releasers.length = 0;
-      if (observationApi) {
-        void observationApi.dispose().catch(() => {});
-        observationApi = null;
-      }
-      observationStops.delete(stop);
+      releaseLocalUnsubscribers();
+      const api = observationApi;
+      observationApi = null;
+      // ASC-02: orderly shutdown — explicitly dispose the observation API
+      // (awaiting handle release settlement, bounded), never abort a signal
+      // owned by the SDK. dispose() waits for this same promise before close().
+      stopPromise = (async () => {
+        if (api) await runDisposal(api);
+        await awaitPendingDisposals();
+        observationStops.delete(stop);
+      })();
+      return stopPromise;
     };
     observationStops.add(stop);
     return stop;
   }
 
   async function dispose(): Promise<void> {
-    if (disposed) return;
+    if (disposePromise) return disposePromise;
     disposed = true;
-    for (const stop of [...observationStops]) stop();
     const pending = connectPromise;
     const instance = client;
+    const stops = [...observationStops];
     client = null;
     connectPromise = null;
-    // P2-D: await any in-flight connect so its resulting instance is closed
-    // here too, instead of leaking a connection that resolves after dispose.
-    if (pending) await pending.catch(() => {});
-    if (instance) await instance.close().catch(() => {});
+    disposePromise = (async () => {
+      // ASC-02: await every observation stop/disposal settlement (bounded by
+      // observationShutdownTimeoutMs) BEFORE closing the shared transport.
+      await Promise.allSettled(stops.map((stop) => stop()));
+      // P2-D: await any in-flight connect so its resulting instance is closed
+      // here too, instead of leaking a connection that resolves after dispose.
+      if (pending) await pending.catch(() => {});
+      if (instance) await instance.close().catch(() => {});
+    })();
+    return disposePromise;
   }
 
   return {
