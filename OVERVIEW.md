@@ -40,7 +40,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased（dispatch 207-D / 224-B / 228-B / 232-B(229-5) / 232 final（旧三态删净与 229-1 母版接入） / 243-R86 独立审查修复含 R2 收尾 / 248-R76 终审母版同步，仅 dev，不改版本号/不发版）
+### Unreleased
 
 - **248-R76 终审共享脱敏母版最终同步（普通提交并推送 `origin/dev`；版本保持 `0.7.12`，不改 main/tag、不发版、不安装重载插件，仅操作 archived-session-cleanup）**：① 父目录仅执行授权 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup` 与 `--check`（PASS，0 violations）；父目录 `scripts/` 源文件、模板与其他仓均未改。② `shared/private-text-redaction.ts` 由 229-1 的 `70c3f6ab…` 升级为独立终审（必修 0 / 修复引入 0 / 建议 0）的 R76 R6 最终母版：SHA-256 `f4a21091ec7c377127a47db64de3fc86d623747a70a004141cf3da848bd72291`，110,455 B / 2,365 行；生产代码变更仅此文件，另同步 REQUIREMENTS/OVERVIEW 文档。R76 在 229-1 邮箱/产品语义上收敛：裸 IPv6/域字面量与转义闭括号、UNC 与括号 IPv6 主机、URL userinfo/query 及凭据先占、惰性占位符校验、线性固定点与原子跨度截断（cap 不回吐半截占位符/P2/长令牌）、合法闭合 `@[...]` 的类路径本地部由路径扫描整段吸收。③ `server/__fixtures__/path-redaction-vectors.json` 保持 560 条、SHA-256 `dcb110af748cc42c63794c2e4fc6e9cf71c2c0580aa26a21a2a2e4971685524d` 不变；本仓无 `network` 声明（网络标识保持默认关闭），`shared/sanitize.ts` 无需改动，所有隐私 `mustNotContain` 与精确输出断言零删减、零弱化、零改写。④ 验证：`npm run typecheck` exit 0；`npm run build:check` PASS；定向 `path-redaction-vectors`/`fix218a-redaction`/`email-redaction-regression`/`private-redaction-adoption`/`fix228b-stage2-redaction`/`asc-a2-leak`/`error-log-sanitization`/`rpc-sanitize`/`local-daemon-connection`/`teardown-bounded` 共 10 文件 **2906 passed**；`check-requirements`（active=16，绑定见 REQ-16）、`check-docs`、`check-log-sanitize` 全绿。日志 `asc-232/r76-final/`（不入 Git）。完整 `npm test`/真实宿主/发版前验收仍按主控分流。
 
