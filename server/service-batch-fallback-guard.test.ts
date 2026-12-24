@@ -563,3 +563,60 @@ describe("Dispatch 137-A M2: batch failure with lock release before fallback —
     expect(liveAgents).toEqual([]);
   });
 });
+
+/**
+ * Dispatch 220-A / ASC-Z2-02-R1 worst-case timing ② on the REAL batch/fallback disk fixture:
+ * deleteNativeBatch runs, fails under the transient lock and leaves the target UNSETTLED, so the
+ * service-level per-item fallback re-runs recheckLiveBeforeDelete. Cancellation lands while THAT
+ * fallback re-check is awaiting its live list read; after the read resolves ok the old code still
+ * called cleanupArchivedAgent -> real adapter deleteNative and physically deleted the native files.
+ * The unified cancellation gate must stop before starting the new per-item delete.
+ */
+describe("Dispatch 220-A / ASC-Z2-02-R1: cancellation during the Antigravity per-item fallback recheck", () => {
+  test("worst case ②: batch unsettled + cancel during fallback recheck await -> per-item deleteNative 0, native files remain", async () => {
+    const z1 = uuid(1);
+    await makeSummaryDb([[z1, 0]]);
+    await makeConversationFile(z1);
+    liveAgents = [agRecord("ag-0", z1)];
+    const controller = new AbortController();
+    let listCalls = 0;
+    const list = vi.fn(async () => {
+      listCalls += 1;
+      // #1 batch-head snapshot, #2 dispatch-phase recheck, #3 batch-phase recheck,
+      // #4 per-item fallback recheck after the batch left the target unsettled.
+      if (listCalls === 4) controller.abort();
+      return [...liveAgents];
+    });
+    gateway.listAgents = list;
+    gateway.listLocalAgents = list;
+    const perItem = vi.spyOn(antigravityAdapter, "deleteNative");
+
+    const outcome = await cleanupArchivedSessions(["ag-0"], {
+      paseo,
+      gateway,
+      env: { ANTIGRAVITY_HOME: root },
+      signal: controller.signal,
+      onResult: (result) => {
+        settled.push(result);
+      },
+    });
+
+    expect(listCalls).toBe(4);
+    expect(controller.signal.aborted).toBe(true);
+    // The real batch CLI call ran and failed under the lock -> target stayed unsettled.
+    expect(batchSpy).toHaveBeenCalledTimes(1);
+    // Only the failed batch CLI invocation happened; no per-item fallback CLI was ever spawned.
+    expect(cliCalls).toHaveLength(1);
+    // Cancellation won while the fallback recheck awaited: no new per-item native delete started.
+    expect(perItem).not.toHaveBeenCalled();
+    expect(gateway.deleteAgent).not.toHaveBeenCalled();
+    expect(settled).toEqual([]);
+    expect(outcome.results).toEqual([]);
+    expect(outcome.remainingIds).toEqual(["ag-0"]);
+    expect(outcome.truncated).toBe(true);
+    // Native files and the Paseo record are intact on the real sandbox disk/db.
+    await expect(stat(path.join(root, "conversations", `${z1}.db`))).resolves.toBeDefined();
+    expect(await summaryRowExists(z1)).toBe(true);
+    expect(liveAgents.some((agent) => agent.id === "ag-0")).toBe(true);
+  });
+});

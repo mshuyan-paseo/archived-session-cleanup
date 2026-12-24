@@ -251,6 +251,29 @@ export async function cleanupArchivedSessions(
   };
   const itemDeps = { deleteProviderSession: deleteProvider, deletePaseoAgent: deletePaseo };
 
+  // 220-A / ASC-Z2-02-R1: ONE unified cancellation gate for every read-only live re-check that
+  // precedes a NEW irreversible delete or task dispatch. `recheck()` refuses to start while
+  // already cancelled, awaits the SAME recheckLiveBeforeDelete with the SAME live-list reader, and
+  // re-checks cancellation AFTER the await before returning ok/refused. Callers therefore cannot
+  // accidentally continue into deleteNative/deleteNativeBatch/spawn after a cancel landed during
+  // the await. Targets whose physical deletion already started still run to completion (the
+  // gate is checked only before starting a new one; settled batch targets bypass the fallback
+  // gate entirely).
+  type CancellationGateOutcome =
+    | { status: "cancelled" }
+    | { status: "refused"; result: CleanupResult }
+    | { status: "ok"; record: ArchivedAgentRecord; allRecords: ArchivedAgentRecord[] };
+  const cancellationGate = {
+    isCancelled: (): boolean => dependencies.signal?.aborted === true,
+    recheck: async (record: ArchivedAgentRecord): Promise<CancellationGateOutcome> => {
+      if (cancellationGate.isCancelled()) return { status: "cancelled" };
+      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record, liveList: reader });
+      if (cancellationGate.isCancelled()) return { status: "cancelled" };
+      if (!fresh.ok) return { status: "refused", result: fresh.result };
+      return { status: "ok", record: fresh.record, allRecords: fresh.allRecords };
+    },
+  };
+
   // Bounded-concurrency pool (CLEANUP_CONCURRENCY) for independent deletes.
   let active = 0;
   const waiters: Array<() => void> = [];
@@ -307,7 +330,7 @@ export async function cleanupArchivedSessions(
   for (let index = 0; index < agentIds.length; index += 1) {
     // Fix-ASC-Timeout: cooperative cancellation — stop before the next item;
     // already-dispatched items finish (including their audit write) first.
-    if (dependencies.signal?.aborted) {
+    if (cancellationGate.isCancelled()) {
       truncatedAt = index;
       break;
     }
@@ -341,12 +364,17 @@ export async function cleanupArchivedSessions(
     // re-check (ref.refresh() + gated real-time full list), so a mid-batch
     // unarchive or a newly appeared sharer fails closed instead of deleting
     // a live session's native data.
-    const recheck = await recheckLiveBeforeDelete({ paseo, gateway, record, liveList: reader });
-    if (!recheck.ok) {
-      await settle(index, recheck.result);
+    const checked = await cancellationGate.recheck(record);
+    if (checked.status === "cancelled") {
+      truncatedAt = index;
+      break;
+    }
+    if (checked.status === "refused") {
+      await settle(index, checked.result);
       continue;
     }
-    const live = recheck.record;
+    const live = checked.record;
+    const allRecords = checked.allRecords;
     const family = resolveProviderFamily(live.provider);
 
     // No persistence: nothing native to delete; concurrent Paseo-only delete.
@@ -354,8 +382,9 @@ export async function cleanupArchivedSessions(
       spawn(async () => {
         // Dispatch 51-A G1-07: re-verify archived state + sharing IMMEDIATELY before the delete
         // (the dispatch-time recheck above can be stale by the time this queued task runs).
-        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: live, liveList: reader });
-        if (!fresh.ok) {
+        const fresh = await cancellationGate.recheck(live);
+        if (fresh.status === "cancelled") return;
+        if (fresh.status === "refused") {
           await settle(index, fresh.result);
           return;
         }
@@ -366,7 +395,7 @@ export async function cleanupArchivedSessions(
 
     if (family === "antigravity") {
       // Pre-filter with the SAME sharing guard before any batch CLI call.
-      if (isSharedNativeSession(live, recheck.allRecords)) {
+      if (isSharedNativeSession(live, allRecords)) {
         await settle(index, {
           agentId,
           status: "provider_shared",
@@ -383,7 +412,7 @@ export async function cleanupArchivedSessions(
       } else {
         // Injected deleteProviderSession (or no batch interface): the per-item
         // safe path wins, exactly like the other external-CLI providers.
-        await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+        await settle(index, await cleanupArchivedAgent({ record: live, allRecords, dependencies: itemDeps }));
       }
       continue;
     }
@@ -393,8 +422,9 @@ export async function cleanupArchivedSessions(
       // re-check is repeated INSIDE the task immediately before the irreversible delete, so a
       // mid-batch unarchive or a newly appeared sharer fails closed even while the task queued.
       spawn(async () => {
-        const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: live, liveList: reader });
-        if (!fresh.ok) {
+        const fresh = await cancellationGate.recheck(live);
+        if (fresh.status === "cancelled") return;
+        if (fresh.status === "refused") {
           await settle(index, fresh.result);
           return;
         }
@@ -406,7 +436,7 @@ export async function cleanupArchivedSessions(
     // External CLI (codex / opencode / unknown): single-lane serial to avoid
     // provider database write-lock contention; preserves the legacy order and
     // budget semantics exactly.
-    await settle(index, await cleanupArchivedAgent({ record: live, allRecords: recheck.allRecords, dependencies: itemDeps }));
+    await settle(index, await cleanupArchivedAgent({ record: live, allRecords, dependencies: itemDeps }));
   }
 
   // Antigravity batched CLI delete for the confirmed candidates (already
@@ -420,7 +450,7 @@ export async function cleanupArchivedSessions(
     // Fix-ASC-Polish §1: cancellation / synchronous budget also gate the batch
     // execution phase; skipped candidates keep their null slot and are reported
     // in remainingIds below (first item never starved).
-    if (dependencies.signal?.aborted) break;
+    if (cancellationGate.isCancelled()) break;
     if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
     const slice = agCandidates.slice(start, start + ANTIGRAVITY_CLI_BATCH_SIZE);
     // Dispatch 51-A G1-07: re-verify every candidate IMMEDIATELY before the batch CLI call. A
@@ -428,14 +458,13 @@ export async function cleanupArchivedSessions(
     // batch never deletes a live session's native data. The gated reader keeps this cheap.
     const verified: Array<{ index: number; record: ArchivedAgentRecord }> = [];
     for (const candidate of slice) {
-      if (dependencies.signal?.aborted) break;
+      if (cancellationGate.isCancelled()) break;
       if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
-      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
-      // 218-A / ASC-Z2-02: cancellation may land while the live re-check is awaiting. Re-check
-      // the signal after EVERY await and stop immediately — never count a post-cancel candidate
-      // as verified and never start an irreversible batch delete for a cancelled task.
-      if (dependencies.signal?.aborted) break;
-      if (!fresh.ok) {
+      // 218-A / ASC-Z2-02 + 220-A / ASC-Z2-02-R1: the unified gate re-checks cancellation after
+      // the re-check await; a post-cancel candidate is never counted as verified.
+      const fresh = await cancellationGate.recheck(candidate.record);
+      if (fresh.status === "cancelled") break;
+      if (fresh.status === "refused") {
         await settle(candidate.index, fresh.result);
         continue;
       }
@@ -453,7 +482,7 @@ export async function cleanupArchivedSessions(
       }
       verified.push({ index: candidate.index, record: fresh.record });
     }
-    if (dependencies.signal?.aborted) break;
+    if (cancellationGate.isCancelled()) break;
     if (verified.length === 0) continue;
     const targets: NativeTarget[] = verified.map((candidate) => ({
       record: candidate.record,
@@ -462,7 +491,7 @@ export async function cleanupArchivedSessions(
     let batchMap: Map<string, "deleted" | "missing" | "unsupported">;
     try {
       // Explicit pre-delete cancellation gate right before the irreversible batch call.
-      if (dependencies.signal?.aborted) break;
+      if (cancellationGate.isCancelled()) break;
       batchMap = antigravityAdapter.deleteNativeBatch
         ? await antigravityAdapter.deleteNativeBatch(targets, adapterDeps)
         : new Map();
@@ -522,7 +551,7 @@ export async function cleanupArchivedSessions(
       // G1-ASC-01: only unsettled targets that would start a new per-item
       // fallback delete are gated by abort / budget. Use `continue` (not
       // `break`) so later already-settled targets in this slice still finish.
-      if (dependencies.signal?.aborted) continue;
+      if (cancellationGate.isCancelled()) continue;
       if ((processed > 0 || start > 0 || batchSettled > 0) && now() - startedAt >= budgetMs) continue;
       // Batch could not settle this target: per-item safe fallback.
       // Dispatch 102-A F1-01: the shard-time re-check above is stale by now —
@@ -532,8 +561,9 @@ export async function cleanupArchivedSessions(
       // re-check (per-target refresh + gated reader) immediately before the
       // fallback delete, symmetric with the reconciler's deleteAndAudit
       // (G1-01 ③); a failed re-read refuses and keeps the native data.
-      const fresh = await recheckLiveBeforeDelete({ paseo, gateway, record: candidate.record, liveList: reader });
-      if (!fresh.ok) {
+      const fresh = await cancellationGate.recheck(candidate.record);
+      if (fresh.status === "cancelled") continue;
+      if (fresh.status === "refused") {
         await settle(candidate.index, fresh.result);
         continue;
       }
