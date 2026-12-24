@@ -1157,6 +1157,53 @@ test("Fix-ASC-Polish §3: 修复完成后的自动重扫静默，不覆盖修复
   await act(async () => renderer.unmount());
 });
 
+test("243-R86 suggestion-1: a confirmed residual protected by layer 2 is shown as an explicit skipped row and never produces the green completion message", async () => {
+  installResidualDouble([{ ref: REF_A, agentId: "shared-exec" }]);
+  const delegate = harness.opStart.getMockImplementation()!;
+  harness.opStart.mockImplementation(async (input: OperationStartInput) => {
+    if (input.kind === "repair" && input.dryRun === false && (input.confirmResidualRefs?.length ?? 0) > 0) {
+      return {
+        operation: {
+          ...harness.makeSnapshot(input),
+          status: "completed" as const,
+          repairReport: {
+            dryRun: false,
+            results: [
+              {
+                category: "uncleanedNativeResiduals" as const,
+                targetId: "shared-exec",
+                action: "清理原生会话残余",
+                status: "skipped" as const,
+                error: "原生会话仍被其他活跃会话共享，跳过删除",
+                ref: REF_A,
+                state: "pending" as const,
+                reason: "provider_shared",
+              },
+            ],
+          },
+        },
+      };
+    }
+    return delegate(input);
+  });
+  const renderer = await renderScreen();
+  await runAudit(renderer);
+  harness.toastShow.mockClear();
+  await pressTestID(renderer, "audit-repair-uncleanedNativeResiduals");
+  await pressTestID(renderer, "hard-delete-confirm");
+
+  expect(harness.toastShow).toHaveBeenCalledWith("1 项已跳过，未执行不可逆操作，请查看原因", { variant: "info" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", { variant: "success" });
+  expect(harness.toastShow).not.toHaveBeenCalledWith("修复完成", { variant: "info" });
+  const summary = renderer.root.findByProps({ testID: "repair-results-summary" });
+  expect(summary.props.label).toBe("执行结果（共 1 项）");
+  expect(summary.props.hint).toBe("已修复 0 · 计划 0 · 跳过 1 · 失败 0");
+  const resultRow = renderer.root.findByProps({ testID: "repair-result-0" });
+  expect(resultRow.props.label).toContain("跳过");
+  expect(resultRow.props.error).toContain("原生会话仍被其他活跃会话共享，跳过删除");
+  await act(async () => renderer.unmount());
+});
+
 test("Fix-ASC-Polish §3: 修复取消后的自动重扫静默，不覆盖修复已取消 toast", async () => {
   const renderer = await renderScreen();
   await pressButton(renderer, "运行一致性体检");

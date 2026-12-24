@@ -604,7 +604,7 @@ describe("232-B consistency audit reads only the committed v2 ledger", () => {
     });
   });
 
-  it("layer 2 also withholds execution: confirming a ref whose native session is now shared never reaches the engine", async () => {
+  it("layer 2 also withholds execution: confirming a ref whose native session is now shared never reaches the engine, but yields an audited skipped row and advances progress", async () => {
     await withLedger("layer2-exec", async (ledger) => {
       const ref = await enqueue(ledger, "shared-exec", { nativeSessionId: "native-shared-exec" });
       const { adapter } = presentFor();
@@ -613,14 +613,43 @@ describe("232-B consistency audit reads only the committed v2 ledger", () => {
         liveRecord("live-owner", { persistence: { provider: "dsh", sessionId: "native-shared-exec" } }),
       ]);
       const appendAudit = vi.fn(async (_entry: unknown) => {});
+      const progress: Array<{ phase?: string; processed?: number; skipped?: number; succeeded?: number; failed?: number; total?: number | null }> = [];
       const report = await runConsistencyRepair(
         { categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["shared-exec"], confirmResidualRefs: [ref] },
-        auditDeps(ledger, engine, gateway, { appendAudit }),
+        auditDeps(ledger, engine, gateway, { appendAudit, onProgress: (update) => progress.push({ ...update }) }),
       );
-      expect(report.results).toEqual([]);
+      // Suggest-1: a protected confirmed target is never silently swallowed.
+      // The engine is not called, but the row is explicitly skipped + audited
+      // and counts toward processed/skipped progress so the UI cannot report
+      // "repair complete" as if the deletion had succeeded.
+      expect(report.results).toHaveLength(1);
+      expect(report.results[0]).toMatchObject({
+        category: "uncleanedNativeResiduals",
+        targetId: "shared-exec",
+        status: "skipped",
+        error: "原生会话仍被其他活跃会话共享，跳过删除",
+        ref,
+        state: "pending",
+        reason: "provider_shared",
+      });
       expect(adapter.inspect).not.toHaveBeenCalled();
       expect(adapter.purge).not.toHaveBeenCalled();
-      expect(appendAudit).not.toHaveBeenCalled();
+      expect(appendAudit).toHaveBeenCalledTimes(1);
+      expect(appendAudit).toHaveBeenCalledWith(expect.objectContaining({
+        source: "consistency_repair",
+        category: "uncleanedNativeResiduals",
+        targetId: "shared-exec",
+        provider: "dsh",
+        nativeSessionId: "native-shared-exec",
+        status: "skipped",
+        error: "原生会话仍被其他活跃会话共享，跳过删除",
+        recordId: ref.recordId,
+        generation: ref.generation,
+        verdict: "skipped",
+      }));
+      expect(progress.find((update) => update.phase === "running")).toMatchObject({ total: 1, processed: 0 });
+      const lastProgress = progress.filter((update) => update.processed !== undefined).at(-1);
+      expect(lastProgress).toMatchObject({ processed: 1, skipped: 1, succeeded: 0, failed: 0 });
       expect(ledger.committed().records).toMatchObject([{ recordId: ref.recordId, state: "pending", activeAttemptId: null }]);
     });
   });

@@ -513,9 +513,29 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
         },
       );
       // The opted-in snapshot sees the projectless sharer, so layer 2 withholds
-      // the residual before it ever becomes a target; the ledger stays intact.
-      expect(report.results).toEqual([]);
+      // the residual before it ever reaches the engine; the ledger stays intact.
+      // R86 suggestion-1: the withheld confirmed target is reported explicitly
+      // as an audited skipped row, never silently dropped.
+      expect(report.results).toHaveLength(1);
+      expect(report.results[0]).toMatchObject({
+        category: "uncleanedNativeResiduals",
+        targetId: "gone-agent",
+        status: "skipped",
+        ref,
+        state: "pending",
+        reason: "provider_shared",
+      });
       expect(cleanupResidual).not.toHaveBeenCalled();
+      expect(appendAudit).toHaveBeenCalledWith(expect.objectContaining({
+        category: "uncleanedNativeResiduals",
+        targetId: "gone-agent",
+        provider: "antigravity",
+        nativeSessionId: "shared-native",
+        status: "skipped",
+        recordId: ref.recordId,
+        generation: ref.generation,
+        verdict: "skipped",
+      }));
       expect(ledger.committed().records).toMatchObject([{ recordId: ref.recordId, state: "pending" }]);
     } finally {
       await rm(dir, { recursive: true, force: true });

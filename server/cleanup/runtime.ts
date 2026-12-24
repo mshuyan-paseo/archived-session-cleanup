@@ -14,7 +14,9 @@ import { getAdapter as registryGetAdapter, getLifecycleAdapter, resolveProviderF
 import {
   deleteBrainOrphanBatch,
   deleteJetboxTmpOrphan,
+  probeAntigravityZeroStepConversation,
   resolveAntigravityRoot,
+  type AntigravityZeroStepProbe,
 } from "../adapters/antigravity";
 import type { AdapterDependencies, LifecycleAdapter } from "../adapters/types";
 import { appendDeletionAuditEntry, type DeletionAuditEntry, type DeletionAuditStatus } from "../audit/audit-log";
@@ -29,6 +31,7 @@ import type {
   AuditEntry,
   GuardOutcome,
   NativeIdentity,
+  NativeInspection,
   ProviderLifecycleAdapter,
   ResidualRecord,
   ResidueView,
@@ -268,7 +271,11 @@ export type { ResidueView };
 
 /** Minimal observer surface the runtime needs (session-observer implements it). */
 export interface SessionEngineObserver {
-  isStillAllowed(target: { origin: "residual"; record: { agentId: string } } | { origin: "archived"; record: { id: string } }): boolean;
+  isStillAllowed(
+    target:
+      | { origin: "residual"; record: { agentId: string; provider?: string; nativeSessionId?: string } }
+      | { origin: "archived"; record: { id: string; provider?: string; nativeSessionId?: string } },
+  ): boolean;
   isNativeSessionShared(provider: string, nativeSessionId: string, excludeAgentId: string): boolean;
   markOwnDeletion(agentId: string): void;
   clearOwnDeletion(agentId: string): void;
@@ -352,7 +359,34 @@ export function createSessionEngine(options: SessionEngineOptions): RecordEngine
           "",
         );
       }
-      return observer.isStillAllowed(target);
+      if (target.origin === "residual") {
+        if (!observer.isStillAllowed(target)) return false;
+        // R86 blocking-1 defense in depth: the synchronous gate must reject a
+        // different live agent that acquired this native session during the
+        // beginAttempts prewrite await. NO purge is issued on false.
+        return !observer.isNativeSessionShared(
+          target.record.provider,
+          target.record.nativeSessionId,
+          target.record.agentId,
+        );
+      }
+      // Archived targets: owner must still be known archived AND no other live
+      // record may share its native session. Passing provider/nativeSessionId
+      // to observer.isStillAllowed lets the observer apply the same check.
+      const nativeSessionId = extractNativeSessionId(target.record) ?? "";
+      const stillArchived = observer.isStillAllowed({
+        origin: "archived",
+        record: {
+          id: target.record.id,
+          provider: target.record.provider,
+          nativeSessionId,
+        },
+      });
+      if (!stillArchived) return false;
+      return (
+        nativeSessionId === "" ||
+        !observer.isNativeSessionShared(target.record.provider, nativeSessionId, target.record.id)
+      );
     };
   }
   if (options.deletePaseoAgent) {
@@ -376,11 +410,18 @@ export function createSessionEngine(options: SessionEngineOptions): RecordEngine
 const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Real executor for derived ephemeral orphans (manual-only Antigravity
- * brain/jetbox shells and DSH header-only session shells). Every purge still
- * runs inside RecordEngine.cleanupEphemeral's commitGate and is followed by a
- * fresh read-only inspect; this object only wraps the provider-specific
- * read/delete primitives.
+ * Real executor for derived ephemeral orphans:
+ *  - Antigravity `zero_step_conversation`: the formal lifecycle adapter's
+ *    read-only inspect / official `agy conversations clean --yes <id>` purge,
+ *    additionally gated by a live zero-step signature probe so a normal
+ *    multi-step conversation is never deleted;
+ *  - Antigravity `brain_orphan` / `jetbox_tmp_orphan`: dedicated guarded
+ *    exports (never the official conversation CLI, which cannot clean
+ *    row-less shells);
+ *  - DSH `header_only_session`: the formal DSH lifecycle adapter.
+ * Every purge still runs inside RecordEngine.cleanupEphemeral's commitGate and
+ * is followed by a fresh read-only inspect; this object only wraps the
+ * provider-specific read/delete primitives.
  */
 export function createEphemeralExecutor(adapterDependencies: AdapterDependencies = {}): EphemeralExecutor {
   return {
@@ -404,6 +445,61 @@ export function createEphemeralExecutor(adapterDependencies: AdapterDependencies
           });
         } catch (error) {
           return { verdict: "unknown", terminal: true, reason: redactAbsolutePaths(`无法解析 Antigravity 根目录: ${String(error)}`) } as const;
+        }
+        if (target.reason === "zero_step_conversation") {
+          const lifecycle = getLifecycleAdapter("antigravity", adapterDependencies);
+          if (!lifecycle) {
+            return {
+              verdict: "unknown",
+              terminal: true,
+              reason: "Provider 'antigravity' 缺少官方生命周期适配器，无法核实 zero-step 空壳",
+            } as const;
+          }
+          const nativeTarget = { provider: "antigravity", nativeSessionId: id, cwd: "" };
+          let inspection: NativeInspection;
+          try {
+            inspection = await lifecycle.inspect(nativeTarget);
+          } catch (error) {
+            return {
+              verdict: "unknown",
+              terminal: false,
+              reason: redactAbsolutePaths(`Antigravity zero-step 只读核实异常，可重试: ${String(error)}`),
+            } as const;
+          }
+          // clean / unknown verdicts come straight from the formal lifecycle.
+          if (inspection.verdict !== "present") return inspection;
+          let probe: AntigravityZeroStepProbe;
+          try {
+            probe = await probeAntigravityZeroStepConversation(id, adapterDependencies);
+          } catch (error) {
+            return {
+              verdict: "unknown",
+              terminal: false,
+              reason: redactAbsolutePaths(`Antigravity zero-step 签名复核异常，可重试: ${String(error)}`),
+            } as const;
+          }
+          if (probe.state === "zero_step") return inspection;
+          const location = {
+            category: "antigravity.zero_step_conversation",
+            location: "conversation_summaries.db (conversation_id, step_count)",
+          };
+          if (probe.state === "unknown") {
+            return {
+              verdict: "unknown",
+              terminal: probe.terminal,
+              reason: probe.reason,
+              locations: [location],
+            } as const;
+          }
+          return {
+            verdict: "unknown",
+            terminal: true,
+            reason:
+              probe.state === "not_zero_step"
+                ? "zero-step 签名已变化：会话已有正常步骤，拒绝按空壳清理"
+                : "zero-step 摘要行不存在，拒绝按空壳清理",
+            locations: [location],
+          } as const;
         }
         if (target.reason === "brain_orphan") {
           const dir = path.join(root, "brain", id);
@@ -442,6 +538,46 @@ export function createEphemeralExecutor(adapterDependencies: AdapterDependencies
     async purge(target: EphemeralCleanupTarget) {
       if (target.provider === "antigravity") {
         const id = target.nativeSessionId;
+        if (target.reason === "zero_step_conversation") {
+          // R86 blocking-2: reuse the formal Antigravity lifecycle adapter. Its
+          // purge runs ONLY the official `agy conversations clean --yes <id>`
+          // CLI (through the production-bound runCommand/launchResolver); the
+          // engine owns commitGate and the fresh post-purge inspect.
+          const lifecycle = getLifecycleAdapter("antigravity", adapterDependencies);
+          if (!lifecycle) {
+            return { refused: { reason: "Provider 'antigravity' 缺少官方生命周期适配器，拒绝 zero-step 清理" } };
+          }
+          const nativeTarget = { provider: "antigravity", nativeSessionId: id, cwd: "" };
+          let current;
+          try {
+            current = await lifecycle.inspect(nativeTarget);
+          } catch (error) {
+            return { refused: { reason: redactAbsolutePaths(`Antigravity zero-step 清理前只读复核异常: ${String(error)}`) } };
+          }
+          if (current.verdict === "clean") return {};
+          if (current.verdict === "unknown") return { refused: { reason: current.reason } };
+          let probe: AntigravityZeroStepProbe;
+          try {
+            probe = await probeAntigravityZeroStepConversation(id, adapterDependencies);
+          } catch (error) {
+            return { refused: { reason: redactAbsolutePaths(`Antigravity zero-step 签名复核异常: ${String(error)}`) } };
+          }
+          if (probe.state !== "zero_step") {
+            return {
+              refused: {
+                reason:
+                  probe.state === "unknown"
+                    ? probe.reason
+                    : probe.state === "not_zero_step"
+                      ? "zero-step 签名已变化：会话已有正常步骤，拒绝调用官方 CLI 清理"
+                      : "zero-step 摘要行不存在，拒绝调用官方 CLI 清理",
+              },
+            };
+          }
+          // The real adapter validates the UUID + sandbox root, retries lock
+          // failures with backoff and never treats CLI text as a verdict.
+          return lifecycle.purge(nativeTarget);
+        }
         if (target.reason === "brain_orphan") {
           const results: Array<{ id: string; status: "deleted" | "missing" | "failed"; error: string | null }> = [];
           await deleteBrainOrphanBatch([id], adapterDependencies, {

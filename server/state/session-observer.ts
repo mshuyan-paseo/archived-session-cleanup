@@ -74,8 +74,14 @@ export interface SessionObserverDependencies {
 
 /** Cleanup target shapes the observer's memory can judge synchronously. */
 export type ObserverCleanupTarget =
-  | { origin: "residual"; record: { agentId: string } }
-  | { origin: "archived"; record: { id: string } };
+  | {
+      origin: "residual";
+      record: { agentId: string; provider?: string; nativeSessionId?: string };
+    }
+  | {
+      origin: "archived";
+      record: { id: string; provider?: string; nativeSessionId?: string };
+    };
 
 export interface SessionObserver {
   /** Full live snapshot; upserts records and prunes absent index entries (memory only). */
@@ -107,9 +113,13 @@ export interface SessionObserver {
   isNativeSessionShared(provider: string, nativeSessionId: string, excludeAgentId: string): boolean;
   /**
    * Synchronous memory-state check for commitGate (r3-6):
-   *  - residual target: allowed only while its owner agentId is absent (not resurrected/rerun);
-   *  - archived target: allowed only while the index still knows it as archived
-   *    (not unarchived/restored/removed).
+   *  - residual target: allowed only while its owner agentId is absent (not
+   *    resurrected/rerun) AND no OTHER live record in observer memory shares
+   *    the same native session (family-scoped canonical id comparison);
+   *  - archived target: allowed only while the index still knows it as
+   *    archived (not unarchived/restored/removed) AND no other live record
+   *    shares its native session. The caller may supply provider/nativeSessionId
+   *    on the target record; when supplied this synchronous check includes them.
    */
   isStillAllowed(target: ObserverCleanupTarget): boolean;
   get(agentId: string): ObservedAgentEntry | undefined;
@@ -342,11 +352,24 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     if (target.origin === "residual") {
       // Residual premise: the Paseo record is gone. Any live record with this
       // agent id means the session was restored / resumed / rerun.
-      return entry === undefined;
+      if (entry !== undefined) return false;
+      const { provider, nativeSessionId } = target.record;
+      if (provider && nativeSessionId) {
+        // R86 blocking-1: a DIFFERENT live agent may acquire the same native
+        // session while the purging intent is being persisted. Owner absence
+        // alone is not sufficient; sharing must be re-checked synchronously.
+        return !isNativeSessionShared(provider, nativeSessionId, agentId);
+      }
+      return true;
     }
     // Archived cleanup: the record must still be known as archived. Unarchived
     // (archivedAt null) or vanished from the live observation refuses the run.
-    return entry !== undefined && entry.archivedAt !== null;
+    if (entry === undefined || entry.archivedAt === null) return false;
+    const { provider, nativeSessionId } = target.record;
+    if (provider && nativeSessionId) {
+      return !isNativeSessionShared(provider, nativeSessionId, agentId);
+    }
+    return true;
   }
 
   async function handleDeletion(agentId: string): Promise<void> {

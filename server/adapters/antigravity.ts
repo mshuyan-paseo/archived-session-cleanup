@@ -170,9 +170,11 @@ export const ANTIGRAVITY_PROVIDER_IDS = ["antigravity"] as const;
 // Three retries after the initial attempt -> at most four CLI invocations.
 const LOCK_RETRY_DELAYS_MS = [100, 300, 900];
 
-/** Fix-ASC-Speedup §1: max ids per `agy conversations clean --yes <id...>` call. */
-
-/** Fix-ASC-Speedup §2: bounded concurrency for independent brain orphan deletes. */
+/**
+ * Bounded concurrency for the exported multi-id brain orphan batch helper.
+ * R86: the production engine currently calls that helper with one id per guarded
+ * target, so this concurrency applies only to direct multi-id callers.
+ */
 export const BRAIN_DELETE_CONCURRENCY = 4;
 
 export interface AntigravityRootOptions {
@@ -447,6 +449,90 @@ export const antigravityAdapter: LifecycleAdapter = {
 };
 
 /**
+ * R86 blocking-2: read-only zero-step signature probe for the derived
+ * `zero_step_conversation` ephemeral target. The formal lifecycle inspect/purge
+ * treats any existing summary row + conversation files as present and invokes
+ * the official `agy conversations clean --yes <uuid>` CLI; this helper enforces
+ * the extra ephemeral boundary that the row is STILL a zero-step conversation.
+ * A missing row, a non-zero step_count, an unreadable/corrupt store or a busy
+ * lock is never treated as permission to delete a normal multi-step session.
+ */
+export type AntigravityZeroStepProbe =
+  | { state: "zero_step" }
+  | { state: "not_zero_step" }
+  | { state: "absent" }
+  | { state: "unknown"; terminal: boolean; reason: string };
+
+export async function probeAntigravityZeroStepConversation(
+  uuidInput: unknown,
+  dependencies: AdapterDependencies = {},
+): Promise<AntigravityZeroStepProbe> {
+  if (!isValidUuid(uuidInput)) {
+    return { state: "unknown", terminal: true, reason: "Antigravity zero-step 空壳 ID 非法" };
+  }
+  const uuid = uuidInput;
+  let root: string;
+  try {
+    root = resolveAntigravityRoot({
+      home: dependencies.home,
+      env: dependencies.env,
+      platform: dependencies.platform,
+    });
+  } catch (error) {
+    return {
+      state: "unknown",
+      terminal: true,
+      reason: redactAbsolutePaths(`无法解析 Antigravity 根目录: ${errorMessage(error, "unknown error")}`),
+    };
+  }
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    return {
+      state: "unknown",
+      terminal: true,
+      reason: isAbsentError(error)
+        ? "Antigravity 数据根目录不存在，无法核实 zero-step 签名"
+        : redactAbsolutePaths(`Antigravity 数据根不可读: ${errorMessage(error, "unknown error")}`),
+    };
+  }
+  if (!rootInfo.isDirectory()) {
+    return { state: "unknown", terminal: true, reason: "Antigravity 数据根路径不是常规目录，无法核实 zero-step 签名" };
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = await openReadOnlySqlite(path.join(root, "conversation_summaries.db"));
+    const row = db
+      .prepare("SELECT step_count FROM conversation_summaries WHERE conversation_id = ?")
+      .get(uuid) as { step_count?: unknown } | undefined;
+    if (!row) return { state: "absent" };
+    return typeof row.step_count === "number" && row.step_count === 0
+      ? { state: "zero_step" }
+      : { state: "not_zero_step" };
+  } catch (error) {
+    if (isBusySqliteError(error)) {
+      return {
+        state: "unknown",
+        terminal: false,
+        reason: redactAbsolutePaths(`Antigravity zero-step 摘要库暂被占用（可重试）: ${errorMessage(error, "unknown error")}`),
+      };
+    }
+    return {
+      state: "unknown",
+      terminal: true,
+      reason: redactAbsolutePaths(`Antigravity zero-step 摘要签名无法只读核实: ${errorMessage(error, "unknown error")}`),
+    };
+  } finally {
+    try {
+      db?.close();
+    } catch {
+      // best-effort close; the probe never changes disk state
+    }
+  }
+}
+
+/**
  * CL-F4: guarded manual repair of a brain orphan. Re-verifies the FULL scan
  * signature at delete time (regular non-symlink UUID directory, realpath
  * inside brain/, no summary row, no conversations/<id>.db|.pb, recursively
@@ -645,6 +731,12 @@ export interface BrainBatchItemResult {
  * summary-row reopen is shared. Every settled item is reported immediately via
  * `onResult` (the caller writes its audit line + progress); the signal is
  * checked before dispatching each next item, already-dispatched items finish.
+ *
+ * R86 production note: the cleanup engine invokes this export as
+ * `deleteBrainOrphanBatch([id], deps, hooks)` once per guarded ephemeral target.
+ * The shared-SQLite/concurrency optimization therefore benefits direct
+ * multi-id callers only; production currently performs one summary verification
+ * per target and does not coalesce provider CLI invocations across targets.
  */
 export async function deleteBrainOrphanBatch(
   ids: readonly string[],

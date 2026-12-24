@@ -266,4 +266,125 @@ describe("232-B v2 residual ledger migration", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("R86 runtime ledger redaction: enqueue lastError, recordFailure lastError and markNeedsAttention reason/residue location are sanitized in memory and on disk", async () => {
+    const dir = await tempDir("r86-redaction");
+    try {
+      const filePath = path.join(dir, "residual-ledger.v2.json");
+      const ledger = createResidualLedger({ filePath, now: NOW, logger: quiet });
+      await ledger.load();
+      const enqueued = await ledger.transact({
+        type: "enqueue",
+        item: {
+          agentId: "r86-enqueued",
+          provider: "dsh",
+          nativeSessionId: "native-r86-enqueued",
+          cwd: "C:\\fixture",
+          detectedAt: NOW().toISOString(),
+          lastError: "upload failed token=sk-r86-enqueue-secret mail r86.enqueue@example.com",
+        },
+      });
+      const failing = await ledger.transact({
+        type: "enqueue",
+        item: {
+          agentId: "r86-failure",
+          provider: "dsh",
+          nativeSessionId: "native-r86-failure",
+          cwd: "C:\\fixture",
+          detectedAt: NOW().toISOString(),
+          lastError: null,
+        },
+      });
+      const failureRef = { recordId: failing.recordId!, generation: failing.generation! };
+      await expect(
+        ledger.transact({
+          type: "recordFailure",
+          ref: failureRef,
+          lastError: "retry failed api_key=r86-api-key-secret PGPASSWORD=r86-pg-secret",
+        }),
+      ).resolves.toMatchObject({ applied: true });
+      const attention = await ledger.transact({
+        type: "enqueue",
+        item: {
+          agentId: "r86-attention",
+          provider: "dsh",
+          nativeSessionId: "native-r86-attention",
+          cwd: "C:\\fixture",
+          detectedAt: NOW().toISOString(),
+          lastError: null,
+        },
+      });
+      const attentionRef = { recordId: attention.recordId!, generation: attention.generation! };
+      await expect(
+        ledger.transact({
+          type: "markNeedsAttention",
+          ref: attentionRef,
+          reason: "auth failed Bearer r86-bearer-reason-secret for owner r86.reason@example.com at C:\\Users\\r86reason\\profile",
+          residues: [
+            {
+              category: "r86.redaction",
+              location: "C:\\Users\\r86residue\\private\\session.db?token=r86-loc-secret",
+            },
+          ],
+        }),
+      ).resolves.toMatchObject({ applied: true });
+
+      const sanitizedFailure = "retry failed api_key=<REDACTED> PGPASSWORD=<REDACTED>";
+      const sanitizedReason = "auth failed Bearer <REDACTED> for owner <EMAIL> at 〔路径已脱敏〕";
+      const sanitizedLocation = "〔路径已脱敏〕?token=<REDACTED>";
+      const records = ledger.committed().records;
+      const byAgent = (agentId: string) => records.find((record) => record.agentId === agentId)!;
+      expect(byAgent("r86-enqueued")).toMatchObject({
+        recordId: enqueued.recordId,
+        state: "pending",
+        lastError: "upload failed token=<REDACTED> mail <EMAIL>",
+      });
+      expect(byAgent("r86-failure")).toMatchObject({
+        recordId: failureRef.recordId,
+        state: "pending",
+        activeAttemptId: null,
+        lastError: sanitizedFailure,
+      });
+      expect(byAgent("r86-attention")).toMatchObject({
+        recordId: attentionRef.recordId,
+        state: "needs_attention",
+        activeAttemptId: null,
+        reason: sanitizedReason,
+        residueLocations: [{ category: "r86.redaction", location: sanitizedLocation }],
+        lastError: null,
+      });
+      const raw = await readFile(filePath, "utf8");
+      const secrets = [
+        "sk-r86-enqueue-secret",
+        "r86.enqueue@example.com",
+        "r86-api-key-secret",
+        "r86-pg-secret",
+        "r86-bearer-reason-secret",
+        "r86.reason@example.com",
+        "r86reason",
+        "r86residue",
+        "r86-loc-secret",
+      ];
+      for (const secret of secrets) expect(raw).not.toContain(secret);
+      expect(raw).toContain("token=<REDACTED>");
+      expect(raw).toContain("<EMAIL>");
+      expect(raw).toContain("〔路径已脱敏〕");
+      const onDisk = JSON.parse(raw) as { records: Array<Record<string, unknown>> };
+      const diskByAgent = (agentId: string) => onDisk.records.find((record) => record.agentId === agentId)!;
+      expect(diskByAgent("r86-enqueued").lastError).toBe("upload failed token=<REDACTED> mail <EMAIL>");
+      expect(diskByAgent("r86-failure")).toMatchObject({ state: "pending", activeAttemptId: null, lastError: sanitizedFailure });
+      expect(diskByAgent("r86-attention")).toMatchObject({
+        state: "needs_attention",
+        activeAttemptId: null,
+        reason: sanitizedReason,
+        residueLocations: [{ category: "r86.redaction", location: sanitizedLocation }],
+      });
+      // A fresh process reading the same file sees only the sanitized values.
+      const reopened = createResidualLedger({ filePath, now: NOW, logger: quiet });
+      await reopened.load();
+      expect(reopened.committed().records).toEqual(records);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

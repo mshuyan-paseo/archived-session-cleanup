@@ -686,6 +686,12 @@ export function ArchivedCleanupScreen({
       const staleRows = presentedRows.filter((row) => row.view.stale);
       const attentionRows = presentedRows.filter((row) => row.view.tone === "attention");
       const noticeRows = presentedRows.filter((row) => row.view.notice !== null);
+      // R86 suggestion-1: a confirmed target withheld by layer 2 (or otherwise
+      // skipped by the engine) is now an explicit skipped result row. Never let
+      // an all-skipped outcome fall through to the green "修复完成" toast.
+      const skippedRows = presentedRows.filter(
+        (row) => row.view.bucket === "skipped" && !row.view.stale && row.view.tone !== "attention",
+      );
       if (snapshot.status === "failed") {
         toast.error(snapshot.error ?? "修复失败");
       } else if (snapshot.status === "cancelled") {
@@ -711,6 +717,19 @@ export function ArchivedCleanupScreen({
               : `已处理 ${rows.length - staleRows.length} 项，${staleRows.length} 项确认已失效，请刷新后重新预览确认`,
             { variant: "info" },
           );
+        } else if (skippedRows.length > 0) {
+          const parts: string[] = [];
+          if (attentionRows.length > 0) parts.push(`${attentionRows.length} 项需处理`);
+          if (noticeRows.length > 0) parts.push(`${noticeRows.length} 项仍有附属数据`);
+          {
+            const repairedCount = presentedRows.filter((row) => row.view.bucket === "repaired").length;
+            parts.push(
+              repairedCount > 0
+                ? `已修复 ${repairedCount} 项，跳过 ${skippedRows.length} 项未执行，请查看原因`
+                : `${skippedRows.length} 项已跳过，未执行不可逆操作，请查看原因`,
+            );
+          }
+          toast.show(parts.join("，"), { variant: "info" });
         } else if (attentionRows.length > 0 && noticeRows.length > 0) {
           toast.show(`${attentionRows.length} 项需处理，${noticeRows.length} 项仍有附属数据`, { variant: "info" });
         } else if (attentionRows.length > 0) {

@@ -51,7 +51,12 @@ export const DEFAULT_CLEANUP_BUDGET_MS = 20_000;
 /** Bounded concurrency for independent file-based / no-persistence targets. */
 export const CLEANUP_CONCURRENCY = 4;
 
-/** Legacy Antigravity slice size kept for the engine batch entry (25 ids). */
+/**
+ * Antigravity request grouping size for the synchronous scheduler (25 ids).
+ * The engine's cleanupArchivedBatch only walks the slice; every target still
+ * runs its own inspect → guards → commitGate → purge → fresh inspect with its
+ * own official CLI invocation. R86: there is no coalesced CLI batch anymore.
+ */
 const ANTIGRAVITY_BATCH_SIZE = 25;
 
 export interface CleanupBatchOutcome {

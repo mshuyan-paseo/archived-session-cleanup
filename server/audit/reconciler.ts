@@ -59,7 +59,7 @@ import type { SafeArchiveOutcome } from "../safety/archive-guard";
 import { createCancellationGate } from "../cancellation-gate";
 import type { ResidualLedger } from "../cleanup/ledger";
 import type { RecordEngine } from "../cleanup/record-engine";
-import type { ArchivedRecord, RecordReceipt as EngineRecordReceipt } from "../cleanup/types";
+import type { ArchivedRecord, RecordReceipt as EngineRecordReceipt, ResidualRecord } from "../cleanup/types";
 import { resolvePaseoHome } from "../storage";
 import { appendDeletionAuditEntry, type DeletionAuditEntry } from "./audit-log";
 import { sanitizeDisplayError, sanitizeDisplayText, sanitizeErrorForLog } from "../../shared/sanitize";
@@ -799,7 +799,7 @@ export async function runConsistencyRepair(
         for (const ref of confirmedRefs) {
           if (signal?.aborted) break;
           const gate = hardDeleteGate();
-          let snapshotRecord: { agentId: string; provider: string; nativeSessionId: string } | undefined;
+          let snapshotRecord: ResidualRecord | undefined;
           try {
             snapshotRecord = dependencies.ledger
               .committed()
@@ -814,18 +814,48 @@ export async function runConsistencyRepair(
           // withheld before any engine call — the confirmation ref cannot
           // override the live sharing/resurrection protection. The engine's
           // real-time guard remains defense in depth behind this pre-filter.
-          if (
-            snapshotRecord &&
-            snapshot.agentsAvailable &&
-            (snapshot.agents.some((agent) => agent.id === snapshotRecord!.agentId) ||
+          if (snapshotRecord && snapshot.agentsAvailable) {
+            const ownerLive = snapshot.agents.some((agent) => agent.id === snapshotRecord!.agentId);
+            const sharedLive =
+              !ownerLive &&
               isNativeSessionSharedWithLiveAgents(
                 snapshotRecord.provider,
                 snapshotRecord.nativeSessionId,
                 snapshotRecord.agentId,
                 snapshot.agents,
-              ))
-          ) {
-            continue;
+              );
+            if (ownerLive || sharedLive) {
+              // R86 suggestion-1: never silently drop a confirmed target that
+              // layer 2 protects. Keep the ledger untouched and call no engine
+              // method, but emit an explicit skipped result + audit line and
+              // advance processed/skipped progress so the UI cannot report a
+              // successful "repair complete" for work that never ran.
+              const reason = ownerLive ? "resurrected" : "provider_shared";
+              const message = ownerLive
+                ? "所属会话已恢复活跃，跳过删除"
+                : "原生会话仍被其他活跃会话共享，跳过删除";
+              pushWithProgress(
+                category,
+                snapshotRecord.agentId,
+                action,
+                "skipped",
+                message,
+                { ref, state: snapshotRecord.state, reason },
+                ref.recordId,
+              );
+              await audit({
+                category,
+                targetId: snapshotRecord.agentId,
+                provider: snapshotRecord.provider,
+                nativeSessionId: snapshotRecord.nativeSessionId,
+                status: "skipped",
+                error: message,
+                recordId: ref.recordId,
+                generation: ref.generation,
+                verdict: "skipped",
+              });
+              continue;
+            }
           }
           const fallbackTargetId = snapshotRecord?.agentId ?? ref.recordId;
           if (gate) {
