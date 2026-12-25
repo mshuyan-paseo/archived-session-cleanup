@@ -1,7 +1,7 @@
 /**
  * 232-B: reversible archive-repair orchestration kept by the rewritten
  * reconciler (fail-closed archive guard outcomes, audit rows, cross-host
- * classification, archive batch/time budgets, cooperative abort). Residual and
+ * classification, cooperative abort). Residual and
  * ephemeral deletion coverage lives in server/cleanup/service-reconciler-232.test.ts.
  */
 import { describe, expect, it, vi } from "vitest";
@@ -9,7 +9,6 @@ import { describe, expect, it, vi } from "vitest";
 import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
 import type { DeletionAuditEntry } from "./audit-log";
 import {
-  ARCHIVE_REPAIR_BATCH_LIMIT,
   HARD_DELETE_CONFIRM_ERROR,
   runConsistencyAudit,
   runConsistencyRepair,
@@ -171,44 +170,25 @@ describe("232-B reconciler: reversible archive repairs preserved", () => {
     expect(audit.mock.calls[0]![0]).toMatchObject({ category: "crossHostOrphanChildren", targetId: "child-ok", status: "repaired" });
   });
 
-  it("archive batch limit and time budget gate only new attempts; first attempt is never starved and dry-run is not truncated; abort starts nothing", async () => {
-    expect(ARCHIVE_REPAIR_BATCH_LIMIT).toBe(50);
-    const many = Array.from({ length: ARCHIVE_REPAIR_BATCH_LIMIT + 5 }, (_, i) => agent(`a-${i}`));
+  it("240-J-r2: background archive repair has no sync batch/time truncation; dry-run previews everything and abort before start launches nothing", async () => {
+    // 55 > the removed sync ARCHIVE_REPAIR_BATCH_LIMIT (50): the background
+    // path must attempt every eligible orphan instead of returning skipped rows.
+    const many = Array.from({ length: 55 }, (_, i) => agent(`a-${i}`));
     const statuses = { "ws-1": "archived" as const };
     const preview = await runConsistencyRepair(
       { categories: ["orphanWorkspaceAgents"], dryRun: true },
       deps(many, {}, statuses),
     );
-    expect(preview.results).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT + 5);
+    expect(preview.results).toHaveLength(55);
     expect(preview.results.every((r) => r.status === "planned")).toBe(true);
     const archiveAgent = vi.fn(async () => ({ status: "archived" as const }));
-    const limited = await runConsistencyRepair(
+    const executed = await runConsistencyRepair(
       { categories: ["orphanWorkspaceAgents"], dryRun: false },
       deps(many, { archiveAgent, appendAudit: async () => {} }, statuses),
     );
-    expect(archiveAgent).toHaveBeenCalledTimes(ARCHIVE_REPAIR_BATCH_LIMIT);
-    expect(limited.results.filter((r) => r.status === "repaired")).toHaveLength(ARCHIVE_REPAIR_BATCH_LIMIT);
-    expect(limited.results.filter((r) => r.status === "skipped")).toHaveLength(5);
-    expect(limited.results.filter((r) => r.status === "skipped").every((r) => String(r.error).includes("batch limit"))).toBe(true);
-
-    // Zero budget still performs the first archive attempt, then the finite
-    // budget stops starting further ones (clock advances on each audit/attempt).
-    const clock = { now: Date.now() };
-    const tick = () => new Date(clock.now);
-    const archiveWithClock = vi.fn(async () => {
-      clock.now += 25;
-      return { status: "archived" as const };
-    });
-    const budgeted = await runConsistencyRepair(
-      { categories: ["orphanWorkspaceAgents"], dryRun: false },
-      deps([agent("a1"), agent("a2"), agent("a3")], { archiveAgent: archiveWithClock, appendAudit: async () => {}, now: tick, repairBudgetMs: 20 }, statuses),
-    );
-    expect(archiveWithClock).toHaveBeenCalledTimes(1);
-    expect(budgeted.results.map((r) => [r.targetId, r.status])).toEqual([
-      ["a1", "repaired"],
-      ["a2", "skipped"],
-      ["a3", "skipped"],
-    ]);
+    expect(archiveAgent).toHaveBeenCalledTimes(55);
+    expect(executed.results.filter((r) => r.status === "repaired")).toHaveLength(55);
+    expect(executed.results.filter((r) => r.status === "skipped")).toEqual([]);
 
     // Abort before the run: no archive attempt and no rows.
     const aborted = new AbortController();
@@ -224,5 +204,27 @@ describe("232-B reconciler: reversible archive repairs preserved", () => {
     await expect(
       runConsistencyRepair({ categories: ["orphanWorkspaceAgents", "ephemeralOrphans"], dryRun: false }, deps([], {}, statuses)),
     ).rejects.toThrow(HARD_DELETE_CONFIRM_ERROR);
+  });
+
+  it("240-J-r2: cooperative abort between archive attempts stops starting new targets; the admitted archive still settles and is audited", async () => {
+    const controller = new AbortController();
+    const archiveAgent = vi.fn(async (id: string) => {
+      if (id === "a1") controller.abort();
+      return { status: "archived" as const };
+    });
+    const audit = vi.fn(async (_entry: unknown) => {});
+    const report = await runConsistencyRepair(
+      { categories: ["orphanWorkspaceAgents"], dryRun: false },
+      deps([agent("a1"), agent("a2"), agent("a3")], {
+        archiveAgent,
+        appendAudit: audit as never,
+        signal: controller.signal,
+      }, { "ws-1": "archived" }),
+    );
+    expect(archiveAgent).toHaveBeenCalledTimes(1);
+    expect(archiveAgent).toHaveBeenCalledWith("a1", expect.any(Array));
+    expect(report.results.map((r) => [r.targetId, r.status])).toEqual([["a1", "repaired"]]);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(audit.mock.calls[0]![0]).toMatchObject({ targetId: "a1", status: "repaired" });
   });
 });

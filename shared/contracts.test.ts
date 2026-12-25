@@ -5,13 +5,13 @@ import {
   auditCategorySchema,
   cancelOperationRpc,
   cleanupResultSchema,
-  consistencyRepairRpc,
+  consistencyAuditReportSchema,
+  consistencyRepairReportSchema,
   crossHostOrphanChildSchema,
   getOperationStatusRpc,
   isResidualRef,
   isManualOnlyOrphanReason,
   MANUAL_ONLY_ORPHAN_REASONS,
-  MAX_BATCH_SIZE,
   MAX_OPERATION_TARGETS,
   operationSnapshotSchema,
   recordReceiptSchema,
@@ -116,13 +116,16 @@ describe("cleanupResultSchema", () => {
   });
 });
 
-describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
-  const input = consistencyRepairRpc.input;
+describe("op.start repair input hard-delete gate (.superRefine): migrated from the retired synchronous repair RPC", () => {
+  // Every assertion below previously targeted consistencyRepairRpc.input; the
+  // background op.start repair schema is now the single transport gate.
+  const parseRepair = (value: Record<string, unknown>) =>
+    startOperationRpc.input.safeParse({ kind: "repair", ...value });
 
   test.each(["ephemeralOrphans", "uncleanedNativeResiduals"])(
     "rejects dryRun:false for %s without confirmTargetIds at parse time",
     (category) => {
-      const parsed = input.safeParse({ categories: [category], dryRun: false });
+      const parsed = parseRepair({ categories: [category], dryRun: false });
       expect(parsed.success).toBe(false);
     },
   );
@@ -130,13 +133,13 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   test.each(["ephemeralOrphans", "uncleanedNativeResiduals"])(
     "rejects dryRun:false for %s with an empty confirmTargetIds list",
     (category) => {
-      const parsed = input.safeParse({ categories: [category], dryRun: false, confirmTargetIds: [] });
+      const parsed = parseRepair({ categories: [category], dryRun: false, confirmTargetIds: [] });
       expect(parsed.success).toBe(false);
     },
   );
 
   test("rejects a mixed selection containing an irreversible category without confirmation", () => {
-    const parsed = input.safeParse({
+    const parsed = parseRepair({
       categories: ["orphanWorkspaceAgents", "ephemeralOrphans"],
       dryRun: false,
     });
@@ -144,7 +147,7 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   });
 
   test("accepts dry-run previews without confirmation", () => {
-    const parsed = input.safeParse({
+    const parsed = parseRepair({
       categories: ["ephemeralOrphans", "uncleanedNativeResiduals"],
       dryRun: true,
     });
@@ -152,18 +155,18 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   });
 
   test("accepts the reversible category without confirmation", () => {
-    const parsed = input.safeParse({ categories: ["orphanWorkspaceAgents"], dryRun: false });
+    const parsed = parseRepair({ categories: ["orphanWorkspaceAgents"], dryRun: false });
     expect(parsed.success).toBe(true);
   });
 
   test("accepts cross-host orphan archiving (reversible) without confirmation", () => {
-    const parsed = input.safeParse({ categories: ["crossHostOrphanChildren"], dryRun: false });
+    const parsed = parseRepair({ categories: ["crossHostOrphanChildren"], dryRun: false });
     expect(parsed.success).toBe(true);
   });
 
   test("accepts irreversible execution with a non-empty confirmation", () => {
     // 229-5: `ephemeralOrphans` (brain/jetbox shells) keeps the legacy confirmation.
-    const parsed = input.safeParse({
+    const parsed = parseRepair({
       categories: ["ephemeralOrphans"],
       dryRun: false,
       confirmTargetIds: ["agent-1"],
@@ -172,34 +175,22 @@ describe("consistencyRepairRpc input hard-delete gate (.superRefine)", () => {
   });
 
   test("defaults dryRun to true", () => {
-    const parsed = input.parse({ categories: ["orphanWorkspaceAgents"] });
-    expect(parsed.dryRun).toBe(true);
+    const parsed = parseRepair({ categories: ["orphanWorkspaceAgents"] });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.kind === "repair" && parsed.data.dryRun).toBe(true);
   });
 });
 
-describe("240-J: legacy synchronous cleanup RPC is retired", () => {
-  test("the legacy cleanupArchivedSessions RPC and the retired unarchive RPC are absent from the contract", () => {
+describe("240-J / 240-J-r2: legacy synchronous RPCs and batch helpers are retired", () => {
+  test("the legacy cleanup/audit/repair RPCs, unarchive RPC and batch helper constants are absent from the contract", () => {
     expect("cleanupArchivedSessions" in contracts).toBe(false);
     expect("unarchiveArchivedSessions" in contracts).toBe(false);
-  });
-});
-
-describe("single-batch cap (P2-C): synchronous repair RPC", () => {
-  const ids = (count: number): string[] =>
-    Array.from({ length: count }, (_, index) => `agent-${index}`);
-
-  test("MAX_BATCH_SIZE stays 200", () => {
-    expect(MAX_BATCH_SIZE).toBe(200);
-  });
-
-  test("repair confirmTargetIds accept exactly MAX_BATCH_SIZE ids and reject one more", () => {
-    const base = { categories: ["ephemeralOrphans" as const], dryRun: false };
-    expect(
-      consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ids(MAX_BATCH_SIZE) }).success,
-    ).toBe(true);
-    expect(
-      consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ids(MAX_BATCH_SIZE + 1) }).success,
-    ).toBe(false);
+    expect("consistencyAuditRpc" in contracts).toBe(false);
+    expect("consistencyRepairRpc" in contracts).toBe(false);
+    expect("MAX_BATCH_SIZE" in contracts).toBe(false);
+    // The result schemas/types stay available for the background snapshots.
+    expect(consistencyAuditReportSchema.safeParse({}).success).toBe(false);
+    expect(consistencyRepairReportSchema.safeParse({ dryRun: true, results: [] }).success).toBe(true);
   });
 });
 
@@ -505,11 +496,11 @@ describe("229-5 additive result fields keep old servers parsing", () => {
 
   test("repair preview rows carry ref/state while legacy rows keep parsing", () => {
     const legacy = { category: "uncleanedNativeResiduals" as const, targetId: "agent-1", action: "delete", status: "planned" as const, error: null };
-    expect(consistencyRepairRpc.output.parse({ dryRun: true, results: [legacy] }).results[0]).toEqual(legacy);
+    expect(consistencyRepairReportSchema.parse({ dryRun: true, results: [legacy] }).results[0]).toEqual(legacy);
     const addressed = { ...legacy, ref: REF_A, state: "pending" as const };
-    expect(consistencyRepairRpc.output.parse({ dryRun: true, results: [addressed] }).results[0]).toMatchObject({ ref: REF_A, state: "pending" });
+    expect(consistencyRepairReportSchema.parse({ dryRun: true, results: [addressed] }).results[0]).toMatchObject({ ref: REF_A, state: "pending" });
     const executed = { ...legacy, status: "repaired" as const, receipt: { ...RECEIPT_BASE, ref: REF_A } };
-    expect(consistencyRepairRpc.output.parse({ dryRun: false, results: [executed] }).results[0]?.receipt?.status).toBe("deleted");
+    expect(consistencyRepairReportSchema.parse({ dryRun: false, results: [executed] }).results[0]?.receipt?.status).toBe("deleted");
   });
 });
 
@@ -560,7 +551,7 @@ describe("229-5 recordReceiptSchema", () => {
 });
 
 describe("229-5 residual confirmation requires recordId + generation", () => {
-  const base = { categories: ["uncleanedNativeResiduals" as const], dryRun: false };
+  const base = { kind: "repair" as const, categories: ["uncleanedNativeResiduals" as const], dryRun: false };
 
   test.each([
     ["no refs at all", { ...base, confirmTargetIds: ["agent-1"] }],
@@ -575,29 +566,33 @@ describe("229-5 residual confirmation requires recordId + generation", () => {
     ],
     ["malformed ref (agentId instead of recordId)", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ agentId: "agent-1", generation: 1 }] }],
     ["zero generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ ...REF_A, generation: 0 }] }],
-  ])("consistencyRepairRpc rejects dryRun:false residuals with %s", (_label, candidate) => {
-    expect(consistencyRepairRpc.input.safeParse(candidate).success).toBe(false);
+    ["negative generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ ...REF_A, generation: -1 }] }],
+    ["fractional generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ ...REF_A, generation: 1.5 }] }],
+    ["string generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ ...REF_A, generation: "1" }] }],
+    ["missing generation", { ...base, confirmTargetIds: ["agent-1"], confirmResidualRefs: [{ recordId: REF_A.recordId }] }],
+  ])("op.start repair rejects dryRun:false residuals with %s", (_label, candidate) => {
+    expect(startOperationRpc.input.safeParse(candidate).success).toBe(false);
   });
 
-  test("consistencyRepairRpc accepts a residual confirmation carrying preview refs", () => {
-    const parsed = consistencyRepairRpc.input.safeParse({
+  test("op.start repair accepts a residual confirmation carrying preview refs", () => {
+    const parsed = startOperationRpc.input.safeParse({
       ...base,
       confirmTargetIds: ["agent-1", "agent-2"],
       confirmResidualRefs: [REF_A, REF_B],
     });
     expect(parsed.success).toBe(true);
-    expect(parsed.success && parsed.data.confirmResidualRefs).toEqual([REF_A, REF_B]);
+    expect(parsed.success && parsed.data.kind === "repair" && parsed.data.confirmResidualRefs).toEqual([REF_A, REF_B]);
   });
 
-  test("consistencyRepairRpc caps residual refs at MAX_BATCH_SIZE", () => {
+  test("op.start caps residual refs at MAX_OPERATION_TARGETS", () => {
     const refs = (count: number) => Array.from({ length: count }, (_, index) => ({ recordId: `r-${index}-x`, generation: index + 1 }));
-    expect(consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_BATCH_SIZE) }).success).toBe(true);
-    expect(consistencyRepairRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_BATCH_SIZE + 1) }).success).toBe(false);
+    expect(startOperationRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_OPERATION_TARGETS) }).success).toBe(true);
+    expect(startOperationRpc.input.safeParse({ ...base, confirmTargetIds: ["a"], confirmResidualRefs: refs(MAX_OPERATION_TARGETS + 1) }).success).toBe(false);
   });
 
   test("previews (dryRun true / omitted) never require refs", () => {
-    expect(consistencyRepairRpc.input.safeParse({ categories: ["uncleanedNativeResiduals"] }).success).toBe(true);
-    expect(consistencyRepairRpc.input.safeParse({ categories: ["uncleanedNativeResiduals"], dryRun: true }).success).toBe(true);
+    expect(startOperationRpc.input.safeParse({ kind: "repair", categories: ["uncleanedNativeResiduals"] }).success).toBe(true);
+    expect(startOperationRpc.input.safeParse({ kind: "repair", categories: ["uncleanedNativeResiduals"], dryRun: true }).success).toBe(true);
   });
 
   test("op.start repair applies the same residual ref gate", () => {
@@ -629,40 +624,21 @@ describe("229-5 residual confirmation requires recordId + generation", () => {
     ).toBe(false);
   });
 
-  test("op.start caps residual refs at MAX_OPERATION_TARGETS", () => {
-    const refs = (count: number) => Array.from({ length: count }, (_, index) => ({ recordId: `r-${index}-x`, generation: index + 1 }));
-    expect(
-      startOperationRpc.input.safeParse({
-        kind: "repair",
-        categories: ["uncleanedNativeResiduals"],
-        dryRun: false,
-        confirmTargetIds: ["a"],
-        confirmResidualRefs: refs(MAX_OPERATION_TARGETS),
-      }).success,
-    ).toBe(true);
-    expect(
-      startOperationRpc.input.safeParse({
-        kind: "repair",
-        categories: ["uncleanedNativeResiduals"],
-        dryRun: false,
-        confirmTargetIds: ["a"],
-        confirmResidualRefs: refs(MAX_OPERATION_TARGETS + 1),
-      }).success,
-    ).toBe(false);
-  });
-
-  test("ephemeralOrphans confirmation is unchanged and never requires residual refs", () => {
-    expect(
-      consistencyRepairRpc.input.safeParse({ categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["brain-1"] }).success,
-    ).toBe(true);
-    expect(
-      startOperationRpc.input.safeParse({ kind: "repair", categories: ["ephemeralOrphans"], dryRun: false, confirmTargetIds: ["brain-1"] }).success,
-    ).toBe(true);
+  test("op.start: ephemeralOrphans confirmation is unchanged and never requires residual refs", () => {
+    const parsed = startOperationRpc.input.safeParse({
+      kind: "repair",
+      categories: ["ephemeralOrphans"],
+      dryRun: false,
+      confirmTargetIds: ["brain-1"],
+    });
+    expect(parsed.success).toBe(true);
+    expect(parsed.success && parsed.data.kind === "repair" && parsed.data.confirmResidualRefs).toBeUndefined();
   });
 
   test("a mixed repair including residuals needs refs even when the other category is confirmed", () => {
     expect(
-      consistencyRepairRpc.input.safeParse({
+      startOperationRpc.input.safeParse({
+        kind: "repair",
         categories: ["ephemeralOrphans", "uncleanedNativeResiduals"],
         dryRun: false,
         confirmTargetIds: ["shell-1"],

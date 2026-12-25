@@ -35,7 +35,9 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import {
+  isResidualRef,
   MAX_OPERATION_TARGETS,
+  startOperationRpc,
   type OperationProgress,
   type OperationSnapshot,
   type OperationStartRequest,
@@ -59,6 +61,10 @@ export const OPERATION_BUSY_ERROR =
 
 const OPERATION_TARGETS_ERROR = `单次任务目标数不能超过 ${MAX_OPERATION_TARGETS} 项`;
 
+/** 240-J-r2: direct OperationManager callers get the same residual-ref validation as op.start. */
+export const RESIDUAL_REF_INVALID_ERROR =
+  "Residual cleanup requires valid confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again";
+
 /** 229-5: dispose waits at most this long for already-committed work to settle. */
 export const OPERATION_DISPOSE_WAIT_MS = 5_000;
 
@@ -72,8 +78,8 @@ export interface OperationManagerOptions {
   /**
    * Builds the audit/repair engine dependencies for one task (gateway,
    * pendingStore, guarded archiveAgent, launchResolver, env…). Supplied by
-   * `index.server.ts` with the SAME wiring as the synchronous RPC handlers;
-   * tests inject mock engines through this seam.
+   * `index.server.ts` with the production wiring for the background
+   * audit/repair operations; tests inject mock engines through this seam.
    */
   createAuditDependencies: (context: OperationExecutionContext) => AuditDependencies;
   /**
@@ -145,11 +151,9 @@ export function createOperationManager(options: OperationManagerOptions): Operat
           {
             ...options.createAuditDependencies({ paseo, signal, onProgress }),
             signal,
-            // Background tasks are NOT bound by the host's 30s RPC cap: the
+            // Background repair is the only repair path (240-J-r2 removed the
+            // synchronous RPC): it has no wall-clock or count budget; the
             // upper bound is MAX_OPERATION_TARGETS + cooperative cancellation.
-            repairBudgetMs: Number.POSITIVE_INFINITY,
-            hardDeleteBatchLimit: Number.POSITIVE_INFINITY,
-            archiveBatchLimit: Number.POSITIVE_INFINITY,
           },
         );
         // Partial results stay attached on cancel/failure for the UI + re-audit.
@@ -177,9 +181,10 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     if (current && current.snapshot.status === "running") {
       throw new Error(OPERATION_BUSY_ERROR);
     }
-    // Entry-level confirmation gate, identical to consistencyRepairRpc /
-    // runConsistencyRepair: an illegal irreversible call is refused
-    // synchronously, before any snapshot exists.
+    // Entry-level confirmation gate, identical to runConsistencyRepair and the
+    // op.start transport schema: an illegal irreversible call is refused
+    // synchronously, before any snapshot exists. Since 240-J-r2 removed the
+    // synchronous audit/repair RPCs this is the only repair entry point.
     if (input.kind === "repair") {
       const irreversible =
         input.categories.includes("ephemeralOrphans") ||
@@ -191,8 +196,18 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       ) {
         throw new Error(HARD_DELETE_CONFIRM_ERROR);
       }
-      if ((input.confirmTargetIds?.length ?? 0) > MAX_OPERATION_TARGETS) {
+      const overLimit =
+        (input.confirmTargetIds?.length ?? 0) > MAX_OPERATION_TARGETS ||
+        (input.confirmResidualGenerations?.length ?? 0) > MAX_OPERATION_TARGETS ||
+        (input.confirmResidualRefs?.length ?? 0) > MAX_OPERATION_TARGETS;
+      if (overLimit) {
         throw new Error(OPERATION_TARGETS_ERROR);
+      }
+      if (
+        input.confirmResidualRefs !== undefined &&
+        !input.confirmResidualRefs.every((ref) => isResidualRef(ref))
+      ) {
+        throw new Error(RESIDUAL_REF_INVALID_ERROR);
       }
       // 229-5: residual cleanup is confirmed only by recordId+generation refs.
       if (
@@ -208,6 +223,12 @@ export function createOperationManager(options: OperationManagerOptions): Operat
         throw new Error(OPERATION_TARGETS_ERROR);
       }
     }
+    // Defense in depth for direct (non-RPC) callers: parse through the SAME
+    // op.start contract the host applies, normalizing defaults (e.g. repair
+    // dryRun:true) and enforcing every remaining input constraint.
+    const parsedInput = startOperationRpc.input.safeParse(input);
+    if (!parsedInput.success) throw parsedInput.error;
+    input = parsedInput.data;
 
     const controller = new AbortController();
     const snapshot: OperationSnapshot = {

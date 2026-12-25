@@ -70,7 +70,7 @@ client APIs are feature-detected at runtime). Decoupled modules:
   from Paseo records; external tool sessions are never deletion targets.
   Disk calibration never marks entries deleted: a missing directory, corrupt
   files or an incomplete read only produce warnings, and `deletedAt` is written
-  exclusively by the explicit cleanup RPC or a real-time `agent_deleted` event.
+  exclusively by the explicit background cleanup operation or a real-time `agent_deleted` event.
 - `server/guard/` — lifecycle hooks (ledger recording, DSH native archive sync,
   guarded fallback archives for orphaned agents and same-host children) plus
   deletion observation and a 60s reconciliation that only calibrates the ledger
@@ -81,15 +81,20 @@ client APIs are feature-detected at runtime). Decoupled modules:
   unknown statuses are protected, and any unarchived descendant with a
   protected or unverified status blocks archiving its parent. The guard never
   hard-deletes native sessions on timers or deletion events; `agent_deleted`
-  only marks the ledger `pending_retry` for user-confirmed cleanup. Workspace
-  restoration is an explicit human action through the unarchive RPC.
-- `server/audit/` — `archived-cleanup.audit` / `archived-cleanup.repair` RPCs:
-  four issue classes with counts, dry-run previews and idempotent repairs.
-  Read/scan failures are returned as `warnings` and shown in the UI.
-  Irreversible repairs (`ephemeralOrphans`, `pendingDeleteRetries`) require a
-  preview plus a non-empty `confirmTargetIds` confirmation, delete only the
-  confirmed targets, and append every execution to the persistent
-  `audit-log.jsonl` (`server/audit/audit-log.ts`), as does the cleanup RPC.
+  only marks the ledger `pending_retry` for user-confirmed cleanup. Paseo core
+  owns unarchiving; this plugin no longer offers a restore/unarchive RPC.
+- `server/audit/` — consistency audit and repair implementation
+  (`runConsistencyAudit` / `runConsistencyRepair`), exposed only through the
+  background `archived-cleanup.op.start` operation (`kind:"audit"|"repair"`).
+  The legacy synchronous `archived-cleanup.audit` / `archived-cleanup.repair`
+  RPCs were removed by dispatch 240-J-r2. Four issue classes with counts,
+  dry-run previews and idempotent repairs; read/scan failures are returned as
+  `warnings` and shown in the UI. Irreversible repairs (`ephemeralOrphans`,
+  `uncleanedNativeResiduals`) require a preview plus explicit confirmation
+  (`confirmTargetIds`, and valid `confirmResidualRefs` for persisted
+  residuals), delete only the confirmed targets, and append every execution to
+  the persistent `audit-log.jsonl` (`server/audit/audit-log.ts`), as does the
+  background cleanup operation.
 
 2026-12-09 (scheme A rework): removed the `client/visibility/` module entirely
 (cross-host/background visibility governance is owned by
@@ -353,10 +358,18 @@ hard-delete adapters are unchanged in behaviour.
   (`index.server.ts`), which hands the plugin the daemon-backed
   `context.paseo`; `SessionObserver` lost its `onArchived` callback and the
   gateway lost `getBackgroundApi()` (one less `PaseoApi` instance).
-- Consistency repair is bounded like a cleanup batch: at most
-  `MAX_BATCH_SIZE` (200) confirmed hard deletes and a 20s budget per synchronous RPC
-  (`confirmTargetIds` is capped by the schema); the settings screen submits the whole
-  selection as one server-side background operation with an infinite budget instead.
+- Consistency repair and cleanup run only as server-side single-flight background
+  operations (`op.start` audit/repair/cleanup). The former synchronous
+  `archived-cleanup.repair` / `archived-cleanup.cleanup` RPCs and their
+  `MAX_BATCH_SIZE` (200) / 20-second sync budgets were removed (240-J-r2 / 240-J).
+  Confirmation is validated by the op.start repair schema and again by
+  `OperationManager.start`: every confirmation array is capped at
+  `MAX_OPERATION_TARGETS` (2000), `dryRun:false` hard deletion requires non-empty
+  `confirmTargetIds`, and persisted residuals additionally require valid
+  `confirmResidualRefs` (`recordId` + positive integer `generation`). Background
+  repair has no wall-clock, hard-delete or archive count budget; it stops
+  starting new targets on cancel or plugin dispose, and the settings screen
+  submits the whole selection at once.
   The layer-3 shared-session guard re-reads the live list through one observation-gated
   reader (`createLiveListReader`) reused across items while healthy/quiescent (TTL 2s),
   and re-verifies each concurrent/batch target immediately before its irreversible delete;
@@ -374,8 +387,9 @@ hard-delete adapters are unchanged in behaviour.
   the unused `paseoRecordExists` hook were deleted; the cleanup service calls
   the registry directly.
 - Client: the 991-line screen is split into `client/cleanup-screen.tsx`
-  (orchestrator), `client/audit-section.tsx`, `client/archived-list.tsx` and
-  `client/batch.ts` (`CLIENT_BATCH_SIZE = 25`). The nested `ScrollView` was
+  (orchestrator), `client/audit-section.tsx` and `client/archived-list.tsx`.
+  The former `client/batch.ts` (`CLIENT_BATCH_SIZE = 25`, `submitInBatches`) was
+  removed with the last synchronous repair RPC by dispatch 240-J-r2. The nested `ScrollView` was
   replaced by a plain `View`: the host settings page already wraps plugin
   settings screens in its own scroll container (`PageLayout`,
   `settings-detail-scroll-body`). The live subscription reloads the list only
@@ -416,11 +430,12 @@ the real workspace-orphan audit requires 0.21.3+.
   dependency) instead of the loopback-only regex: `unix://`, `pipe://`,
   `\\.\pipe\…` and protocol-headed loopback (`tcp://`, `ws://`) listens are
   accepted; SSH, relay/pairing and every non-local remote target are refused.
-- Client: the hard-delete confirmation submits the previewed targets in
-  serial `CLIENT_BATCH_SIZE` (25) batches via `submitInBatches` (always
-  clamped to `MAX_BATCH_SIZE`), aggregating all batch results into one
-  rendered summary; a mid-run failure keeps the already-applied batches
-  visible and re-audits. The live `useAgents`-equivalent subscription now
+- Client (historical v0.6.1 note): hard-delete confirmation once submitted the
+  previewed targets in serial `CLIENT_BATCH_SIZE` (25) batches via
+  `submitInBatches`, clamped to `MAX_BATCH_SIZE`. Those helpers and the
+  synchronous repair RPC were removed by dispatch 240-J-r2; the current screen
+  submits the whole selection through one background `op.start` repair operation.
+  The live `useAgents`-equivalent subscription now
   uses `filter: { includeArchived: true, includeBackground: true,
   includeInternal: false }`, aligned with the server's `FULL_AGENT_FILTER`.
 - Vitest gate split: `uiStructureAliases()` now applies ONLY to
@@ -457,11 +472,12 @@ FIVE — codex, opencode, claude, dsh/dsh-managed, antigravity.
   provably free of any file/symlink residue (recursive, fail-closed: any
   residue or any scan error other than ENOENT/ENOTDIR keeps the Paseo record
   and surfaces the launch error).
-- A2-ASC-4: archiving repairs (`orphanWorkspaceAgents`,
-  `crossHostOrphanChildren`) are bounded: `ARCHIVE_REPAIR_BATCH_LIMIT` (50)
-  attempted archives per repair RPC, sharing the same `repairBudgetMs` (20s)
-  budget as the hard-delete gate; the first attempt is never starved and the
-  remaining targets are skipped with a clear rerun hint. `archiveAgentSafely`
+- A2-ASC-4 (historical; the synchronous limits were removed by dispatch
+  240-J-r2): archiving repairs (`orphanWorkspaceAgents`,
+  `crossHostOrphanChildren`) once used `ARCHIVE_REPAIR_BATCH_LIMIT` (50) and
+  the shared `repairBudgetMs` (20s) budget. Current background repair has no
+  such count/time budget: every eligible target is attempted unless cancelled
+  or the plugin is disposed. `archiveAgentSafely`
   accepts an optional batch-prefetched real-time full agent list (ONE
   `gateway.listAgents` fetch per executed archive batch instead of one per
   target); the guard keeps the per-target `refresh()` and descendant

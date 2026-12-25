@@ -3,15 +3,12 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 import {
   cancelOperationRpc,
-  consistencyAuditRpc,
-  consistencyRepairRpc,
   getOperationStatusRpc,
   listArchivedSessions,
   recheckResidualRpc,
   startOperationRpc,
   type CleanupResult,
 } from "./shared/contracts";
-import { runConsistencyAudit, runConsistencyRepair } from "./server/audit/reconciler";
 import {
   appendDeletionAuditEntry,
   type DeletionAuditStatus,
@@ -178,7 +175,7 @@ export default function contribute(server: PluginServerContext) {
     },
   });
 
-  /** Build the write-capable engine for one task / RPC. */
+  /** Build the write-capable engine for one background operation task. */
   const taskEngine = (paseo: PaseoApi, persistentAudit: boolean) => {
     const adapterDependencies = adapterDependenciesFor(paseo);
     const options: Parameters<typeof createSessionEngine>[0] = {
@@ -221,30 +218,6 @@ export default function contribute(server: PluginServerContext) {
   handleSanitized(server, listArchivedSessions, async (_input, context) => ({
     items: await listArchivedSessionsService(context.paseo, gateway),
   }));
-
-  handleSanitized(server, consistencyAuditRpc, async (_input, context) =>
-    runConsistencyAudit({
-      paseo: context.paseo,
-      gateway,
-      ledger,
-      engine: taskEngine(context.paseo, false),
-      env: process.env,
-      liveListGuard,
-    }),
-  );
-
-  handleSanitized(server, consistencyRepairRpc, async (input, context) =>
-    runConsistencyRepair(input, {
-      paseo: context.paseo,
-      gateway,
-      ledger,
-      engine: taskEngine(context.paseo, false),
-      liveListGuard,
-      env: process.env,
-      archiveAgent: (agentId, prefetchedAgents) =>
-        guard.archiveAgentSafely({ paseo: context.paseo, gateway, agentId, prefetchedAgents }),
-    }),
-  );
 
   // 229-5 E10: user-triggered read-only recheck of ONE needs_attention record.
   handleSanitized(server, recheckResidualRpc, async (input) => {

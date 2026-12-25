@@ -60,14 +60,6 @@ import {
   residualRefKey,
 } from "./outcome";
 
-/**
- * Kept re-export for backward compatibility: the screen itself no longer
- * batches (background operations submit the whole selection at once), but
- * legacy callers of the still-registered synchronous consistency-repair RPC
- * still use `submitInBatches` from client/batch.ts.
- */
-export { CLIENT_BATCH_SIZE } from "./batch";
-
 /** testID of the screen's root container (the host owns scrolling). */
 export const SCREEN_CONTENT_TEST_ID = "archived-session-content";
 

@@ -1,15 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
-/**
- * P2-C: the legacy synchronous consistency-repair RPC carries at most this
- * many confirmed hard-delete targets per call; the contract rejects an
- * over-limit list outright. Cleanup no longer has a synchronous RPC (dispatch
- * 240-J): the settings screen and every current caller use the background
- * operations below, whose cap is MAX_OPERATION_TARGETS.
- */
-export const MAX_BATCH_SIZE = 200;
-
 // ---------------------------------------------------------------------------
 // 229-5 (R86): residual ledger references, read-only receipts and notices.
 //
@@ -236,19 +227,21 @@ export const auditCountsSchema = z.object({
   uncleanedNativeResiduals: z.number(),
 });
 
-export const consistencyAuditRpc = defineRpc({
-  name: "archived-cleanup.audit",
-  input: z.object({}),
-  output: z.object({
-    generatedAt: z.string(),
-    counts: auditCountsSchema,
-    orphanWorkspaceAgents: z.array(orphanWorkspaceAgentSchema),
-    crossHostOrphanChildren: z.array(crossHostOrphanChildSchema),
-    ephemeralOrphans: z.array(ephemeralOrphanItemSchema),
-    uncleanedNativeResiduals: z.array(uncleanedNativeResidualSchema),
-    /** Read/scan problems surfaced to the UI instead of being swallowed (G3). */
-    warnings: z.array(z.string()).default([]),
-  }),
+/**
+ * Result schema of a read-only consistency audit. Kept as a standalone schema
+ * (dispatch 240-J-r2 removed the synchronous `archived-cleanup.audit` RPC):
+ * the audit is exposed only through the background `op.start` (`kind:"audit"`)
+ * snapshot's `auditReport`.
+ */
+export const consistencyAuditReportSchema = z.object({
+  generatedAt: z.string(),
+  counts: auditCountsSchema,
+  orphanWorkspaceAgents: z.array(orphanWorkspaceAgentSchema),
+  crossHostOrphanChildren: z.array(crossHostOrphanChildSchema),
+  ephemeralOrphans: z.array(ephemeralOrphanItemSchema),
+  uncleanedNativeResiduals: z.array(uncleanedNativeResidualSchema),
+  /** Read/scan problems surfaced to the UI instead of being swallowed (G3). */
+  warnings: z.array(z.string()).default([]),
 });
 
 export const repairResultSchema = z.object({
@@ -296,74 +289,20 @@ export const residualGenerationSchema = z.object({
   detectedAt: z.string(),
 });
 
-export const consistencyRepairRpc = defineRpc({
-  name: "archived-cleanup.repair",
-  input: z
-    .object({
-      categories: z.array(auditCategorySchema).min(1),
-      dryRun: z.boolean().default(true),
-      /**
-       * P4 hard-delete gate: required (non-empty) when executing irreversible
-       * categories (`ephemeralOrphans`, `uncleanedNativeResiduals`) with
-       * `dryRun: false`. Only targetIds in this set may be deleted. The list
-       * is capped at MAX_BATCH_SIZE so one legacy synchronous repair RPC stays
-       * within its bounded view budget (background repair uses
-       * MAX_OPERATION_TARGETS instead).
-       */
-      confirmTargetIds: z.array(z.string()).max(MAX_BATCH_SIZE).optional(),
-      /**
-       * Optional per-residual generation fingerprints captured from the dry-run preview.
-       * @deprecated 229-5: legacy only. Accepted for old clients/tests; it is NOT a
-       * valid confirmation identity for `uncleanedNativeResiduals` anymore.
-       */
-      confirmResidualGenerations: z.array(residualGenerationSchema).max(MAX_BATCH_SIZE).optional(),
-      /**
-       * 229-5: authoritative confirmation identity for persisted residual records
-       * (`{recordId, generation}` captured from the dry-run preview rows' `ref`).
-       * Required when `dryRun:false` executes `uncleanedNativeResiduals`.
-       */
-      confirmResidualRefs: z.array(residualRefSchema).max(MAX_BATCH_SIZE).optional(),
-    })
-    .superRefine((value, ctx) => {
-      const irreversible =
-        value.categories.includes("ephemeralOrphans") ||
-        value.categories.includes("uncleanedNativeResiduals");
-      if (
-        value.dryRun === false &&
-        irreversible &&
-        (!value.confirmTargetIds || value.confirmTargetIds.length === 0)
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          message:
-            "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation",
-            path: ["confirmTargetIds"],
-        });
-      }
-      // 229-5: a residual confirmation without `recordId + generation` references
-      // is refused at parse time (old clients only send agentId/fingerprints).
-      if (
-        value.dryRun === false &&
-        value.categories.includes("uncleanedNativeResiduals") &&
-        (!value.confirmResidualRefs || value.confirmResidualRefs.length === 0)
-      ) {
-        ctx.addIssue({
-          code: "custom",
-          message:
-            "Residual cleanup requires confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again",
-          path: ["confirmResidualRefs"],
-        });
-      }
-    }),
-  output: z.object({
-    dryRun: z.boolean(),
-    results: z.array(repairResultSchema),
-    /**
-     * Current residual generations observed by this run (dry-run previews include them so the
-     * client can bind a later confirmation to exactly what the user was shown).
-     */
-    residualGenerations: z.array(residualGenerationSchema).optional(),
-  }),
+/**
+ * Result schema of a background consistency repair. Kept as a standalone
+ * schema (dispatch 240-J-r2 removed the synchronous `archived-cleanup.repair`
+ * RPC): repair is exposed only through `op.start` (`kind:"repair"`) and its
+ * snapshot's `repairReport`.
+ */
+export const consistencyRepairReportSchema = z.object({
+  dryRun: z.boolean(),
+  results: z.array(repairResultSchema),
+  /**
+   * Current residual generations observed by this run (dry-run previews include them so the
+   * client can bind a later confirmation to exactly what the user was shown).
+   */
+  residualGenerations: z.array(residualGenerationSchema).optional(),
 });
 
 /**
@@ -390,9 +329,9 @@ export type CrossHostOrphanChild = z.output<typeof crossHostOrphanChildSchema>;
 export type EphemeralOrphanItem = z.output<typeof ephemeralOrphanItemSchema>;
 export type UncleanedNativeResidual = z.output<typeof uncleanedNativeResidualSchema>;
 export type AuditCounts = z.output<typeof auditCountsSchema>;
-export type ConsistencyAuditReport = z.output<typeof consistencyAuditRpc.output>;
+export type ConsistencyAuditReport = z.output<typeof consistencyAuditReportSchema>;
 export type RepairResult = z.output<typeof repairResultSchema>;
-export type ConsistencyRepairReport = z.output<typeof consistencyRepairRpc.output>;
+export type ConsistencyRepairReport = z.output<typeof consistencyRepairReportSchema>;
 export type ResidualGeneration = z.output<typeof residualGenerationSchema>;
 export type ResidualRef = z.output<typeof residualRefSchema>;
 export type ResidueView = z.output<typeof residueViewSchema>;
@@ -413,9 +352,10 @@ export type ResidualRecheckReport = z.output<typeof recheckResidualRpc.output>;
 // all <50ms fast-return: `op.start` validates + registers a background task
 // and returns its snapshot immediately, `op.status` polls progress, and
 // `op.cancel` requests cooperative cancellation. Dispatch 240-J removed the
-// legacy synchronous cleanup RPC entirely; the remaining synchronous audit /
-// repair RPCs above keep their own bounded view budgets, and the read-only
-// residual recheck is a single inspect.
+// legacy synchronous cleanup RPC and 240-J-r2 removed the synchronous audit
+// and repair RPCs as well: every mutating flow is background-only. The only
+// synchronous RPCs left are the read-only archive list and the read-only
+// residual recheck (a single inspect).
 // ---------------------------------------------------------------------------
 
 /**
@@ -451,8 +391,8 @@ export const operationSnapshotSchema = z.object({
   error: z.string().nullable(),
   categories: z.array(auditCategorySchema).optional(),
   dryRun: z.boolean().optional(),
-  auditReport: consistencyAuditRpc.output.nullable(),
-  repairReport: consistencyRepairRpc.output.nullable(),
+  auditReport: consistencyAuditReportSchema.nullable(),
+  repairReport: consistencyRepairReportSchema.nullable(),
   cleanupResults: z.array(cleanupResultSchema).nullable(),
   /**
    * Submitted cleanup target ids (cleanup kind only; null for audit/repair).
@@ -465,9 +405,12 @@ export const operationSnapshotSchema = z.object({
 });
 
 /**
- * The repair variant keeps EXACTLY the same irreversible-confirmation gate as
- * `consistencyRepairRpc.input` (.superRefine): dryRun:false with an
- * irreversible category requires a non-empty confirmTargetIds list.
+ * The repair variant is the ONLY transport gate for consistency repair
+ * (dispatch 240-J-r2 removed the synchronous RPC). Its irreversible-
+ * confirmation gate is re-checked by `runConsistencyRepair` and again at
+ * `OperationManager.start`: dryRun:false with an irreversible category
+ * requires a non-empty confirmTargetIds list, and residual cleanup additionally
+ * requires non-empty valid `{recordId, generation}` refs.
  */
 const operationRepairInputSchema = z
   .object({

@@ -9,7 +9,7 @@
  * 4. uncleanedNativeResiduals — the committed v2 residual ledger.
  *
  * Audit and repair share ONE real-time snapshot. Reversible archiving keeps its
- * existing guarded flow (cancellation gate, live-list reader, archive budget).
+ * existing guarded flow (cancellation gate, live-list reader).
  * EVERY irreversible native deletion is delegated to the RecordEngine:
  *   - residuals: `engine.cleanupResidual(recordId, generation)` — the preview
  *     and the confirmation are bound to `{recordId, generation}` references;
@@ -32,7 +32,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import {
-  MAX_BATCH_SIZE,
   type AuditCategory,
   type ConsistencyAuditReport,
   type ConsistencyRepairReport,
@@ -95,11 +94,8 @@ export interface AuditDependencies {
   now?: () => Date;
   /** Audit sink override for tests; defaults to the persistent audit log. */
   appendAudit?: (entry: DeletionAuditEntry) => Promise<void>;
-  repairBudgetMs?: number;
   signal?: AbortSignal;
   onProgress?: (update: Partial<OperationProgress>) => void;
-  hardDeleteBatchLimit?: number;
-  archiveBatchLimit?: number;
   liveListGuard?: LiveListGuard;
 }
 
@@ -117,13 +113,6 @@ const LIVE_LIST_UNAVAILABLE_ERROR =
   "Live Paseo agent list unavailable; refusing hard delete (fail-closed)";
 const LIVE_LIST_UNAVAILABLE_PREVIEW =
   "Live Paseo agent list unavailable; cannot verify ownership, preview withheld (fail-closed)";
-
-export const DEFAULT_REPAIR_BUDGET_MS = 20_000;
-export const REPAIR_BATCH_LIMIT = MAX_BATCH_SIZE;
-const REPAIR_BUDGET_EXHAUSTED = "Repair batch time budget exhausted; rerun the repair to continue";
-export const ARCHIVE_REPAIR_BATCH_LIMIT = 50;
-const ARCHIVE_REPAIR_BUDGET_EXHAUSTED =
-  "Archive repair batch time budget exhausted; rerun the repair to continue";
 
 /**
  * Layer-2 helper (kept exported for the audit report and unit tests): is this
@@ -370,7 +359,6 @@ export async function runConsistencyRepair(
   const signal = dependencies.signal;
   const cancellationGate = createCancellationGate(signal);
   const onProgress = dependencies.onProgress;
-  const repairStartedAt = now().getTime();
   onProgress?.({ phase: "scanning", detail: "正在收集一致性快照…" });
 
   const liveList = createLiveListReader(
@@ -385,9 +373,6 @@ export async function runConsistencyRepair(
   });
   const report = snapshot.report;
   const paseoHome = dependencies.paseoHome ?? resolvePaseoHome(dependencies.env);
-  const repairBudgetMs = dependencies.repairBudgetMs ?? DEFAULT_REPAIR_BUDGET_MS;
-  const hardDeleteBatchLimit = dependencies.hardDeleteBatchLimit ?? REPAIR_BATCH_LIMIT;
-  const archiveBatchLimit = dependencies.archiveBatchLimit ?? ARCHIVE_REPAIR_BATCH_LIMIT;
   const results: RepairResult[] = [];
   const confirmIds = new Set(input.confirmTargetIds ?? []);
 
@@ -496,28 +481,6 @@ export async function runConsistencyRepair(
     }
   };
 
-  let hardDeletesStarted = 0;
-  const hardDeleteGate = (): string | null => {
-    if (hardDeletesStarted >= hardDeleteBatchLimit) {
-      return `Repair batch limit of ${hardDeleteBatchLimit} targets reached; rerun the repair to continue`;
-    }
-    if (hardDeletesStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
-      return REPAIR_BUDGET_EXHAUSTED;
-    }
-    return null;
-  };
-
-  let archiveAttemptsStarted = 0;
-  const archiveGate = (): string | null => {
-    if (archiveAttemptsStarted >= archiveBatchLimit) {
-      return `Archive repair batch limit of ${archiveBatchLimit} targets reached; rerun the repair to continue`;
-    }
-    if (archiveAttemptsStarted > 0 && now().getTime() - repairStartedAt >= repairBudgetMs) {
-      return ARCHIVE_REPAIR_BUDGET_EXHAUSTED;
-    }
-    return null;
-  };
-
   const archiveRepairSelected =
     !input.dryRun &&
     dependencies.archiveAgent !== undefined &&
@@ -554,11 +517,6 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
-        const archiveGateReason = archiveGate();
-        if (archiveGateReason) {
-          pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
-          continue;
-        }
         const archiveRead = await readArchiveList();
         if (archiveRead.status === "cancelled") break;
         const liveAgents = archiveRead.agents;
@@ -566,7 +524,6 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
-        archiveAttemptsStarted += 1;
         try {
           const outcome = await dependencies.archiveAgent(item.agentId, liveAgents);
           if (outcome.status === "archived") {
@@ -624,11 +581,6 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", "Paseo archive API unavailable");
           continue;
         }
-        const archiveGateReason = archiveGate();
-        if (archiveGateReason) {
-          pushWithProgress(category, item.agentId, action, "skipped", archiveGateReason);
-          continue;
-        }
         const archiveRead = await readArchiveList();
         if (archiveRead.status === "cancelled") break;
         const liveAgents = archiveRead.agents;
@@ -636,7 +588,6 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "failed", LIVE_LIST_UNAVAILABLE_ERROR);
           continue;
         }
-        archiveAttemptsStarted += 1;
         try {
           const outcome = await dependencies.archiveAgent(item.agentId, liveAgents);
           if (outcome.status === "archived") {
@@ -713,12 +664,6 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.nativeSessionId, action, "skipped", "Not in confirmTargetIds; skipped");
           continue;
         }
-        const gate = hardDeleteGate();
-        if (gate) {
-          pushWithProgress(category, item.nativeSessionId, action, "skipped", gate);
-          continue;
-        }
-        hardDeletesStarted += 1;
         const receipt = await dependencies.engine.cleanupEphemeral(
           {
             provider: item.provider,
@@ -803,7 +748,6 @@ export async function runConsistencyRepair(
         // Authoritative target set = confirmed refs (never confirmTargetIds).
         for (const ref of confirmedRefs) {
           if (signal?.aborted) break;
-          const gate = hardDeleteGate();
           let snapshotRecord: ResidualRecord | undefined;
           try {
             snapshotRecord = dependencies.ledger
@@ -863,11 +807,6 @@ export async function runConsistencyRepair(
             }
           }
           const fallbackTargetId = snapshotRecord?.agentId ?? ref.recordId;
-          if (gate) {
-            pushWithProgress(category, fallbackTargetId, action, "skipped", gate, { ref }, ref.recordId);
-            continue;
-          }
-          hardDeletesStarted += 1;
           const receipt = await dependencies.engine.cleanupResidual(ref.recordId, ref.generation, { signal });
           const legacyStatus = residualLegacyStatus(receipt);
           const safeError = receipt.error == null ? null : sanitizeDisplayText(receipt.error);

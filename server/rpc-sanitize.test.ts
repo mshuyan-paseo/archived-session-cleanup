@@ -26,8 +26,6 @@ import {
 import { redactHomePath } from "../shared/sanitize";
 import {
   cancelOperationRpc,
-  consistencyAuditRpc,
-  consistencyRepairRpc,
   getOperationStatusRpc,
   listArchivedSessions,
   recheckResidualRpc,
@@ -391,15 +389,13 @@ describe("handleSanitized: the registration boundary wraps throws and returns", 
 });
 
 describe("ASC-A2 structural lock: every RPC registration goes through handleSanitized", () => {
-  test("index.server.ts has no bare server.handle and wraps all seven RPCs (240-J removed the legacy synchronous cleanup RPC)", () => {
+  test("index.server.ts has no bare server.handle and wraps the five remaining RPCs (240-J / 240-J-r2 removed legacy cleanup, audit and repair)", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const src = readFileSync(path.join(here, "..", "index.server.ts"), "utf8");
     // A future bare server.handle( registration (an unwrapped new RPC) fails here.
     expect(src).not.toMatch(/server\.handle\(/);
     const contracts = [
       "listArchivedSessions",
-      "consistencyAuditRpc",
-      "consistencyRepairRpc",
       "startOperationRpc",
       "getOperationStatusRpc",
       "cancelOperationRpc",
@@ -413,15 +409,23 @@ describe("ASC-A2 structural lock: every RPC registration goes through handleSani
     // rename/removal surfaces as a compile error rather than a silent pass).
     expect([
       listArchivedSessions.name,
-      consistencyAuditRpc.name,
-      consistencyRepairRpc.name,
       startOperationRpc.name,
       getOperationStatusRpc.name,
       cancelOperationRpc.name,
       recheckResidualRpc.name,
-    ]).toHaveLength(7);
-    // 240-J: the old synchronous cleanup RPC must never come back silently.
-    expect(src).not.toContain("cleanupArchivedSessions");
-    expect(src).not.toContain("archived-cleanup.cleanup");
+    ]).toHaveLength(5);
+    // 240-J / 240-J-r2: the retired synchronous mutating RPCs must never come
+    // back silently; only fast read-only helpers and op.* stay registered.
+    for (const forbidden of [
+      "cleanupArchivedSessions",
+      "consistencyAuditRpc",
+      "consistencyRepairRpc",
+      "archived-cleanup.cleanup",
+      "archived-cleanup.audit",
+      "archived-cleanup.repair",
+    ]) {
+      expect(src).not.toContain(forbidden);
+    }
+    expect(src).toContain("recheckResidualRpc");
   });
 });

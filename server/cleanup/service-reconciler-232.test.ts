@@ -9,10 +9,7 @@ import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
-  ARCHIVE_REPAIR_BATCH_LIMIT,
-  DEFAULT_REPAIR_BUDGET_MS,
   HARD_DELETE_CONFIRM_ERROR,
-  REPAIR_BATCH_LIMIT,
   RESIDUAL_CONFIRMATION_REQUIRED_ERROR,
   isNativeSessionSharedWithLiveAgents,
   runConsistencyAudit,
@@ -23,7 +20,6 @@ import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
 import type { LifecycleAdapter } from "../adapters/types";
 import { cleanupArchivedSessions, type CleanupSessionsDependencies } from "../service";
 import { createLiveListReader } from "../live-list";
-import { MAX_BATCH_SIZE } from "../../shared/contracts";
 import { createResidualLedger, type ResidualLedger } from "./ledger";
 import { createRecordEngine, type RecordEngine } from "./record-engine";
 import type {
@@ -1354,10 +1350,7 @@ describe("232-B ephemeral orphans and read-only startup recovery", () => {
     });
   });
 
-  it("bounded repair budget/limits constants remain unchanged for the scheduler", () => {
-    expect(DEFAULT_REPAIR_BUDGET_MS).toBe(20_000);
-    expect(REPAIR_BATCH_LIMIT).toBe(MAX_BATCH_SIZE);
-    expect(ARCHIVE_REPAIR_BATCH_LIMIT).toBe(50);
+  it("240-J-r2: native-session sharing helper stays family-scoped after the sync repair budgets were removed", () => {
     const holder = liveRecord("holder", { persistence: { provider: "dsh", sessionId: "session-x" } });
     expect(isNativeSessionSharedWithLiveAgents("dsh", "session-x", undefined, [holder])).toBe(true);
     expect(isNativeSessionSharedWithLiveAgents("codex", "session-x", undefined, [holder])).toBe(false);

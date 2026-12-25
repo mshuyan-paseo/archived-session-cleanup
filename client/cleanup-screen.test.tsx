@@ -13,11 +13,10 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { ArchivedCleanupScreen, CLIENT_BATCH_SIZE } from "./cleanup-screen";
+import { ArchivedCleanupScreen } from "./cleanup-screen";
 import { presentCleanupResult } from "./outcome";
 import { PLUGIN_VERSION } from "../shared/version";
 import {
-  MAX_BATCH_SIZE,
   MAX_OPERATION_TARGETS,
   type ArchivedSessionItem,
   type AuditCategory,
@@ -431,10 +430,6 @@ test.each([
   await act(async () => renderer.unmount());
 });
 
-test("CLIENT_BATCH_SIZE stays exported for legacy synchronous-RPC callers", () => {
-  expect(CLIENT_BATCH_SIZE).toBe(25);
-});
-
 /** One realistic `agent_update` upsert as the SDK delivers it. */
 function upsertMessage(agentId: string, archivedAt: string | null) {
   return {
@@ -758,7 +753,7 @@ const archivedSession = {
 };
 
 test("a selection larger than the legacy batch cap is submitted as ONE cleanup operation", async () => {
-  const total = MAX_BATCH_SIZE + 5; // 205: far beyond the old 25-id client batch
+  const total = 205; // far beyond both the retired 25-id client batch and the old 200-id server cap
   harness.state.items = makeItems(total);
   const renderer = await renderScreen();
 

@@ -24,6 +24,7 @@ import { createResidualLedger, type ResidualLedger } from "../server/cleanup/led
 import type { PaseoAgentRecord, PaseoGateway } from "../server/paseo/gateway";
 import type { CleanupSessionsDependencies } from "../server/service";
 import type { ArchivedRecord, RecordReceipt } from "../server/cleanup/types";
+import { MAX_OPERATION_TARGETS } from "../shared/contracts";
 
 const NOW_DATE = () => new Date("2026-12-24T12:00:00.000Z");
 
@@ -45,6 +46,28 @@ async function tempLedger(): Promise<{ ledger: ResidualLedger; cleanup: () => Pr
   });
   await ledger.load();
   return { ledger, cleanup: () => rm(dir, { recursive: true, force: true }) };
+}
+
+async function seedPendingResiduals(
+  ledger: ResidualLedger,
+  count: number,
+): Promise<Array<{ recordId: string; generation: number }>> {
+  const refs: Array<{ recordId: string; generation: number }> = [];
+  for (let i = 0; i < count; i += 1) {
+    const created = await ledger.transact({
+      type: "enqueue",
+      item: {
+        agentId: `agent-${i}`,
+        provider: "dsh",
+        nativeSessionId: `native-r-${i}`,
+        cwd: "C:\\project",
+        detectedAt: NOW_DATE().toISOString(),
+        lastError: null,
+      },
+    });
+    refs.push({ recordId: created.recordId!, generation: created.generation! });
+  }
+  return refs;
 }
 
 function record(id: string): PaseoAgentRecord {
@@ -119,6 +142,137 @@ describe("232-B operation manager", () => {
     expect(() =>
       manager.start({ kind: "cleanup", agentIds: Array.from({ length: 2001 }, (_, i) => `a${i}`) }, {} as never),
     ).toThrow(/不能超过/);
+  });
+
+  it("240-J-r2: rejects missing or empty confirmTargetIds for every irreversible category at start", () => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const paseo = {} as never;
+    for (const category of ["ephemeralOrphans", "uncleanedNativeResiduals"] as const) {
+      expect(() =>
+        manager.start({ kind: "repair", categories: [category], dryRun: false } as never, paseo),
+      ).toThrow(HARD_DELETE_CONFIRM_ERROR);
+      expect(() =>
+        manager.start(
+          { kind: "repair", categories: [category], dryRun: false, confirmTargetIds: [] } as never,
+          paseo,
+        ),
+      ).toThrow(HARD_DELETE_CONFIRM_ERROR);
+    }
+    // Ephemeral confirmation stays valid without residual refs; residual
+    // confirmation with ids only still requires confirmResidualRefs.
+    expect(() =>
+      manager.start(
+        { kind: "repair", categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["agent-a"] },
+        paseo,
+      ),
+    ).toThrow(RESIDUAL_CONFIRMATION_REQUIRED_ERROR);
+    expect(manager.status()).toBeNull();
+  });
+
+  it("240-J-r2: rejects malformed residual refs and out-of-range generations at start before any snapshot", () => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const paseo = {} as never;
+    const base = {
+      kind: "repair" as const,
+      categories: ["uncleanedNativeResiduals" as const],
+      dryRun: false,
+      confirmTargetIds: ["agent-a"],
+    };
+    const invalidRefs: unknown[] = [
+      [{ agentId: "agent-a" }],
+      [{ recordId: "", generation: 1 }],
+      [{ recordId: "r-1", generation: 0 }],
+      [{ recordId: "r-1", generation: -1 }],
+      [{ recordId: "r-1", generation: 1.5 }],
+      [{ recordId: "r-1", generation: "1" }],
+      [{ recordId: "r-1" }],
+    ];
+    for (const confirmResidualRefs of invalidRefs) {
+      expect(() =>
+        manager.start({ ...base, confirmResidualRefs } as never, paseo),
+      ).toThrow(/valid confirmResidualRefs/);
+      expect(manager.status()).toBeNull();
+    }
+    // The same ref shape rule applies to previews / optional refs, exactly like
+    // the op.start schema (the manager must not be a looser back door).
+    expect(() =>
+      manager.start(
+        {
+          kind: "repair",
+          categories: ["orphanWorkspaceAgents"],
+          dryRun: true,
+          confirmResidualRefs: [{ recordId: "r-1", generation: 0 }],
+        } as never,
+        paseo,
+      ),
+    ).toThrow(/valid confirmResidualRefs/);
+    expect(manager.status()).toBeNull();
+  });
+
+  it.each([
+    ["confirmResidualRefs", () => Array.from({ length: MAX_OPERATION_TARGETS + 1 }, (_, i) => ({ recordId: `r-${i}`, generation: 1 }))],
+    [
+      "confirmResidualGenerations",
+      () =>
+        Array.from({ length: MAX_OPERATION_TARGETS + 1 }, (_, i) => ({
+          agentId: `a-${i}`,
+          provider: "dsh",
+          nativeSessionId: `n-${i}`,
+          detectedAt: "",
+        })),
+    ],
+  ])("240-J-r2: rejects over-limit repair %s directly at start", (field, makeArray) => {
+    const manager = createOperationManager({
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const input = {
+      kind: "repair",
+      categories: ["uncleanedNativeResiduals"],
+      dryRun: false,
+      confirmTargetIds: ["agent-a"],
+      confirmResidualRefs: [{ recordId: "r-1", generation: 1 }],
+      [field]: makeArray(),
+    };
+    expect(() => manager.start(input as never, {} as never)).toThrow(/不能超过/);
+    expect(manager.status()).toBeNull();
+  });
+
+  it("240-J-r2: direct repair input without dryRun is normalized to a preview (default true), never an execution", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    const manage = createOperationManager({
+      now: isoClock().now,
+      createAuditDependencies: (): AuditDependencies => ({
+        paseo: {} as never,
+        gateway: {
+          listLocalAgents: vi.fn(async () => []),
+          resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] })),
+        } as unknown as PaseoGateway,
+        ledger,
+        engine: {} as never,
+        adapters: [],
+        env: {},
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+      }),
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const op = manage.start({
+      kind: "repair",
+      categories: ["orphanWorkspaceAgents"],
+    } as never, {} as never);
+    expect(op.dryRun).toBe(true);
+    for (let i = 0; i < 30 && manage.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(manage.status(op.id)!.status).toBe("completed");
+    expect(manage.status(op.id)!.repairReport).toMatchObject({ dryRun: true, results: [] });
   });
 
   it("runs a cleanup background task, exposes receipt-bearing results, and enforces single-flight", async () => {
@@ -307,6 +461,152 @@ describe("232-B operation manager", () => {
     expect(done.cleanupResults?.map((row) => row.agentId)).toEqual(["a1", "a2", "a3", "a4"]);
     expect(done.cleanupResults?.every((row) => row.status === "deleted")).toBe(true);
     expect(() => manager.start({ kind: "cleanup", agentIds: ["late"] }, {} as never)).toThrow(/插件已停止/);
+  });
+
+  it("240-J-r2 cancel during background residual repair: the admitted target settles truthfully, later confirmed refs never start", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    const refs = await seedPendingResiduals(ledger, 3);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started: string[] = [];
+    const cleanupResidual = vi.fn(async (recordId: string, generation: number) => {
+      started.push(recordId);
+      await gate;
+      const index = refs.findIndex((ref) => ref.recordId === recordId);
+      return receipt(`agent-${index}`, { ref: { recordId, generation }, paseoDeleted: false });
+    });
+    const cleanupEphemeral = vi.fn();
+    const manager = createOperationManager({
+      now: isoClock().now,
+      createAuditDependencies: ({ signal, onProgress }): AuditDependencies => ({
+        paseo: {} as never,
+        gateway: { listLocalAgents: vi.fn(async () => []) } as unknown as PaseoGateway,
+        ledger,
+        engine: { cleanupResidual, cleanupEphemeral } as never,
+        adapters: [],
+        env: {},
+        appendAudit: async () => {},
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+        signal,
+        onProgress,
+      }),
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const op = manager.start(
+      {
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["agent-0", "agent-1", "agent-2"],
+        confirmResidualRefs: refs,
+      },
+      {} as never,
+    );
+    for (let i = 0; i < 50 && started.length === 0; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(started).toEqual([refs[0]!.recordId]);
+    expect(manager.cancel(op.id)?.cancelRequested).toBe(true);
+    release();
+    for (let i = 0; i < 50 && manager.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const done = manager.status(op.id)!;
+    expect(done.status).toBe("cancelled");
+    expect(started).toEqual([refs[0]!.recordId]);
+    expect(cleanupResidual).toHaveBeenCalledTimes(1);
+    expect(cleanupEphemeral).not.toHaveBeenCalled();
+    // Partial results are preserved for the UI/re-audit: only the admitted target.
+    expect(done.repairReport?.dryRun).toBe(false);
+    expect(done.repairReport?.results).toHaveLength(1);
+    expect(done.repairReport?.results[0]).toMatchObject({
+      category: "uncleanedNativeResiduals",
+      targetId: "agent-0",
+      status: "repaired",
+      ref: refs[0],
+      receipt: { status: "deleted", ref: refs[0] },
+    });
+  });
+
+  it("240-J-r2 plugin deactivation (dispose) during background residual repair: later confirmed refs never start and dispose awaits settlement", async () => {
+    const { ledger, cleanup } = await tempLedger();
+    cleanupLog.push(cleanup);
+    const refs = await seedPendingResiduals(ledger, 3);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const started: string[] = [];
+    const cleanupResidual = vi.fn(async (recordId: string, generation: number) => {
+      started.push(recordId);
+      await gate;
+      const index = refs.findIndex((ref) => ref.recordId === recordId);
+      return receipt(`agent-${index}`, { ref: { recordId, generation }, paseoDeleted: false });
+    });
+    const manager = createOperationManager({
+      now: isoClock().now,
+      createAuditDependencies: ({ signal, onProgress }): AuditDependencies => ({
+        paseo: {} as never,
+        gateway: { listLocalAgents: vi.fn(async () => []) } as unknown as PaseoGateway,
+        ledger,
+        engine: { cleanupResidual, cleanupEphemeral: vi.fn() } as never,
+        adapters: [],
+        env: {},
+        appendAudit: async () => {},
+        collectCrossHostChildren: async () => ({ items: [], warnings: [] }),
+        signal,
+        onProgress,
+      }),
+      createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
+    });
+    const op = manager.start(
+      {
+        kind: "repair",
+        categories: ["uncleanedNativeResiduals"],
+        dryRun: false,
+        confirmTargetIds: ["agent-0", "agent-1", "agent-2"],
+        confirmResidualRefs: refs,
+      },
+      {} as never,
+    );
+    for (let i = 0; i < 50 && started.length === 0; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    expect(started).toEqual([refs[0]!.recordId]);
+    let disposed = false;
+    const pendingDispose = manager.dispose().then(() => {
+      disposed = true;
+    });
+    await flush();
+    expect(disposed).toBe(false);
+    release();
+    await pendingDispose;
+    expect(disposed).toBe(true);
+    const done = manager.status(op.id)!;
+    expect(done.status).toBe("cancelled");
+    expect(started).toEqual([refs[0]!.recordId]);
+    expect(cleanupResidual).toHaveBeenCalledTimes(1);
+    expect(done.repairReport?.results).toHaveLength(1);
+    expect(done.repairReport?.results[0]).toMatchObject({
+      targetId: "agent-0",
+      status: "repaired",
+      receipt: { status: "deleted", ref: refs[0] },
+    });
+    expect(() =>
+      manager.start(
+        {
+          kind: "repair",
+          categories: ["uncleanedNativeResiduals"],
+          dryRun: false,
+          confirmTargetIds: ["agent-0"],
+          confirmResidualRefs: [refs[0]!],
+        },
+        {} as never,
+      ),
+    ).toThrow(/插件已停止/);
   });
 
   it("forwards confirmResidualRefs to the repair executor and settles a receipt-bearing row", async () => {
