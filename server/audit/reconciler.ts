@@ -32,6 +32,8 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import {
+  isResidualRef,
+  MAX_OPERATION_TARGETS,
   type AuditCategory,
   type ConsistencyAuditReport,
   type ConsistencyRepairReport,
@@ -102,6 +104,39 @@ export interface AuditDependencies {
 export const HARD_DELETE_CONFIRM_ERROR =
   "Hard delete requires a dry-run preview and a non-empty confirmTargetIds confirmation";
 
+/** Shared op.start / OperationManager / runConsistencyRepair array cap error. */
+export const OPERATION_TARGETS_ERROR = `单次任务目标数不能超过 ${MAX_OPERATION_TARGETS} 项`;
+
+/** 240-J-r2/r3: shared by OperationManager.start and the runConsistencyRepair entry. */
+export const RESIDUAL_REF_INVALID_ERROR =
+  "Residual cleanup requires valid confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again";
+
+export interface RepairConfirmationBounds {
+  confirmTargetIds?: readonly string[];
+  confirmResidualGenerations?: readonly unknown[];
+  confirmResidualRefs?: readonly unknown[];
+}
+
+/**
+ * 240-J-r3: ONE validation helper shared by the transport-facing
+ * OperationManager entry and the direct runConsistencyRepair entry. It caps
+ * every confirmation array at MAX_OPERATION_TARGETS and rejects malformed
+ * residual refs / invalid generations even on dry-run previews.
+ */
+export function validateRepairConfirmationBounds(input: RepairConfirmationBounds): void {
+  const overLimit =
+    (input.confirmTargetIds?.length ?? 0) > MAX_OPERATION_TARGETS ||
+    (input.confirmResidualGenerations?.length ?? 0) > MAX_OPERATION_TARGETS ||
+    (input.confirmResidualRefs?.length ?? 0) > MAX_OPERATION_TARGETS;
+  if (overLimit) throw new Error(OPERATION_TARGETS_ERROR);
+  if (
+    input.confirmResidualRefs !== undefined &&
+    !input.confirmResidualRefs.every((ref) => isResidualRef(ref))
+  ) {
+    throw new Error(RESIDUAL_REF_INVALID_ERROR);
+  }
+}
+
 /** 229-5: authoritative residual confirmation requires preview refs. */
 export const RESIDUAL_CONFIRMATION_REQUIRED_ERROR =
   "Residual cleanup requires confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again";
@@ -153,6 +188,34 @@ async function collectConsistencySnapshot(
 
   let agents: PaseoAgentRecord[] = [];
   let agentsAvailable = true;
+  const orphanWorkspaceAgents: ConsistencyAuditReport["orphanWorkspaceAgents"] = [];
+  const crossHostOrphanChildren: ConsistencyAuditReport["crossHostOrphanChildren"] = [];
+  const ephemeralOrphans: EphemeralOrphanItem[] = [];
+  const uncleanedNativeResiduals: ConsistencyAuditReport["uncleanedNativeResiduals"] = [];
+  // 240-J-r3: one early-return builder used after every abort check; a
+  // cancelled scan returns only fully completed categories (never a partial
+  // in-flight workspace/host/adapter result) and OperationManager additionally
+  // discards cancelled audit reports entirely.
+  const finish = (): ConsistencySnapshot => ({
+    report: {
+      generatedAt: now().toISOString(),
+      counts: {
+        orphanWorkspaceAgents: orphanWorkspaceAgents.length,
+        crossHostOrphanChildren: crossHostOrphanChildren.length,
+        ephemeralOrphans: ephemeralOrphans.length,
+        uncleanedNativeResiduals: uncleanedNativeResiduals.length,
+      },
+      orphanWorkspaceAgents,
+      crossHostOrphanChildren,
+      ephemeralOrphans,
+      uncleanedNativeResiduals,
+      warnings,
+    },
+    agents,
+    agentsAvailable,
+  });
+
+  if (aborted()) return finish();
   try {
     agents = options?.liveList
       ? await options.liveList.read()
@@ -163,10 +226,10 @@ async function collectConsistencySnapshot(
       `Paseo agent list failed: ${sanitizeDisplayError(error, "unknown error")}; audit results may be incomplete`,
     );
   }
+  if (aborted()) return finish();
 
   let workspaceStatuses = new Map<string, WorkspaceMembershipStatus>();
-  const orphanWorkspaceAgents: ConsistencyAuditReport["orphanWorkspaceAgents"] = [];
-  if (!aborted() && wants("orphanWorkspaceAgents")) {
+  if (wants("orphanWorkspaceAgents")) {
     const referencedWorkspaceIds = [
       ...new Set(
         agents
@@ -178,15 +241,19 @@ async function collectConsistencySnapshot(
       const resolution = await dependencies.gateway.resolveWorkspaceStatuses(
         dependencies.paseo,
         referencedWorkspaceIds,
+        signal,
       );
+      if (aborted()) return finish();
       workspaceStatuses = resolution.statuses;
       warnings.push(...resolution.warnings);
     } catch (error) {
+      if (aborted()) return finish();
       warnings.push(
         `workspace membership resolution failed: ${sanitizeDisplayError(error, "unknown error")}; workspace orphans withheld (fail-safe)`,
       );
     }
     for (const agent of agents) {
+      if (aborted()) return finish();
       if (agent.archivedAt || !agent.workspaceId) continue;
       const status = workspaceStatuses.get(agent.workspaceId);
       if (status !== "archived" && status !== "missing") continue;
@@ -199,25 +266,27 @@ async function collectConsistencySnapshot(
       });
     }
   }
+  if (aborted()) return finish();
 
-  const crossHostOrphanChildren: ConsistencyAuditReport["crossHostOrphanChildren"] = [];
-  if (!aborted() && wants("crossHostOrphanChildren")) {
+  if (wants("crossHostOrphanChildren")) {
     const collectCrossHost =
       dependencies.collectCrossHostChildren ?? collectCrossHostOrphanChildren;
     const crossHostResult = await collectCrossHost({
       paseo: dependencies.paseo,
       gateway: dependencies.gateway,
       agents,
+      signal,
     });
+    if (aborted()) return finish();
     crossHostOrphanChildren.push(...crossHostResult.items);
     warnings.push(...crossHostResult.warnings.map(sanitizeDisplayText));
   }
+  if (aborted()) return finish();
 
-  const ephemeralOrphans: EphemeralOrphanItem[] = [];
-  if (!aborted() && wants("ephemeralOrphans")) {
+  if (wants("ephemeralOrphans")) {
     const activeNativeSessionIds = createNativeSessionOwnership(agents);
     for (const adapter of adapters) {
-      if (aborted()) break;
+      if (aborted()) return finish();
       if (!adapter.capabilities.detectEphemeral || !adapter.scanEphemeralOrphans) continue;
       try {
         const scanResult = await adapter.scanEphemeralOrphans({
@@ -225,25 +294,29 @@ async function collectConsistencySnapshot(
           env: dependencies.env,
           home: dependencies.home,
         });
+        if (aborted()) return finish();
         ephemeralOrphans.push(...scanResult.items);
         warnings.push(...scanResult.warnings.map(sanitizeDisplayText));
       } catch (error) {
+        if (aborted()) return finish();
         warnings.push(
           `provider "${adapter.id}" ephemeral scan failed: ${sanitizeDisplayError(error, "unknown error")}`,
         );
       }
     }
   }
+  if (aborted()) return finish();
 
   // 229-5: the v2 ledger is the ONLY residual source. Every committed record
   // (pending / purging / needs_attention) is listed with its ref/state/reason
   // unless layer-2 protection excludes it (owner live again or native shared).
-  const uncleanedNativeResiduals: ConsistencyAuditReport["uncleanedNativeResiduals"] = [];
-  if (!aborted() && wants("uncleanedNativeResiduals")) {
+  if (wants("uncleanedNativeResiduals")) {
     try {
       await dependencies.ledger.load();
+      if (aborted()) return finish();
       const records = dependencies.ledger.committed().records;
       for (const record of records) {
+        if (aborted()) return finish();
         if (
           agentsAvailable &&
           (agents.some((agent) => agent.id === record.agentId) ||
@@ -269,27 +342,13 @@ async function collectConsistencySnapshot(
         });
       }
     } catch (error) {
+      if (aborted()) return finish();
       warnings.push(
         `residual ledger load failed: ${sanitizeDisplayError(error, "unknown error")}`,
       );
     }
   }
-
-  const report: ConsistencyAuditReport = {
-    generatedAt: now().toISOString(),
-    counts: {
-      orphanWorkspaceAgents: orphanWorkspaceAgents.length,
-      crossHostOrphanChildren: crossHostOrphanChildren.length,
-      ephemeralOrphans: ephemeralOrphans.length,
-      uncleanedNativeResiduals: uncleanedNativeResiduals.length,
-    },
-    orphanWorkspaceAgents,
-    crossHostOrphanChildren,
-    ephemeralOrphans,
-    uncleanedNativeResiduals,
-    warnings,
-  };
-  return { report, agents, agentsAvailable };
+  return finish();
 }
 
 /** Read-only consistency audit across the four invariant classes. */
@@ -337,18 +396,25 @@ export async function runConsistencyRepair(
   dependencies: AuditDependencies,
 ): Promise<ConsistencyRepairReport> {
   // Entry-level synchronous gates (outside every loop).
+  // 240-J-r3: only an explicit Boolean false means execution. Any other value
+  // from a direct JS caller (undefined, null, 0, omitted) is a dry-run preview,
+  // and every branch / return below uses this ONE normalized local.
+  const dryRun = input.dryRun !== false;
   const irreversibleSelected =
     input.categories.includes("ephemeralOrphans") ||
     input.categories.includes("uncleanedNativeResiduals");
   if (
-    input.dryRun === false &&
+    !dryRun &&
     irreversibleSelected &&
     (!input.confirmTargetIds || input.confirmTargetIds.length === 0)
   ) {
     throw new Error(HARD_DELETE_CONFIRM_ERROR);
   }
+  // Third defense layer (240-J-r3): same caps and residual-ref validation as
+  // OperationManager.start / op.start, enforced even for direct callers and previews.
+  validateRepairConfirmationBounds(input);
   if (
-    input.dryRun === false &&
+    !dryRun &&
     input.categories.includes("uncleanedNativeResiduals") &&
     (!input.confirmResidualRefs || input.confirmResidualRefs.length === 0)
   ) {
@@ -394,14 +460,14 @@ export async function runConsistencyRepair(
       for (const item of report.orphanWorkspaceAgents) keys.add(item.agentId);
     } else if (category === "crossHostOrphanChildren") {
       for (const item of report.crossHostOrphanChildren) {
-        if (input.dryRun || item.classification === "orphan") keys.add(item.agentId);
+        if (dryRun || item.classification === "orphan") keys.add(item.agentId);
       }
     } else if (category === "ephemeralOrphans") {
       for (const item of report.ephemeralOrphans) {
-        if (input.dryRun || confirmIds.has(item.nativeSessionId)) keys.add(item.nativeSessionId);
+        if (dryRun || confirmIds.has(item.nativeSessionId)) keys.add(item.nativeSessionId);
       }
     } else if (category === "uncleanedNativeResiduals") {
-      if (input.dryRun) {
+      if (dryRun) {
         for (const item of report.uncleanedNativeResiduals) {
           keys.add(item.ref ? item.ref.recordId : item.agentId);
         }
@@ -419,7 +485,7 @@ export async function runConsistencyRepair(
 
   if (signal?.aborted) {
     onProgress?.({ phase: "finalizing" });
-    return { dryRun: input.dryRun, results };
+    return { dryRun, results };
   }
   onProgress?.({
     phase: "running",
@@ -482,7 +548,7 @@ export async function runConsistencyRepair(
   };
 
   const archiveRepairSelected =
-    !input.dryRun &&
+    !dryRun &&
     dependencies.archiveAgent !== undefined &&
     (input.categories.includes("orphanWorkspaceAgents") ||
       input.categories.includes("crossHostOrphanChildren"));
@@ -507,7 +573,7 @@ export async function runConsistencyRepair(
       for (const item of report.orphanWorkspaceAgents) {
         if (signal?.aborted) break;
         const action = "归档所属工作区已归档或缺失的会话";
-        if (input.dryRun) {
+        if (dryRun) {
           pushWithProgress(category, item.agentId, action, "planned");
           continue;
         }
@@ -573,7 +639,7 @@ export async function runConsistencyRepair(
           pushWithProgress(category, item.agentId, action, "skipped", `parent unverified (${item.reason}); not repairable`);
           continue;
         }
-        if (input.dryRun) {
+        if (dryRun) {
           pushWithProgress(category, item.agentId, action, "planned");
           continue;
         }
@@ -650,7 +716,7 @@ export async function runConsistencyRepair(
       for (const item of report.ephemeralOrphans) {
         if (signal?.aborted) break;
         const action = `删除临时空壳孤儿（${item.reason}）`;
-        if (input.dryRun) {
+        if (dryRun) {
           pushWithProgress(
             category,
             item.nativeSessionId,
@@ -709,7 +775,7 @@ export async function runConsistencyRepair(
       }
     } else if (category === "uncleanedNativeResiduals") {
       const action = "清理原生会话残余";
-      if (input.dryRun) {
+      if (dryRun) {
         for (const item of report.uncleanedNativeResiduals) {
           if (signal?.aborted) break;
           const ref = item.ref;
@@ -864,7 +930,7 @@ export async function runConsistencyRepair(
       }))
     : undefined;
   return {
-    dryRun: input.dryRun,
+    dryRun,
     results,
     ...(residualGenerations && residualGenerations.length > 0 ? { residualGenerations } : {}),
   };

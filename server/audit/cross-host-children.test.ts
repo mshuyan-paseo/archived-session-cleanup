@@ -284,3 +284,46 @@ describe("candidate filtering and connection reuse", () => {
     expect(fixture.disposeSpies.get("srv_remote")).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("240-J-r3 AbortSignal stops read-only cross-host traversal", () => {
+  test("an already-aborted signal returns immediately without hosts.list or any remote client", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fixture = makeFixture({
+      localAgents: [crossChild("child-1", "srv_a", "parent-a")],
+      hosts: [{ serverId: "srv_a" }],
+      remoteLists: { srv_a: [record("parent-a", { archivedAt: "2026-12-09T00:00:00.000Z" })] },
+    });
+    const result = await collectCrossHostOrphanChildren({ ...fixture.deps, signal: controller.signal });
+    expect(result).toEqual({ items: [], warnings: [] });
+    expect(fixture.deps.paseo.hosts.list).not.toHaveBeenCalled();
+    expect(fixture.clientSpy).not.toHaveBeenCalled();
+  });
+
+  test("abort while the first parent host is queried returns early: no classification and no later host client", async () => {
+    const controller = new AbortController();
+    const fixture = makeFixture({
+      localAgents: [
+        crossChild("child-a", "srv_a", "parent-a"),
+        crossChild("child-b", "srv_b", "parent-b"),
+      ],
+      hosts: [{ serverId: "srv_a" }, { serverId: "srv_b" }],
+    });
+    const listAgents = fixture.deps.gateway.listAgents as unknown as ReturnType<typeof vi.fn>;
+    listAgents.mockImplementation(async (api: PaseoApi) => {
+      const serverId = (api as unknown as { __serverId?: string }).__serverId;
+      if (serverId === "srv_a") {
+        controller.abort();
+        return [record("parent-a", { archivedAt: "2026-12-09T00:00:00.000Z" })];
+      }
+      return [record("parent-b", { archivedAt: "2026-12-09T00:00:00.000Z" })];
+    });
+    const result = await collectCrossHostOrphanChildren({ ...fixture.deps, signal: controller.signal });
+    expect(fixture.clientSpy).toHaveBeenCalledTimes(1);
+    expect(fixture.clientSpy).toHaveBeenCalledWith("srv_a");
+    expect(listAgents).toHaveBeenCalledTimes(1);
+    expect(result.items).toEqual([]);
+    // The in-flight remote api is still disposed even on cancellation.
+    expect(fixture.disposeSpies.get("srv_a")).toHaveBeenCalledTimes(1);
+  });
+});

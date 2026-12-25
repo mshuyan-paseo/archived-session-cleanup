@@ -36,6 +36,8 @@ export interface CrossHostChildrenDependencies {
   gateway: PaseoGateway;
   /** Local full agent list from the shared audit snapshot. */
   agents: readonly PaseoAgentRecord[];
+  /** Cooperative cancellation for the read-only audit (240-J-r3). */
+  signal?: AbortSignal;
 }
 
 export interface CrossHostChildrenResult {
@@ -46,12 +48,16 @@ export interface CrossHostChildrenResult {
 interface ParentHostCacheEntry {
   agents?: PaseoAgentRecord[];
   error?: string;
+  /** The shared audit signal was aborted while this host was being queried. */
+  aborted?: boolean;
 }
 
 export async function collectCrossHostOrphanChildren(
   dependencies: CrossHostChildrenDependencies,
 ): Promise<CrossHostChildrenResult> {
   const warnings: string[] = [];
+  const signal = dependencies.signal;
+  if (signal?.aborted) return { items: [], warnings };
   let directory;
   try {
     directory = await dependencies.paseo.hosts.list();
@@ -63,6 +69,7 @@ export async function collectCrossHostOrphanChildren(
       ],
     };
   }
+  if (signal?.aborted) return { items: [], warnings };
   const selfServerId = directory.self.serverId;
 
   const candidates = dependencies.agents.filter((agent) => {
@@ -83,12 +90,17 @@ export async function collectCrossHostOrphanChildren(
   async function parentHostAgents(parentServerId: string): Promise<ParentHostCacheEntry> {
     const cached = parentCache.get(parentServerId);
     if (cached) return cached;
+    if (signal?.aborted) return { aborted: true };
     let entry: ParentHostCacheEntry;
     let remoteApi: PaseoApi | null = null;
     try {
       remoteApi = await dependencies.paseo.hosts.client(parentServerId);
-      entry = { agents: await dependencies.gateway.listAgents(remoteApi) };
+      if (signal?.aborted) return { aborted: true };
+      const agents = await dependencies.gateway.listAgents(remoteApi);
+      if (signal?.aborted) return { aborted: true };
+      entry = { agents };
     } catch (error) {
+      if (signal?.aborted) return { aborted: true };
       entry = { error: errorMessage(error, "unknown error") };
     } finally {
       if (remoteApi) await remoteApi.dispose().catch(() => {});
@@ -105,6 +117,7 @@ export async function collectCrossHostOrphanChildren(
 
   const items: CrossHostOrphanChild[] = [];
   for (const child of candidates) {
+    if (signal?.aborted) break;
     const parentServerId = child.labels![PARENT_SERVER_LABEL]!;
     const parentAgentId = child.labels?.[PARENT_AGENT_LABEL];
     const host = hostByServerId.get(parentServerId);
@@ -129,6 +142,7 @@ export async function collectCrossHostOrphanChildren(
       continue;
     }
     const cached = await parentHostAgents(parentServerId);
+    if (signal?.aborted || cached.aborted) break;
     if (cached.error || !cached.agents) {
       items.push({ ...base, classification: "unverified", reason: "parent_query_failed" });
       continue;

@@ -408,9 +408,14 @@ export const operationSnapshotSchema = z.object({
  * The repair variant is the ONLY transport gate for consistency repair
  * (dispatch 240-J-r2 removed the synchronous RPC). Its irreversible-
  * confirmation gate is re-checked by `runConsistencyRepair` and again at
- * `OperationManager.start`: dryRun:false with an irreversible category
- * requires a non-empty confirmTargetIds list, and residual cleanup additionally
- * requires non-empty valid `{recordId, generation}` refs.
+ * `OperationManager.start` using the same shared bounds validator: every
+ * confirmation array (confirmTargetIds / confirmResidualGenerations /
+ * confirmResidualRefs) is capped at MAX_OPERATION_TARGETS, every residual ref
+ * must be a valid `{recordId, generation}` pair even on previews, only an
+ * explicit dryRun:false executes (undefined/omitted is normalized to preview),
+ * dryRun:false with an irreversible category requires a non-empty
+ * confirmTargetIds list, and residual cleanup additionally requires non-empty
+ * valid confirmResidualRefs.
  */
 const operationRepairInputSchema = z
   .object({

@@ -1416,4 +1416,59 @@ describe("resolveWorkspaceStatuses (W3: official workspace membership)", () => {
     expect(resolution.warnings.some((warning) => warning.includes("disposed"))).toBe(true);
     expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
   });
+
+  test("240-J-r3: an already-aborted audit signal returns before active-list pagination or any archive probe", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([workspaceDescriptor("ws-a")], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+    const controller = new AbortController();
+    controller.abort();
+
+    const resolution = await gateway.resolveWorkspaceStatuses(
+      paseo,
+      ["ws-a", "ws-archived", "ws-gone"],
+      controller.signal,
+    );
+
+    expect(resolution.statuses.size).toBe(0);
+    expect(resolution.warnings).toEqual([]);
+    expect(list).not.toHaveBeenCalled();
+    expect(daemon.listArchivedWorkspaces).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    await gateway.dispose();
+  });
+
+  test("240-J-r3: abort during the first workspace archive probe stops before later workspace probes", async () => {
+    const list = vi.fn(async (_options?: WorkspaceListOptions) =>
+      workspaceListResult([], { hasMore: false, nextCursor: null }),
+    );
+    const daemon = makeFakeDaemon();
+    const controller = new AbortController();
+    daemon.listArchivedWorkspaces.mockImplementation(async (options: { workspaceId?: string }) => {
+      if (options.workspaceId === "ws-first") controller.abort();
+      return options.workspaceId === "ws-first"
+        ? { workspaces: [], hasMore: false }
+        : { workspaces: [], hasMore: false };
+    });
+    const { paseo, gateway } = makeMembershipGateway(list, daemon);
+
+    const resolution = await gateway.resolveWorkspaceStatuses(
+      paseo,
+      ["ws-first", "ws-second", "ws-third"],
+      controller.signal,
+    );
+
+    expect(daemon.listArchivedWorkspaces).toHaveBeenCalledTimes(1);
+    expect(daemon.listArchivedWorkspaces).toHaveBeenCalledWith({
+      workspaceId: "ws-first",
+      limit: 1,
+      includeBackground: true,
+    });
+    // The cancelled in-flight probe is not classified; later workspaces were never probed.
+    expect(resolution.statuses.size).toBe(0);
+    expect(resolution.warnings).toEqual([]);
+    await gateway.dispose();
+  });
 });

@@ -35,7 +35,6 @@
 import type { PaseoApi } from "@getpaseo/client";
 
 import {
-  isResidualRef,
   MAX_OPERATION_TARGETS,
   startOperationRpc,
   type OperationProgress,
@@ -45,9 +44,12 @@ import {
 import { sanitizeDisplayError } from "../shared/sanitize";
 import {
   HARD_DELETE_CONFIRM_ERROR,
+  OPERATION_TARGETS_ERROR,
   RESIDUAL_CONFIRMATION_REQUIRED_ERROR,
+  RESIDUAL_REF_INVALID_ERROR,
   runConsistencyAudit,
   runConsistencyRepair,
+  validateRepairConfirmationBounds,
   type AuditDependencies,
 } from "./audit/reconciler";
 import {
@@ -59,11 +61,8 @@ import {
 export const OPERATION_BUSY_ERROR =
   "已有任务正在运行，请等待当前任务完成或取消后再试";
 
-const OPERATION_TARGETS_ERROR = `单次任务目标数不能超过 ${MAX_OPERATION_TARGETS} 项`;
-
-/** 240-J-r2: direct OperationManager callers get the same residual-ref validation as op.start. */
-export const RESIDUAL_REF_INVALID_ERROR =
-  "Residual cleanup requires valid confirmResidualRefs ({recordId, generation}) from a fresh dry-run preview; refresh and preview again";
+// 240-J-r3: shared with the runConsistencyRepair third defense layer.
+export { OPERATION_TARGETS_ERROR, RESIDUAL_REF_INVALID_ERROR };
 
 /** 229-5: dispose waits at most this long for already-committed work to settle. */
 export const OPERATION_DISPOSE_WAIT_MS = 5_000;
@@ -196,19 +195,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       ) {
         throw new Error(HARD_DELETE_CONFIRM_ERROR);
       }
-      const overLimit =
-        (input.confirmTargetIds?.length ?? 0) > MAX_OPERATION_TARGETS ||
-        (input.confirmResidualGenerations?.length ?? 0) > MAX_OPERATION_TARGETS ||
-        (input.confirmResidualRefs?.length ?? 0) > MAX_OPERATION_TARGETS;
-      if (overLimit) {
-        throw new Error(OPERATION_TARGETS_ERROR);
-      }
-      if (
-        input.confirmResidualRefs !== undefined &&
-        !input.confirmResidualRefs.every((ref) => isResidualRef(ref))
-      ) {
-        throw new Error(RESIDUAL_REF_INVALID_ERROR);
-      }
+      validateRepairConfirmationBounds(input);
       // 229-5: residual cleanup is confirmed only by recordId+generation refs.
       if (
         input.dryRun === false &&

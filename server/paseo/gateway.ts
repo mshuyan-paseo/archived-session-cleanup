@@ -286,10 +286,13 @@ export interface PaseoGateway {
    * (`{ workspaceId, limit: 1, includeBackground: true }`, exact id match).
    * Never throws: a failed active list marks ALL ids `unknown` (with a
    * warning), a failed per-id probe marks only that id `unknown`.
+   * 240-J-r3: an optional audit AbortSignal stops pagination and the serial
+   * per-workspace archive probes early, returning only completed statuses.
    */
   resolveWorkspaceStatuses(
     paseo: PaseoApi,
     workspaceIds: readonly string[],
+    signal?: AbortSignal,
   ): Promise<WorkspaceStatusResolution>;
   /**
    * Long-lived observation on the same managed connection; returns an
@@ -481,15 +484,17 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
    * keeps background workspaces in the membership set; the same pagination
    * guards as `listAgents` apply (stalled cursor / runaway page count throw).
    */
-  async function paginateActiveWorkspaceIds(api: PaseoApi): Promise<Set<string>> {
+  async function paginateActiveWorkspaceIds(api: PaseoApi, signal?: AbortSignal): Promise<Set<string>> {
     const ids = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
+      if (signal?.aborted) return ids;
       const result: PaseoWorkspaceListResult = await api.workspaces.list({
         includeBackground: true,
         filter: { includeBackground: true, includeInternal: false },
         page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
       });
+      if (signal?.aborted) return ids;
       for (const workspace of result.entries) ids.add(workspace.id);
       if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return ids;
       if (result.pageInfo.nextCursor === cursor) {
@@ -503,11 +508,13 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   async function resolveWorkspaceStatuses(
     _paseo: PaseoApi,
     workspaceIds: readonly string[],
+    signal?: AbortSignal,
   ): Promise<WorkspaceStatusResolution> {
     const uniqueIds = [...new Set(workspaceIds)];
     const statuses = new Map<string, WorkspaceMembershipStatus>();
     const warnings: string[] = [];
     if (uniqueIds.length === 0) return { statuses, warnings };
+    if (signal?.aborted) return { statuses, warnings };
 
     // Fail-safe gate: without a COMPLETE active list, membership cannot be
     // verified — no id may be classified (least of all as `missing`).
@@ -520,19 +527,22 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       const daemon = await ensureClient();
       const api = apiFactory(daemon, new AbortController().signal);
       try {
-        activeWorkspaceIds = await paginateActiveWorkspaceIds(api);
+        activeWorkspaceIds = await paginateActiveWorkspaceIds(api, signal);
       } finally {
         await api.dispose().catch(() => {});
       }
     } catch (error) {
+      if (signal?.aborted) return { statuses, warnings };
       warnings.push(
         `workspace list failed: ${sanitizeDisplayError(error, "unknown error")}; workspace membership cannot be verified (fail-safe: no session marked workspace_missing)`,
       );
       for (const id of uniqueIds) statuses.set(id, "unknown");
       return { statuses, warnings };
     }
+    if (signal?.aborted) return { statuses, warnings };
 
     for (const id of uniqueIds) {
+      if (signal?.aborted) break;
       if (activeWorkspaceIds.has(id)) {
         statuses.set(id, "active");
         continue;
@@ -545,11 +555,13 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
           limit: 1,
           includeBackground: true,
         });
+        if (signal?.aborted) break;
         // Exact id match only: a fuzzy/partial response must never pass as
         // this workspace's archive record.
         const archived = result.workspaces.some((workspace) => workspace.workspaceId === id);
         statuses.set(id, archived ? "archived" : "missing");
       } catch (error) {
+        if (signal?.aborted) break;
         // RPC failure is UNKNOWN, never missing: the audit must not offer a
         // repair for a workspace whose state could not be verified.
         statuses.set(id, "unknown");
