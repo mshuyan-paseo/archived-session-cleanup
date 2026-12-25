@@ -63,7 +63,8 @@ import {
 /**
  * Kept re-export for backward compatibility: the screen itself no longer
  * batches (background operations submit the whole selection at once), but
- * legacy callers of the synchronous RPCs still use client/batch.ts.
+ * legacy callers of the still-registered synchronous consistency-repair RPC
+ * still use `submitInBatches` from client/batch.ts.
  */
 export { CLIENT_BATCH_SIZE } from "./batch";
 

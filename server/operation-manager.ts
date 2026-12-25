@@ -23,9 +23,10 @@
  *    checks the signal before every next target, lets an already-started
  *    target finish cleanly (including its immediate audit-log write) and
  *    closes as `cancelled` with the partial results preserved;
- *  - background repair/cleanup run with infinite time budget and batch limits
- *    (bounded by MAX_OPERATION_TARGETS + cancellation instead of the host RPC
- *    cap), so a 119-item brain_orphan confirmation completes in ONE task;
+ *  - background repair/cleanup are not bound by the legacy synchronous RPC
+ *    time budgets or batch limits (bounded by MAX_OPERATION_TARGETS +
+ *    cancellation instead of the host RPC cap), so a 119-item brain_orphan
+ *    confirmation completes in ONE task;
  *  - `dispose` aborts any running task and AWAITS its settlement before the
  *    gateway is disposed, so plugin unload never leaves a dangling promise or
  *    an unhandled rejection.
@@ -157,7 +158,6 @@ export function createOperationManager(options: OperationManagerOptions): Operat
         const outcome = await cleanupArchivedSessions(input.agentIds, {
           ...options.createCleanupDependencies({ paseo, signal, onProgress }),
           signal,
-          budgetMs: Number.POSITIVE_INFINITY,
         });
         snapshot.cleanupResults = outcome.results;
       }

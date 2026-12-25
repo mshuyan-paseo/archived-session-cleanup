@@ -2,11 +2,11 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 /**
- * P2-C: one cleanup RPC carries at most this many agent ids. A large
- * selection is split into batches by the client (CLIENT_BATCH_SIZE=25) so a
- * single request can never become an unbounded, timeout-prone mega-call. The
- * server contract rejects an over-limit batch outright; the consistency repair
- * RPC applies the same cap to its confirmed hard-delete targets.
+ * P2-C: the legacy synchronous consistency-repair RPC carries at most this
+ * many confirmed hard-delete targets per call; the contract rejects an
+ * over-limit list outright. Cleanup no longer has a synchronous RPC (dispatch
+ * 240-J): the settings screen and every current caller use the background
+ * operations below, whose cap is MAX_OPERATION_TARGETS.
  */
 export const MAX_BATCH_SIZE = 200;
 
@@ -133,24 +133,6 @@ export const listArchivedSessions = defineRpc({
   input: z.object({}),
   output: z.object({
     items: z.array(archivedSessionItemSchema),
-  }),
-});
-
-export const cleanupArchivedSessions = defineRpc({
-  name: "archived-cleanup.cleanup",
-  input: z.object({
-    agentIds: z.array(z.string()).min(1).max(MAX_BATCH_SIZE),
-  }),
-  output: z.object({
-    results: z.array(cleanupResultSchema),
-    /**
-     * A2-4.2: the server stops starting new items once the batch time budget
-     * is exhausted. `truncated` marks that early stop and `remainingIds` lists
-     * the never-started ids in input order so the client can offer a continue.
-     * Defaults keep responses from older servers (without these fields) valid.
-     */
-    truncated: z.boolean().default(false),
-    remainingIds: z.array(z.string()).default([]),
   }),
 });
 
@@ -324,8 +306,9 @@ export const consistencyRepairRpc = defineRpc({
        * P4 hard-delete gate: required (non-empty) when executing irreversible
        * categories (`ephemeralOrphans`, `uncleanedNativeResiduals`) with
        * `dryRun: false`. Only targetIds in this set may be deleted. The list
-       * is capped at MAX_BATCH_SIZE so one repair RPC stays within the same
-       * time budget as a cleanup batch (the client splits larger previews).
+       * is capped at MAX_BATCH_SIZE so one legacy synchronous repair RPC stays
+       * within its bounded view budget (background repair uses
+       * MAX_OPERATION_TARGETS instead).
        */
       confirmTargetIds: z.array(z.string()).max(MAX_BATCH_SIZE).optional(),
       /**
@@ -429,8 +412,10 @@ export type ResidualRecheckReport = z.output<typeof recheckResidualRpc.output>;
 // while the plugin kept deleting in the background. The three RPCs below are
 // all <50ms fast-return: `op.start` validates + registers a background task
 // and returns its snapshot immediately, `op.status` polls progress, and
-// `op.cancel` requests cooperative cancellation. The four legacy RPCs above
-// stay 100% backward compatible (their synchronous budgets converge to 20s).
+// `op.cancel` requests cooperative cancellation. Dispatch 240-J removed the
+// legacy synchronous cleanup RPC entirely; the remaining synchronous audit /
+// repair RPCs above keep their own bounded view budgets, and the read-only
+// residual recheck is a single inspect.
 // ---------------------------------------------------------------------------
 
 /**

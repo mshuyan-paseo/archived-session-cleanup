@@ -401,7 +401,6 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
     const outcome = await cleanupArchivedSessions(["archived-target"], {
       gateway,
       engine,
-      now: () => 0,
     });
 
     expect(outcome.results[0]).toMatchObject({ status: "provider_shared", agentId: "archived-target" });
@@ -441,7 +440,7 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       gateway,
       getAdapter: () => adapter,
     });
-    const outcome = await cleanupArchivedSessions(["pl-archived"], { gateway, engine, now: () => 0 });
+    const outcome = await cleanupArchivedSessions(["pl-archived"], { gateway, engine });
     expect(outcome.results[0]).toMatchObject({ status: "deleted", agentId: "pl-archived" });
     expect(outcome.results[0]!.receipt).toMatchObject({ status: "deleted", providerDeleted: true, paseoDeleted: true });
     expect(purge).toHaveBeenCalledTimes(1);

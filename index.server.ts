@@ -3,7 +3,6 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 
 import {
   cancelOperationRpc,
-  cleanupArchivedSessions,
   consistencyAuditRpc,
   consistencyRepairRpc,
   getOperationStatusRpc,
@@ -28,7 +27,6 @@ import { createSessionObserver } from "./server/state/session-observer";
 import { sanitizeErrorForLog } from "./shared/sanitize";
 import { handleSanitized } from "./server/rpc-sanitize";
 import {
-  cleanupArchivedSessions as cleanupArchivedSessionsService,
   listArchivedSessions as listArchivedSessionsService,
 } from "./server/service";
 import type { AdapterDependencies } from "./server/adapters/types";
@@ -55,11 +53,12 @@ function cleanupAuditStatus(status: CleanupResult["status"]): DeletionAuditStatu
 }
 
 /**
- * Legacy per-item audit writer for results produced outside the record engine
- * (instant not_found / not_archived skips in the scheduler). Every result that
- * carries an authoritative engine `receipt` was already appended by the
- * engine's own audit sink (recordId/generation/attemptId/verdict/notice), so
- * it is never duplicated here.
+ * Per-item audit writer for results produced outside the record engine
+ * (instant not_found / not_archived skips in the background cleanup
+ * scheduler). Every result that carries an authoritative engine `receipt` was
+ * already appended by the engine's own audit sink
+ * (recordId/generation/attemptId/verdict/notice), so it is never duplicated
+ * here.
  */
 async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
   if (result.receipt) return;
@@ -222,16 +221,6 @@ export default function contribute(server: PluginServerContext) {
   handleSanitized(server, listArchivedSessions, async (_input, context) => ({
     items: await listArchivedSessionsService(context.paseo, gateway),
   }));
-
-  handleSanitized(server, cleanupArchivedSessions, async ({ agentIds }, context) => {
-    const { results, truncated, remainingIds } = await cleanupArchivedSessionsService(agentIds, {
-      gateway,
-      engine: taskEngine(context.paseo, true),
-      liveListGuard,
-      onResult: appendCleanupResultAudit,
-    });
-    return { results, truncated, remainingIds };
-  });
 
   handleSanitized(server, consistencyAuditRpc, async (_input, context) =>
     runConsistencyAudit({

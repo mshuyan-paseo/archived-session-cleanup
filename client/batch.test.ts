@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 
 import { MAX_BATCH_SIZE } from "../shared/contracts";
-import { callInBatches, CLIENT_BATCH_SIZE, submitInBatches } from "./batch";
+import { CLIENT_BATCH_SIZE, submitInBatches } from "./batch";
 
 /**
  * v0.6.1: `submitInBatches` serves RPCs WITHOUT truncation semantics (the
@@ -118,21 +118,5 @@ describe("submitInBatches", () => {
     expect(observed).toHaveLength(25);
     expect(observed.map((result) => result.id)).toEqual(ids.slice(0, 25));
     expect(observed.every((result) => result.status === "repaired")).toBe(true);
-  });
-});
-
-describe("callInBatches (cleanup truncation semantics, unchanged)", () => {
-  test("a truncated batch stops the run and returns the disjoint remainder", async () => {
-    const ids = Array.from({ length: 60 }, (_, index) => `id-${index}`);
-    const { results, remainingIds } = await callInBatches(
-      async ({ agentIds }) => ({
-        results: agentIds.slice(0, 10),
-        truncated: true,
-        remainingIds: agentIds.slice(10),
-      }),
-      ids,
-    );
-    expect(results).toEqual(ids.slice(0, 10));
-    expect(remainingIds).toEqual(ids.slice(10));
   });
 });

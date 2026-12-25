@@ -102,7 +102,7 @@ describe("232-B runtime with REAL registry adapters", () => {
         engines.push(`${entry.action}:${entry.status}`);
       },
     });
-    const outcome = await cleanupArchivedSessions(["agent-dsh"], { gateway, engine, budgetMs: 20_000, now: () => 0 });
+    const outcome = await cleanupArchivedSessions(["agent-dsh"], { gateway, engine });
     expect(outcome.results).toHaveLength(1);
     expect(outcome.results[0]).toMatchObject({
       agentId: "agent-dsh",

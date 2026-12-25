@@ -189,14 +189,10 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway,
         engine,
-        budgetMs: 20_000,
-        now: () => 0,
         onResult: (result) => {
           seen.push(result);
         },
       });
-      expect(outcome.remainingIds).toEqual([]);
-      expect(outcome.truncated).toBe(false);
       expect(outcome.results).toHaveLength(1);
       const result = outcome.results[0]!;
       expect(result).toMatchObject({
@@ -239,7 +235,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine,
-        now: () => 0,
       });
       expect(adapter.purge).not.toHaveBeenCalled();
       expect(deleted).toEqual(["a1"]);
@@ -270,7 +265,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine,
-        now: () => 0,
       });
       expect(deleted).toEqual([]);
       expect(adapter.purge).toHaveBeenCalledTimes(1);
@@ -303,7 +297,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway: gatewayOf([liveRecord("a1", { provider: "dsh", archivedAt: ARCHIVED_AT })]),
         engine,
-        now: () => 0,
       });
       expect(deleted).toEqual([]);
       expect(outcome.results[0]!.status).toBe("provider_failed");
@@ -335,7 +328,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine,
-        now: () => 0,
       });
       expect(outcome.results[0]).toMatchObject({
         status: "deleted",
@@ -361,8 +353,7 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
         const outcome = await cleanupArchivedSessions(["a1"], {
           gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
           engine,
-          now: () => 0,
-        });
+          });
         expect(adapter.purge).not.toHaveBeenCalled();
         expect(deletePaseoAgent).not.toHaveBeenCalled();
         const result = outcome.results[0]!;
@@ -391,7 +382,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["a1"], {
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine,
-        now: () => 0,
       });
       expect(deletePaseoAgent).not.toHaveBeenCalled();
       expect(outcome.results[0]!.receipt).toMatchObject({
@@ -403,7 +393,7 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
     });
   });
 
-  it("cancellation before any work returns remainingIds and starts nothing; committed purge still settles", async () => {
+  it("cancellation before any work starts nothing; committed purge still settles", async () => {
     await withLedger("svc-cancel", async (ledger) => {
       const adapter = fakeAdapter({
         inspect: async () => ({ verdict: "present", residues: [{ category: "x", location: "y" }] }),
@@ -416,11 +406,8 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine,
         signal: alreadyAborted.signal,
-        now: () => 0,
       });
       expect(none.results).toEqual([]);
-      expect(none.remainingIds).toEqual(["a1"]);
-      expect(none.truncated).toBe(true);
       expect(adapter.inspect).not.toHaveBeenCalled();
       expect(adapter.purge).not.toHaveBeenCalled();
 
@@ -448,7 +435,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
         gateway: gatewayOf([liveRecord("a1", { archivedAt: ARCHIVED_AT })]),
         engine: slowEngine,
         signal: controller.signal,
-        now: () => 0,
       });
       while (slowAdapter.purge.mock.calls.length === 0) await new Promise((r) => setTimeout(r, 1));
       controller.abort();
@@ -465,28 +451,27 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
     });
   });
 
-  it("budget stops starting new serial items; results keep input order and remainingIds lists the rest", async () => {
-    await withLedger("svc-budget", async (ledger) => {
-      let clock = 0;
+  it("cancellation between serial items stops starting new ones; results keep input order", async () => {
+    await withLedger("svc-cancel-between", async (ledger) => {
+      const controller = new AbortController();
       const adapter = fakeAdapter({ id: "codex", inspect: async () => ({ verdict: "clean" }) });
       const deleted: string[] = [];
       const engine = makeEngine(ledger, adapter, {
         deletePaseoAgent: async (record) => {
           deleted.push(record.id);
-          clock += 25;
+          controller.abort();
         },
       });
       const records = ["c1", "c2", "c3"].map((id) => liveRecord(id, { provider: "codex", archivedAt: ARCHIVED_AT }));
       const outcome = await cleanupArchivedSessions(["c1", "c2", "c3"], {
         gateway: gatewayOf(records),
         engine,
-        budgetMs: 20,
-        now: () => clock,
+        signal: controller.signal,
       });
       expect(outcome.results.map((r) => r.agentId)).toEqual(["c1"]);
-      expect(outcome.remainingIds).toEqual(["c2", "c3"]);
-      expect(outcome.truncated).toBe(true);
+      expect(outcome.results[0]).toMatchObject({ status: "deleted", paseoDeleted: true });
       expect(deleted).toEqual(["c1"]);
+      expect(adapter.inspect).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -502,7 +487,6 @@ describe("232-B cleanupArchivedSessions delegates every archived target to the e
       const outcome = await cleanupArchivedSessions(["missing", "live"], {
         gateway: gatewayOf([liveRecord("live", { archivedAt: null })]),
         engine,
-        now: () => 0,
       });
       expect(outcome.results.map((r) => [r.agentId, r.status, r.receipt])).toEqual([
         ["missing", "not_found", undefined],

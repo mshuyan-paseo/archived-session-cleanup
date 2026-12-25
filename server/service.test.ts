@@ -77,7 +77,6 @@ describe("232-B cleanup scheduler (engine port)", () => {
     const pending = cleanupArchivedSessions(ids, {
       gateway: gatewayOf(records),
       engine,
-      now: () => 0,
       onProgress: (update) => progress.push(update as Record<string, unknown>),
       onResult: (result) => {
         settled.push(result.agentId);
@@ -99,8 +98,6 @@ describe("232-B cleanup scheduler (engine port)", () => {
     expect(maxActive).toBe(CLEANUP_CONCURRENCY);
     expect(outcome.results.map((r) => r.agentId)).toEqual(ids);
     expect(outcome.results.every((r) => r.status === "deleted" && r.receipt?.status === "deleted")).toBe(true);
-    expect(outcome.truncated).toBe(false);
-    expect(outcome.remainingIds).toEqual([]);
     expect(settled).toHaveLength(6);
     expect(new Set(settled)).toEqual(new Set(ids));
     const finalCounters = progress.filter((entry) => entry.processed === 6).pop();
@@ -119,7 +116,6 @@ describe("232-B cleanup scheduler (engine port)", () => {
     const outcome = await cleanupArchivedSessions(["np"], {
       gateway: gatewayOf([record("np", "dsh", { persistence: null })]),
       engine,
-      now: () => 0,
     });
     expect(calls).toEqual([{ id: "np", provider: "dsh", cwd: "C:\\project", archivedAt: ARCHIVED_AT, persistence: null }]);
     expect(outcome.results[0]).toMatchObject({
@@ -145,7 +141,6 @@ describe("232-B cleanup scheduler (engine port)", () => {
         }),
       ]),
       engine,
-      now: () => 0,
     });
     expect(calls[0]?.persistence).toEqual({ provider: "dsh", sessionId: "native-real" });
   });
@@ -165,15 +160,12 @@ describe("232-B cleanup scheduler (engine port)", () => {
     const outcome = await cleanupArchivedSessions(ids, {
       gateway: gatewayOf(records),
       engine,
-      budgetMs: Number.POSITIVE_INFINITY,
-      now: () => 0,
     });
     expect(perItem).not.toHaveBeenCalled();
     expect(batch).toHaveBeenCalledTimes(2);
     expect(batch.mock.calls.map((call) => call[0].length)).toEqual([25, 1]);
     expect(outcome.results.map((r) => r.agentId)).toEqual(ids);
     expect(outcome.results.every((r) => r.status === "deleted")).toBe(true);
-    expect(outcome.remainingIds).toEqual([]);
   });
 
   it("falls back to engine.cleanupArchived for Antigravity only when the engine exposes no batch entry", async () => {
@@ -181,7 +173,6 @@ describe("232-B cleanup scheduler (engine port)", () => {
     const outcome = await cleanupArchivedSessions(["ag-1", "ag-2"], {
       gateway: gatewayOf([record("ag-1", "antigravity"), record("ag-2", "antigravity")]),
       engine: { cleanupArchived: perItem },
-      now: () => 0,
     });
     expect(perItem).toHaveBeenCalledTimes(2);
     expect(outcome.results.map((r) => [r.agentId, r.status])).toEqual([

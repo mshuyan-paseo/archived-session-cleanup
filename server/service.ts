@@ -2,9 +2,11 @@
  * Archived-session RPC services (dispatch 232-B / 229-5).
  *
  * The scheduler keeps the proven Fix-ASC-Speedup shape — input-order results,
- * immediate per-item audit/progress, a wall-clock budget, bounded concurrency
- * for independent file-based providers and a serial lane for external CLI
- * providers — but it no longer owns ANY irreversible decision:
+ * immediate per-item audit/progress, bounded concurrency for independent
+ * file-based providers and a serial lane for external CLI providers — and is
+ * driven only by background operations (dispatch 240-J removed the legacy
+ * synchronous cleanup RPC together with its wall-clock budget/truncation
+ * semantics). It no longer owns ANY irreversible decision:
  *
  *   - every target is handed to the RecordEngine (`cleanupArchived` /
  *     `cleanupArchivedBatch`); the engine alone performs the read-only
@@ -45,14 +47,11 @@ export async function listArchivedSessions(_paseo: PaseoApi, gateway: PaseoGatew
     }));
 }
 
-/** Wall-clock budget of ONE synchronous cleanup batch (host RPC cap 30s). */
-export const DEFAULT_CLEANUP_BUDGET_MS = 20_000;
-
 /** Bounded concurrency for independent file-based / no-persistence targets. */
 export const CLEANUP_CONCURRENCY = 4;
 
 /**
- * Antigravity request grouping size for the synchronous scheduler (25 ids).
+ * Antigravity request grouping size for the background scheduler (25 ids).
  * The engine's cleanupArchivedBatch only walks the slice; every target still
  * runs its own inspect → guards → commitGate → purge → fresh inspect with its
  * own official CLI invocation. R86: there is no coalesced CLI batch anymore.
@@ -62,10 +61,6 @@ const ANTIGRAVITY_BATCH_SIZE = 25;
 export interface CleanupBatchOutcome {
   /** Completed part of the batch (including instant not_found/not_archived). */
   results: CleanupResult[];
-  /** True when the time budget / cancellation stopped before the last item. */
-  truncated: boolean;
-  /** Never-started ids, in input order; empty when the batch completed. */
-  remainingIds: string[];
 }
 
 /** The subset of the RecordEngine the cleanup scheduler is allowed to call. */
@@ -76,10 +71,6 @@ export interface CleanupSessionsDependencies {
   gateway: PaseoGateway;
   /** Engine built for this task; owns every irreversible step. */
   engine: CleanupEnginePort;
-  /** Injectable batch time budget; defaults to 20s. */
-  budgetMs?: number;
-  /** Injectable millisecond clock for deterministic budget tests. */
-  now?: () => number;
   /** Cooperative cancellation for background operations. */
   signal?: AbortSignal;
   /** Live progress updates for background operations. */
@@ -154,14 +145,11 @@ export async function cleanupArchivedSessions(
   dependencies: CleanupSessionsDependencies,
 ): Promise<CleanupBatchOutcome> {
   const { gateway, engine } = dependencies;
-  const budgetMs = dependencies.budgetMs ?? DEFAULT_CLEANUP_BUDGET_MS;
-  const now = dependencies.now ?? (() => Date.now());
   const signal = dependencies.signal;
-  const startedAt = now();
   dependencies.onProgress?.({ phase: "scanning", detail: "正在读取会话列表…" });
   // One gated live-list reader shared by every guard (cache hit while healthy
   // and quiescent; real fetch otherwise; own deletes forget in place).
-  const reader = createLiveListReader(gateway, dependencies.liveListGuard, now);
+  const reader = createLiveListReader(gateway, dependencies.liveListGuard);
   const records = await gateway.listLocalAgents();
   const total = agentIds.length;
   let processed = 0;
@@ -246,7 +234,6 @@ export async function cleanupArchivedSessions(
 
   type Candidate = { index: number; original: ArchivedAgentRecord; record: ArchivedRecord };
   const agCandidates: Candidate[] = [];
-  let truncatedAt = -1;
 
   const runOne = async (candidate: Candidate): Promise<void> => {
     const { index, original, record } = candidate;
@@ -270,14 +257,9 @@ export async function cleanupArchivedSessions(
   };
 
   for (let index = 0; index < agentIds.length; index += 1) {
-    // Cooperative cancellation / budget only stop STARTING new items; an item
-    // already handed to the engine settles inside its own commitGate boundary.
+    // Cooperative cancellation only stops STARTING new items; an item already
+    // handed to the engine settles inside its own commitGate boundary.
     if (signal?.aborted) {
-      truncatedAt = index;
-      break;
-    }
-    if (index > 0 && now() - startedAt >= budgetMs) {
-      truncatedAt = index;
       break;
     }
     const agentId = agentIds[index]!;
@@ -330,7 +312,7 @@ export async function cleanupArchivedSessions(
     }
 
     // External CLI (codex / opencode / unknown): single-lane serial to avoid
-    // provider database write-lock contention; preserves input order/budget.
+    // provider database write-lock contention; preserves input order.
     await runOne(candidate);
   }
 
@@ -339,7 +321,6 @@ export async function cleanupArchivedSessions(
   // settlement. Already-started slices always finish/settle.
   for (let start = 0; start < agCandidates.length; start += ANTIGRAVITY_BATCH_SIZE) {
     if (signal?.aborted) break;
-    if ((processed > 0 || start > 0) && now() - startedAt >= budgetMs) break;
     const slice = agCandidates.slice(start, start + ANTIGRAVITY_BATCH_SIZE);
     let cursor = 0;
     const onReceipt = async (receipt: RecordReceipt, record: ArchivedRecord): Promise<void> => {
@@ -385,15 +366,12 @@ export async function cleanupArchivedSessions(
   await Promise.all(pending);
 
   const results: CleanupResult[] = [];
-  const remainingIds: string[] = [];
   for (let index = 0; index < slots.length; index += 1) {
     const slot = slots[index];
     if (slot) results.push(slot);
-    else remainingIds.push(agentIds[index]!);
   }
   dependencies.onProgress?.({ phase: "finalizing" });
-  const truncated = truncatedAt >= 0 || remainingIds.length > 0;
-  return { results, truncated, remainingIds };
+  return { results };
 }
 
 export type { CleanupOptions };

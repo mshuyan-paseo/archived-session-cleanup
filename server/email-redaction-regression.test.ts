@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 
-import { cleanupArchivedSessions, listArchivedSessions } from "../shared/contracts";
+import { getOperationStatusRpc, listArchivedSessions } from "../shared/contracts";
 import {
   sanitizeDisplayError,
   sanitizeDisplayText,
@@ -111,28 +111,41 @@ describe("production diagnostic funnels redact ordinary email addresses", () => 
       return true;
     });
 
-    handleSanitized(server as never, cleanupArchivedSessions, async () => ({
-      results: [
-        {
-          agentId: "agent-1",
-          status: "provider_failed" as const,
-          providerDeleted: false,
-          paseoDeleted: false,
-          error: MESSAGE,
-          provider: "codex",
-          nativeSessionId: "native-1",
-        },
-      ],
-      truncated: false,
-      remainingIds: [],
+    // 240-J: cleanup rows now leave the server only through the background
+    // operation snapshot (op.status), never a synchronous cleanup RPC.
+    handleSanitized(server as never, getOperationStatusRpc, async () => ({
+      operation: {
+        id: "op-1",
+        kind: "cleanup" as const,
+        status: "completed" as const,
+        startedAt: "2026-12-25T00:00:00.000Z",
+        finishedAt: "2026-12-25T00:00:01.000Z",
+        cancelRequested: false,
+        progress: { phase: "finalizing" as const, processed: 1, total: 1, succeeded: 0, skipped: 0, failed: 1, detail: null },
+        error: null,
+        auditReport: null,
+        repairReport: null,
+        cleanupResults: [
+          {
+            agentId: "agent-1",
+            status: "provider_failed" as const,
+            providerDeleted: false,
+            paseoDeleted: false,
+            error: MESSAGE,
+            provider: "codex",
+            nativeSessionId: "native-1",
+          },
+        ],
+        agentIds: ["agent-1"],
+      },
     }));
     const output = (await registered[1]!.handler({}, {})) as {
-      results: Array<{ error: string; agentId: string }>;
+      operation: { cleanupResults: Array<{ error: string; agentId: string }> };
     };
-    expect(output.results[0]!.error).not.toContain(ADDRESS);
-    expect(output.results[0]!.error).toContain("<EMAIL>");
+    expect(output.operation.cleanupResults[0]!.error).not.toContain(ADDRESS);
+    expect(output.operation.cleanupResults[0]!.error).toContain("<EMAIL>");
     // Functional fields survive the diagnostic redaction.
-    expect(output.results[0]!.agentId).toBe("agent-1");
+    expect(output.operation.cleanupResults[0]!.agentId).toBe("agent-1");
   });
 
   test("EMAIL-01 (215-A): sentence-final/dash/ellipsis/Markdown/CJK-adjacent and long-label addresses are fully masked by every shared funnel", () => {

@@ -142,7 +142,6 @@ describe("232-B operation manager", () => {
         gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
         engine: engine as never,
         signal,
-        budgetMs: Number.POSITIVE_INFINITY,
       }),
     });
     const started = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
@@ -199,7 +198,6 @@ describe("232-B operation manager", () => {
         gateway: { listLocalAgents: vi.fn(async () => [codex("a1"), codex("a2")]) } as unknown as PaseoGateway,
         engine: { cleanupArchived: startedEngine } as never,
         signal,
-        budgetMs: Number.POSITIVE_INFINITY,
       }),
     });
     const op = manager.start({ kind: "cleanup", agentIds: ["a1", "a2"] }, {} as never);
@@ -221,6 +219,94 @@ describe("232-B operation manager", () => {
       status: "deleted",
       receipt: { status: "deleted", paseoDeleted: true },
     });
+  });
+
+  it("240-J cancel while the dsh concurrency pool is full: queued targets never reach the engine and the snapshot keeps the remainder", async () => {
+    const ids = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    const started: string[] = [];
+    const releases = new Map<string, () => void>();
+    const engine = {
+      cleanupArchived: vi.fn(async (target: ArchivedRecord) => {
+        started.push(target.id);
+        await new Promise<void>((resolve) => {
+          releases.set(target.id, resolve);
+        });
+        return receipt(target.id);
+      }),
+    };
+    const manager = createOperationManager({
+      now: isoClock().now,
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+        gateway: { listLocalAgents: vi.fn(async () => ids.map(record)) } as unknown as PaseoGateway,
+        engine: engine as never,
+        signal,
+      }),
+    });
+    const op = manager.start({ kind: "cleanup", agentIds: ids }, {} as never);
+    await flush();
+    // dsh/claude/no-persistence targets share the bounded pool (4 active max).
+    expect(started).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(manager.status(op.id)?.agentIds).toEqual(ids);
+    manager.cancel(op.id);
+    for (const id of started) releases.get(id)!();
+    for (let i = 0; i < 40 && manager.status(op.id)!.status === "running"; i += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const done = manager.status(op.id)!;
+    expect(done.status).toBe("cancelled");
+    // The two queued waiters woke only to observe the abort: zero engine calls.
+    expect(started).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(engine.cleanupArchived).toHaveBeenCalledTimes(4);
+    // Already-admitted work settled truthfully; the remainder stays derivable
+    // from the snapshot (agentIds minus cleanupResults) for a later continue.
+    expect(done.cleanupResults?.map((row) => row.agentId)).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(done.cleanupResults?.every((row) => row.status === "deleted")).toBe(true);
+    expect(done.agentIds).toEqual(ids);
+  });
+
+  it("240-J plugin deactivation (dispose) aborts queued dsh targets: only the admitted four ever start", async () => {
+    const ids = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    const started: string[] = [];
+    const releases = new Map<string, () => void>();
+    const engine = {
+      cleanupArchived: vi.fn(async (target: ArchivedRecord) => {
+        started.push(target.id);
+        await new Promise<void>((resolve) => {
+          releases.set(target.id, resolve);
+        });
+        return receipt(target.id);
+      }),
+    };
+    const manager = createOperationManager({
+      now: isoClock().now,
+      createAuditDependencies: () => ({}) as AuditDependencies,
+      createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
+        gateway: { listLocalAgents: vi.fn(async () => ids.map(record)) } as unknown as PaseoGateway,
+        engine: engine as never,
+        signal,
+      }),
+    });
+    const op = manager.start({ kind: "cleanup", agentIds: ids }, {} as never);
+    await flush();
+    expect(started).toEqual(["a1", "a2", "a3", "a4"]);
+    let disposed = false;
+    const pendingDispose = manager.dispose().then(() => {
+      disposed = true;
+    });
+    await flush();
+    // dispose aborted the controller but still awaits the admitted in-flight work.
+    expect(disposed).toBe(false);
+    for (const id of started) releases.get(id)!();
+    await pendingDispose;
+    expect(disposed).toBe(true);
+    const done = manager.status(op.id)!;
+    expect(done.status).toBe("cancelled");
+    expect(started).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(engine.cleanupArchived).toHaveBeenCalledTimes(4);
+    expect(done.cleanupResults?.map((row) => row.agentId)).toEqual(["a1", "a2", "a3", "a4"]);
+    expect(done.cleanupResults?.every((row) => row.status === "deleted")).toBe(true);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["late"] }, {} as never)).toThrow(/插件已停止/);
   });
 
   it("forwards confirmResidualRefs to the repair executor and settles a receipt-bearing row", async () => {
@@ -292,7 +378,6 @@ describe("232-B operation manager", () => {
         gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
         engine: { cleanupArchived: engine.cleanupArchived } as never,
         signal,
-        budgetMs: Number.POSITIVE_INFINITY,
       }),
     });
     const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
@@ -338,8 +423,7 @@ describe("232-B operation manager", () => {
           gateway: { listLocalAgents: vi.fn(async () => [record("a1")]) } as unknown as PaseoGateway,
           engine: { cleanupArchived: engine.cleanupArchived } as never,
           signal,
-          budgetMs: Number.POSITIVE_INFINITY,
-        }),
+          }),
       });
       const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
       await vi.advanceTimersByTimeAsync(0);

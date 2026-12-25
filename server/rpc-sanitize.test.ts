@@ -26,7 +26,6 @@ import {
 import { redactHomePath } from "../shared/sanitize";
 import {
   cancelOperationRpc,
-  cleanupArchivedSessions,
   consistencyAuditRpc,
   consistencyRepairRpc,
   getOperationStatusRpc,
@@ -316,25 +315,44 @@ describe("handleSanitized: the registration boundary wraps throws and returns", 
 
   test("a returned marker in diagnostic fields is redacted; functional fields survive", async () => {
     const server = fakeServer();
-    handleSanitized(server as never, cleanupArchivedSessions, async () => ({
-      results: [{
-        agentId: "ag-1",
-        status: "provider_failed" as const,
-        providerDeleted: false,
-        paseoDeleted: false,
-        error: `fail ${POSIX_MARKER}`,
-        provider: null,
-        nativeSessionId: "sess-1",
-      }],
-      truncated: false,
-      remainingIds: [],
+    // 240-J: the background-operation path is the only cleanup surface, so the
+    // returned diagnostic marker is exercised through op.status carrying the
+    // cleanupResults rows in its snapshot.
+    handleSanitized(server as never, getOperationStatusRpc, async () => ({
+      operation: {
+        id: "op-1",
+        kind: "cleanup" as const,
+        status: "completed" as const,
+        startedAt: "2026-12-25T00:00:00.000Z",
+        finishedAt: "2026-12-25T00:00:01.000Z",
+        cancelRequested: false,
+        progress: { phase: "finalizing" as const, processed: 1, total: 1, succeeded: 0, skipped: 0, failed: 1, detail: null },
+        error: null,
+        auditReport: null,
+        repairReport: null,
+        cleanupResults: [{
+          agentId: "ag-1",
+          status: "provider_failed" as const,
+          providerDeleted: false,
+          paseoDeleted: false,
+          error: `fail ${POSIX_MARKER}`,
+          provider: null,
+          nativeSessionId: "sess-1",
+        }],
+        agentIds: ["ag-1"],
+      },
     }));
     const { handler } = server.registered[0]!;
-    const out = (await handler({}, ctx)) as { results: Array<Record<string, unknown>> };
-    expect(out.results[0]!.agentId).toBe("ag-1");
-    expect(out.results[0]!.nativeSessionId).toBe("sess-1");
-    expect(out.results[0]!.status).toBe("provider_failed");
-    expect(out.results[0]!.error).not.toContain("privuser");
+    const out = (await handler({}, ctx)) as {
+      operation: { cleanupResults: Array<Record<string, unknown>>; agentIds: string[] };
+    };
+    const row = out.operation.cleanupResults[0]!;
+    expect(row.agentId).toBe("ag-1");
+    expect(row.nativeSessionId).toBe("sess-1");
+    expect(row.status).toBe("provider_failed");
+    expect(row.error).not.toContain("privuser");
+    expect(row.error).toContain("〔路径已脱敏〕");
+    expect(out.operation.agentIds).toEqual(["ag-1"]);
   });
 
   test("229-5 handler boundary: reason inside recheck receipt / cleanup result / repair row is redacted before leaving the RPC", async () => {
@@ -373,14 +391,13 @@ describe("handleSanitized: the registration boundary wraps throws and returns", 
 });
 
 describe("ASC-A2 structural lock: every RPC registration goes through handleSanitized", () => {
-  test("index.server.ts has no bare server.handle and wraps all eight RPCs", () => {
+  test("index.server.ts has no bare server.handle and wraps all seven RPCs (240-J removed the legacy synchronous cleanup RPC)", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const src = readFileSync(path.join(here, "..", "index.server.ts"), "utf8");
     // A future bare server.handle( registration (an unwrapped new RPC) fails here.
     expect(src).not.toMatch(/server\.handle\(/);
     const contracts = [
       "listArchivedSessions",
-      "cleanupArchivedSessions",
       "consistencyAuditRpc",
       "consistencyRepairRpc",
       "startOperationRpc",
@@ -396,13 +413,15 @@ describe("ASC-A2 structural lock: every RPC registration goes through handleSani
     // rename/removal surfaces as a compile error rather than a silent pass).
     expect([
       listArchivedSessions.name,
-      cleanupArchivedSessions.name,
       consistencyAuditRpc.name,
       consistencyRepairRpc.name,
       startOperationRpc.name,
       getOperationStatusRpc.name,
       cancelOperationRpc.name,
       recheckResidualRpc.name,
-    ]).toHaveLength(8);
+    ]).toHaveLength(7);
+    // 240-J: the old synchronous cleanup RPC must never come back silently.
+    expect(src).not.toContain("cleanupArchivedSessions");
+    expect(src).not.toContain("archived-cleanup.cleanup");
   });
 });
