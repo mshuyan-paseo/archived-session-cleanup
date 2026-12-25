@@ -36,7 +36,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ## Version notes
 
-### Unreleased（dev）
+### Unreleased
 
 - **派单 240-J（R102，先红后绿；仅 `archived-session-cleanup` 的 dev 本地提交，不推送、不发版）**：删除旧同步清理接口 `archived-cleanup.cleanup`（`shared/contracts.ts` 的 `cleanupArchivedSessions` RPC 契约与 `index.server.ts` 注册处理器）及其专属的 20 秒墙钟预算、`truncated`/`remainingIds` 截断语义和客户端 `callInBatches`；后台单飞清理仍由 `op.start`/`op.status`/`op.cancel` 驱动同一 `OperationManager` → `cleanupArchivedSessions` 调度器与 RecordEngine，去掉了只为同步接口服务的预算/时钟注入参数。取消或插件停用（`dispose`）后，已获并发名额的在飞目标按 commitGate 如实结算（停用最多等待 5s），仍在等待名额的 dsh/claude/无持久化排队目标观察到 abort 后直接返回、零引擎调用；取消或失败的部分结果保留在 `cleanupResults`，`OperationSnapshot.agentIds` 持续承载提交清单供客户端计算剩余项。文档同步更正：当前基线 v0.7.14，共享脱敏母版为 R76 终审 `8d87cd82…`（560 条向量 `dcb110af…`），本轮未触碰共享母版、向量与模板脚本，版本号保持 0.7.14。
 
