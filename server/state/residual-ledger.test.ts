@@ -331,7 +331,7 @@ describe("232-B v2 residual ledger migration", () => {
 
       const sanitizedFailure = "retry failed api_key=<REDACTED> PGPASSWORD=<REDACTED>";
       const sanitizedReason = "auth failed Bearer <REDACTED> for owner <EMAIL> at 〔路径已脱敏〕";
-      const sanitizedLocation = "〔路径已脱敏〕?token=<REDACTED>";
+      const sanitizedLocation = "〔路径已脱敏〕";
       const records = ledger.committed().records;
       const byAgent = (agentId: string) => records.find((record) => record.agentId === agentId)!;
       expect(byAgent("r86-enqueued")).toMatchObject({

@@ -38,7 +38,7 @@ Since v0.6.3 the managed local connection follows the upstream #13415 private-IP
 
 ### Unreleased
 
-- **R98 终审共享私有文本脱敏母版同步（派单 240-H-r4 组 A，2026-12-25）**：经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,paseo-island-reporter,paseo-mobile-file-open,remote-workspaces-sidebar,ctrl-click-explorer` 仅同步首批独立仓；本仓 `shared/private-text-redaction.ts` 对齐 R98 终审母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B），`server/__fixtures__/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。该母版经 240-H2 r4 独立终审 0/0/0/0 `approved` 并完成 R90 原子晋升，隐私默认零放宽；本仓仅共享运行时模块变更（+1140/-127），无生产业务代码/测试改动。`sync-gates --check` 5/5 PASS，`npm run typecheck`、`build:check`、脱敏 Vitest 8文件2899/2899、五项静态门禁全绿后按选项B零绕过正式发版。
+- **R98 终审共享私有文本脱敏母版同步（派单 240-H-r4 组 A，2026-12-25）**：经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,paseo-island-reporter,paseo-mobile-file-open,remote-workspaces-sidebar,ctrl-click-explorer` 仅同步首批独立仓；本仓 `shared/private-text-redaction.ts` 对齐 R98 终审母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B），`server/__fixtures__/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。该母版经 240-H2 r4 独立终审 0/0/0/0 `approved` 并完成 R90 原子晋升，隐私默认零放宽；本仓运行时仅共享模块变更（+1140/-127），无生产业务代码改动；另将 `server/state/residual-ledger.test.ts` 中残留位置的旧字面期望 `〔路径已脱敏〕?token=<REDACTED>` 适配为 R98 整段吸收后的 `〔路径已脱敏〕`（输入中的路径、文件名与查询秘密均不出现，原隐私零泄露断言全部保留）。`sync-gates --check` 5/5 PASS，`npm run typecheck`、`build:check`、脱敏 Vitest 8文件2899/2899、五项静态门禁全绿后按选项B零绕过正式发版。
 
 ### v0.7.15（2026-12-25）
 
