@@ -46,7 +46,7 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
-### Unreleased
+### v0.7.17（2026-12-26）
 
 - **R137（派单 242-ASC-r137，r1/r2/r3）归档清理诚实审计、持久恢复与生产收敛**：
   - **ASC-1 部分删除诚实审计与提示**：归档清理回执、服务结果、操作 `cleanupSummary` 与追加式 `audit-log.jsonl` 显式记录 `providerDeleted` / `paseoDeleted` / `partialDeletion`；原生数据已永久删除而 Paseo 收尾被取消、复核拒绝或失败时，服务端与客户端均如实提示「原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾」，提供常驻部分删除提示卡并兼容历史无字段审计行；真实无头 Edge 桌面/移动场景验证无溢出。
