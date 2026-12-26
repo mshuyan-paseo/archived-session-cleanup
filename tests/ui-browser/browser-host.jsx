@@ -446,6 +446,10 @@ export const controls = window.fixture = {
   recheckDelayMs: 0,
   recheckFailuresRemaining: 0,
   cleanupOutcomes: {},
+  // R137 r2 / R137-3: controlled recovery subscription double.
+  recoveryObservers: new Set(),
+  recoverySubscribes: 0,
+  recoveryUnsubscribes: 0,
   auditFixture: {
     orphanWorkspaceAgents: [{ agentId: 'orphan-1', provider: 'codex', title: null, workspaceId: 'ws-archived', reason: 'workspace_archived' }],
     crossHostOrphanChildren: [],
@@ -796,7 +800,29 @@ const paseoApi = {
 export function usePaseo() {
   return paseoApi;
 }
+/**
+ * R137 r2 / R137-3: faithful `useSubscription` double for the recovery signal.
+ * Registers only while the component is mounted and removes the listener in
+ * the effect cleanup (unmount), so the real browser gate can prove both
+ * same-screen late refresh and complete release accounting.
+ */
+export function useSubscription(contract, _input, onEvent) {
+  const latest = React.useRef(onEvent);
+  latest.current = onEvent;
+  React.useEffect(() => {
+    if (contract.name !== 'archived-cleanup.op.recovery') return undefined;
+    const listener = (event) => latest.current(event);
+    controls.recoveryObservers.add(listener);
+    controls.recoverySubscribes += 1;
+    return () => {
+      controls.recoveryObservers.delete(listener);
+      controls.recoveryUnsubscribes += 1;
+    };
+  }, [contract.name]);
+  return { status: 'live' };
+}
 controls.emitUpdate = (message) => { for (const observer of [...controls.observers]) observer.update?.(message); };
+controls.emitRecovery = (event) => { for (const observer of [...controls.recoveryObservers]) observer(event); };
 controls.emitSnapshot = () => {
   const snapshot = { entries: controls.items.map((item) => ({ agent: { id: item.agentId, archivedAt: item.archivedAt } })) };
   for (const observer of [...controls.observers]) observer.snapshot?.(snapshot);
@@ -821,6 +847,9 @@ controls.reset = () => {
   controls.recheckDelayMs = 0;
   controls.recheckFailuresRemaining = 0;
   controls.cleanupOutcomes = {};
+  controls.recoveryObservers.clear();
+  controls.recoverySubscribes = 0;
+  controls.recoveryUnsubscribes = 0;
   controls.opStepMs = 0;
   window.__toastShows.length = 0;
   window.__toastErrors.length = 0;

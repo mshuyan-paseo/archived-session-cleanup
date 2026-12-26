@@ -825,3 +825,100 @@ test('R137 ASC-1 移动端 390×844：原生已永久删除但 Paseo 收尾取�
   await runPartialDeletionScenario({ tag: 'mobile', compact: true, viewport: { width: 390, height: 844 } });
   assert.deepEqual(pageErrors.slice(errorsBefore), []);
 });
+
+// R137 r2 / R137-3: recovery lands AFTER the settings screen mounted. The
+// controlled server subscription signal must trigger an op.status refresh on
+// the SAME mounted screen, and unmount must fully release the subscription.
+test('R137 r2 / R137-3 真实浏览器：恢复晚到经受控订阅同屏实时显示，卸载清理订阅且迟到事件无副作用', async () => {
+  const errorsBefore = pageErrors.length;
+  await resetAndMount(null);
+  await page.waitForSelector('[data-testid="archived-session-content"]');
+  const before = await fx(() => ({
+    observers: window.fixture.recoveryObservers.size,
+    subscribes: window.fixture.recoverySubscribes,
+    unsubscribes: window.fixture.recoveryUnsubscribes,
+    statusCalls: window.fixture.rpcCalls.filter((call) => call.name === 'archived-cleanup.op.status').length,
+    banner: Boolean(document.querySelector('[data-testid="archived-cleanup-recovery"]')),
+  }));
+  assert.equal(before.observers, 1, 'mounted screen must hold exactly one controlled recovery subscription');
+  assert.ok(before.subscribes >= 1);
+  assert.equal(before.banner, false, 'no recovery banner before the server recovery lands');
+  const recovery = {
+    operationId: 'op-r2-browser-late',
+    state: 'purging',
+    interrupted: true,
+    reconciledAt: '2026-12-27T10:05:00.000Z',
+    startedAt: '2026-12-27T10:00:00.000Z',
+    knownProgress: { processed: 1, total: 2, succeeded: 1, skipped: 0, failed: 0 },
+    targets: [
+      {
+        agentId: 'browser-a1', provider: 'dsh', nativeSessionId: 'native-browser-a1',
+        journalState: 'purging', journalOutcome: null, providerDeleted: false, paseoDeleted: false, partialDeletion: false,
+        paseoRecordPresent: true, nativeInspection: 'clean', assessment: 'partial_deletion',
+        detail: '原生数据已核实不在（上次清理可能已永久删除），Paseo 记录仍在；未自动删除，重试仅完成剩余收尾',
+      },
+    ],
+    warnings: [],
+  };
+  await fx(({ recovery }) => {
+    const snapshot = {
+      id: recovery.operationId, kind: 'cleanup', status: 'interrupted', startedAt: recovery.startedAt, finishedAt: null,
+      cancelRequested: false,
+      progress: { phase: 'finalizing', processed: 1, total: 2, succeeded: 1, skipped: 0, failed: 0, detail: '上次清理被中断，已完成只读对账（不会自动删除）' },
+      error: null, auditReport: null, repairReport: null, cleanupResults: null, cleanupSummary: null,
+      agentIds: ['browser-a1'], archivedCleanupRecovery: recovery,
+    };
+    window.fixture.operations.set(snapshot.id, snapshot);
+    window.fixture.emitRecovery({ type: 'recovery_available', operationId: snapshot.id });
+  }, { recovery });
+  await page.locator('[data-testid="archived-cleanup-recovery"]').waitFor({ state: 'visible' });
+  const state = await fx(() => {
+    const banner = document.querySelector('[data-testid="archived-cleanup-recovery"]');
+    const target = document.querySelector('[data-testid="archived-cleanup-recovery-target-0"]');
+    const r = banner.getBoundingClientRect();
+    return {
+      bannerLabel: banner.getAttribute('data-row-label'), bannerText: banner.textContent,
+      targetLabel: target.getAttribute('data-row-label'), targetText: target.textContent,
+      bannerRight: r.right, bannerHeight: r.height, viewportWidth: window.innerWidth,
+      docScrollWidth: document.documentElement.scrollWidth,
+      statusCalls: window.fixture.rpcCalls.filter((call) => call.name === 'archived-cleanup.op.status').length,
+      observers: window.fixture.recoveryObservers.size,
+      toastErrors: [...window.__toastErrors], toastShows: window.__toastShows.map((toast) => toast.message),
+      cancelButtons: document.querySelectorAll('[data-testid="cleanup-operation-cancel"]').length,
+    };
+  });
+  assert.equal(state.bannerLabel, '上次清理被中断（已处理 1 / 2 项）');
+  assert.ok(state.bannerText.includes('只读恢复与对账'));
+  assert.ok(state.bannerText.includes('不会自动删除'));
+  assert.ok(state.targetLabel.includes('browser-a1') && state.targetLabel.includes('部分删除'));
+  assert.ok(state.targetText.includes('原生数据已核实不在') && state.targetText.includes('重试仅完成剩余收尾'));
+  assert.ok(state.statusCalls > before.statusCalls, 'subscription event must perform a controlled op.status refresh');
+  assert.equal(state.observers, 1);
+  assert.ok(state.bannerHeight > 0 && state.bannerRight <= state.viewportWidth + 1, 'recovery banner clipped');
+  assert.ok(state.docScrollWidth <= state.viewportWidth, 'recovery banner horizontal overflow');
+  assert.deepEqual(state.toastErrors, []);
+  assert.deepEqual(state.toastShows, []);
+  assert.equal(state.cancelButtons, 0, 'recovery is not a running task');
+  await page.locator('[data-testid="archived-cleanup-recovery"]').scrollIntoViewIfNeeded();
+  await snap('desktop-10-late-recovery.png');
+  const callsBeforeUnmount = state.statusCalls;
+  await fx(() => window.fixture.unmount());
+  const afterUnmount = await fx(() => ({
+    observers: window.fixture.recoveryObservers.size,
+    unsubscribes: window.fixture.recoveryUnsubscribes,
+    statusCalls: window.fixture.rpcCalls.filter((call) => call.name === 'archived-cleanup.op.status').length,
+    toastErrors: [...window.__toastErrors],
+  }));
+  assert.equal(afterUnmount.observers, 0, 'unmount must remove the recovery subscription listener');
+  assert.ok(afterUnmount.unsubscribes >= 1, 'unmount must run the subscription cleanup');
+  // Racy late signal after unmount: no listeners remain and nothing may refresh/toast.
+  await fx(({ recovery }) => window.fixture.emitRecovery({ type: 'recovery_available', operationId: recovery.operationId }), { recovery });
+  await page.waitForTimeout(80);
+  const afterLate = await fx(() => ({
+    statusCalls: window.fixture.rpcCalls.filter((call) => call.name === 'archived-cleanup.op.status').length,
+    toastErrors: [...window.__toastErrors],
+  }));
+  assert.equal(afterLate.statusCalls, callsBeforeUnmount, 'late event after unmount must not call op.status');
+  assert.deepEqual(afterLate.toastErrors, []);
+  assert.deepEqual(pageErrors.slice(errorsBefore), []);
+});

@@ -59,9 +59,12 @@ export interface DeletionAuditEntry {
   residues?: ResidueView[];
   /**
    * R137 / ASC-1: explicit deletion facts. Optional so historical lines that
-   * predate these fields keep loading; new engine-written lines always carry
-   * all three booleans. `partialDeletion` means the provider's native data was
-   * permanently deleted while the Paseo record remained.
+   * predate these fields keep loading; archived-cleanup engine-written lines
+   * (and the other R137 writers: residual/ephemeral engine rows, consistency
+   * repair and instant-skip rows) carry all three booleans explicitly.
+   * `cross_host_reclaim` rows are archive-only host/child events and omit these optional fields (undefined = not applicable, never inferred as a native
+   * deletion or partial deletion). `partialDeletion` means the provider's
+   * native data was permanently deleted while the Paseo record remained.
    */
   providerDeleted?: boolean;
   paseoDeleted?: boolean;

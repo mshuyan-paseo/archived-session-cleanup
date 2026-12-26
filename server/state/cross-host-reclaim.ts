@@ -21,7 +21,10 @@
  *  - unreachable/offline hosts are recorded and skipped — one pass per batch,
  *    no retry storms;
  *  - every outcome lands in the LOCAL audit-log.jsonl with the distinct
- *    `cross_host_reclaim` source;
+ *    `cross_host_reclaim` source. These are archive-only host/child reclaim
+ *    events, not native deletion receipts: they deliberately omit the optional
+ *    providerDeleted/paseoDeleted/partialDeletion booleans (undefined = not
+ *    applicable, never read as false/partial);
  *  - the local serverId comes from the PUBLIC `hosts.list().self.serverId`
  *    contract (verified on daemon 0.20.2, evidence-K/probe-contracts.json).
  *

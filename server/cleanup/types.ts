@@ -117,8 +117,9 @@ export interface RecordReceipt {
   /**
    * R137 / ASC-1: true only when the provider's native data was permanently
    * deleted but the Paseo-side finish did not complete (cancelled, refused by
-   * a live re-check, or failed). Optional so receipts emitted by older
-   * servers keep parsing; new engine receipts always set it explicitly.
+   * a live re-check, or failed). Archived-cleanup receipts set `partialDeletion` explicitly (true/false). This field is optional on the additive wire
+   * contract: residual/ephemeral receipts and older servers may omit it
+   * (undefined = not applicable or legacy, never inferred as partial).
    */
   partialDeletion?: boolean;
   nativeClean: boolean;

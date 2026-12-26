@@ -121,8 +121,19 @@ export interface OperationManager {
    * R137 / ASC-2: surface a read-only reconciled interrupted archived cleanup
    * as a synthetic `status:"interrupted"` snapshot. It never blocks a new
    * explicit cleanup and is never presented as a running task.
+   *
+   * R137 r2 / R137-1: accepted only before this process has admitted any real
+   * operation. Once a real operation has been accepted (running OR terminal),
+   * the monotonic operation epoch permanently blocks late startup recovery
+   * from overwriting the newer snapshot/results/summary.
    */
-  reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): void;
+  reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): boolean;
+  /**
+   * R137 r2 / R137-3: subscribe to accepted recovery landings so the server
+   * can push a controlled refresh signal to connected clients. Returns an
+   * idempotent unsubscribe used by subscription cleanup/dispose.
+   */
+  subscribeRecoveredArchivedCleanup(listener: (snapshot: OperationSnapshot) => void): () => void;
 }
 
 interface OperationEntry {
@@ -139,6 +150,13 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     options.createId ?? (() => `op-${now().getTime().toString(36)}-${(sequence += 1)}`);
   let current: OperationEntry | null = null;
   let disposed = false;
+  /**
+   * R137 r2 / R137-1: monotonic count of real operations admitted by this
+   * manager instance. Startup recovery is only valid while this is still 0;
+   * a terminal new operation keeps the lock (unlike checking status==="running").
+   */
+  let acceptedOperationEpoch = 0;
+  const recoveryListeners = new Set<(snapshot: OperationSnapshot) => void>();
 
   // Deep copy so callers can never mutate the live snapshot by reference.
   const copy = (snapshot: OperationSnapshot): OperationSnapshot => structuredClone(snapshot);
@@ -259,6 +277,9 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     input = parsedInput.data;
 
     const controller = new AbortController();
+    // All validation passed: this real operation is now admitted. From this
+    // point on, a late startup recovery report can never overwrite current.
+    acceptedOperationEpoch += 1;
     const snapshot: OperationSnapshot = {
       id: createId(),
       kind: input.kind,
@@ -314,7 +335,10 @@ export function createOperationManager(options: OperationManagerOptions): Operat
   async function dispose(): Promise<void> {
     disposed = true;
     const entry = current;
-    if (!entry) return;
+    if (!entry) {
+      recoveryListeners.clear();
+      return;
+    }
     if (entry.snapshot.status === "running") {
       entry.snapshot.cancelRequested = true;
       entry.controller.abort();
@@ -337,12 +361,14 @@ export function createOperationManager(options: OperationManagerOptions): Operat
         "[archived-session-cleanup] operation dispose timed out after 5s; already-committed work keeps settling and its persisted intent stays recoverable",
       );
     }
+    recoveryListeners.clear();
   }
 
-  function reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): void {
-    // Never clobber a live task: the recovery banner is only for an idle
-    // manager after restart, before the user starts anything new.
-    if (current && current.snapshot.status === "running") return;
+  function reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): boolean {
+    // R137 r2 / R137-1: a real operation accepted by this process owns the
+    // snapshot forever — running OR terminal. A late startup recovery must
+    // never replace cleanupResults/cleanupSummary (or any terminal snapshot).
+    if (disposed || acceptedOperationEpoch > 0) return false;
     const snapshot: OperationSnapshot = {
       id: recovery.operationId,
       kind: "cleanup",
@@ -368,7 +394,34 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       archivedCleanupRecovery: recovery,
     };
     current = { snapshot, controller: new AbortController(), settled: Promise.resolve() };
+    for (const listener of [...recoveryListeners]) {
+      try {
+        listener(copy(snapshot));
+      } catch (error) {
+        console.warn(
+          "[archived-session-cleanup] recovered archived cleanup listener failed",
+          sanitizeErrorForLog(error),
+        );
+      }
+    }
+    return true;
   }
 
-  return { start, status, cancel, dispose, reportRecoveredArchivedCleanup };
+  function subscribeRecoveredArchivedCleanup(
+    listener: (snapshot: OperationSnapshot) => void,
+  ): () => void {
+    recoveryListeners.add(listener);
+    return () => {
+      recoveryListeners.delete(listener);
+    };
+  }
+
+  return {
+    start,
+    status,
+    cancel,
+    dispose,
+    reportRecoveredArchivedCleanup,
+    subscribeRecoveredArchivedCleanup,
+  };
 }

@@ -64,6 +64,9 @@ const harness = vi.hoisted(() => {
     hardTargets: string[];
     operations: Map<string, OperationSnapshot>;
     opSeq: number;
+    recoveryListeners: Set<(event: unknown) => void>;
+    recoverySubscribes: number;
+    recoveryUnsubscribes: number;
   } = {
     items: [],
     listCalls: 0,
@@ -75,6 +78,9 @@ const harness = vi.hoisted(() => {
     hardTargets: ["shell-1", "shell-2"],
     operations: new Map(),
     opSeq: 0,
+    recoveryListeners: new Set(),
+    recoverySubscribes: 0,
+    recoveryUnsubscribes: 0,
   };
   const listRpc = async () => {
     state.listCalls += 1;
@@ -256,7 +262,8 @@ const harness = vi.hoisted(() => {
   };
 });
 
-vi.mock("@getpaseo/plugin/client", () => {
+vi.mock("@getpaseo/plugin/client", async () => {
+  const React = await import("react");
   return {
     usePaseo: () => harness.paseo,
     useRpc: (contract: { name: string }) => {
@@ -266,6 +273,28 @@ vi.mock("@getpaseo/plugin/client", () => {
       if (contract.name === "archived-cleanup.op.cancel") return harness.opCancel;
       if (contract.name === "archived-cleanup.residual.recheck") return harness.recheck;
       throw new Error(`unexpected rpc: ${contract.name}`);
+    },
+    // R137-3: controlled recovery subscription double. It registers only while
+    // the component is mounted and removes the listener on unmount, so tests
+    // can prove both same-screen late refresh and complete cleanup.
+    useSubscription: (
+      contract: { name: string },
+      _input: unknown,
+      onEvent: (event: unknown) => void,
+    ) => {
+      const latest = React.useRef(onEvent);
+      latest.current = onEvent;
+      React.useEffect(() => {
+        if (contract.name !== "archived-cleanup.op.recovery") return undefined;
+        const listener = (event: unknown) => latest.current(event);
+        harness.state.recoveryListeners.add(listener);
+        harness.state.recoverySubscribes += 1;
+        return () => {
+          harness.state.recoveryListeners.delete(listener);
+          harness.state.recoveryUnsubscribes += 1;
+        };
+      }, [contract.name]);
+      return { status: "live" as const };
     },
   };
 });
@@ -301,6 +330,9 @@ beforeEach(() => {
   harness.state.hardTargets = ["shell-1", "shell-2"];
   harness.state.operations = new Map();
   harness.state.opSeq = 0;
+  harness.state.recoveryListeners.clear();
+  harness.state.recoverySubscribes = 0;
+  harness.state.recoveryUnsubscribes = 0;
   harness.opStart.mockReset();
   harness.opStart.mockImplementation(harness.opStartImpl);
   harness.opStatus.mockClear();
@@ -2564,4 +2596,105 @@ test("R137 ASC-2 UI: a recovered interrupted archived cleanup renders read-only 
   expect(renderer.root.findAllByType("ScrollView" as never)).toHaveLength(0);
   expect(renderer.root.findAllByType("Text" as never)).toHaveLength(0);
   await act(async () => renderer.unmount());
+});
+
+test("R137 r2 / R137-3 UI: a late recovery notification refreshes op.status on the SAME mounted screen; unmount releases the subscription and drops late events", async () => {
+  const recovery = {
+    operationId: "op-r2-late-recovery",
+    state: "purging",
+    interrupted: true,
+    reconciledAt: "2026-12-27T10:05:00.000Z",
+    startedAt: "2026-12-27T10:00:00.000Z",
+    knownProgress: { processed: 1, total: 2, succeeded: 1, skipped: 0, failed: 0 },
+    targets: [
+      {
+        agentId: "late-a1",
+        provider: "dsh",
+        nativeSessionId: "native-late-a1",
+        journalState: "purging",
+        journalOutcome: null,
+        providerDeleted: false,
+        paseoDeleted: false,
+        partialDeletion: false,
+        paseoRecordPresent: true,
+        nativeInspection: "clean" as const,
+        assessment: "partial_deletion" as const,
+        detail: "原生数据已核实不在（上次清理可能已永久删除），Paseo 记录仍在；未自动删除，重试仅完成剩余收尾",
+      },
+    ],
+    warnings: [],
+  };
+  const interruptedSnapshot: OperationSnapshot = {
+    id: recovery.operationId,
+    kind: "cleanup",
+    status: "interrupted",
+    startedAt: recovery.startedAt,
+    finishedAt: null,
+    cancelRequested: false,
+    progress: {
+      phase: "finalizing",
+      processed: 1,
+      total: 2,
+      succeeded: 1,
+      skipped: 0,
+      failed: 0,
+      detail: "上次清理被中断，已完成只读对账（不会自动删除）",
+    },
+    error: null,
+    auditReport: null,
+    repairReport: null,
+    cleanupResults: null,
+    cleanupSummary: null,
+    agentIds: ["late-a1"],
+    archivedCleanupRecovery: recovery,
+  };
+  // Mount probe happens BEFORE recovery lands: normal empty status.
+  let statusSnapshot: OperationSnapshot | null = null;
+  harness.opStatus.mockImplementation(async () => ({
+    operation: statusSnapshot ? structuredClone(statusSnapshot) : null,
+  }));
+  const renderer = await renderScreen({ compact: true, platform: "ios" });
+  expect(renderer.root.findAllByProps({ testID: "archived-cleanup-recovery" })).toHaveLength(0);
+  expect(harness.state.recoverySubscribes).toBe(1);
+  expect(harness.state.recoveryListeners.size).toBe(1);
+  expect(harness.opStatus).toHaveBeenCalledTimes(1);
+  const statusCallsBeforeEvent = harness.opStatus.mock.calls.length;
+  const listener = [...harness.state.recoveryListeners][0]!;
+
+  // Server recovery lands late and the subscription pushes the signal. The
+  // client must perform a controlled op.status refresh and render the card on
+  // the very same mounted screen instance (no remount).
+  statusSnapshot = interruptedSnapshot;
+  await act(async () => {
+    listener({ type: "recovery_available", operationId: recovery.operationId });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(harness.opStatus.mock.calls.length).toBe(statusCallsBeforeEvent + 1);
+  const banner = renderer.root.findByProps({ testID: "archived-cleanup-recovery" });
+  expect(banner.props.label).toBe("上次清理被中断（已处理 1 / 2 项）");
+  expect(banner.props.hint).toContain("不会自动删除");
+  const target = renderer.root.findByProps({ testID: "archived-cleanup-recovery-target-0" });
+  expect(target.props.label).toContain("late-a1");
+  expect(target.props.label).toContain("部分删除");
+  expect(target.props.hint).toContain("原生数据已核实不在");
+  expect(renderer.root.findAllByProps({ testID: "cleanup-operation-cancel" })).toHaveLength(0);
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.toastShow).not.toHaveBeenCalled();
+
+  const callsBeforeUnmount = harness.opStatus.mock.calls.length;
+  await act(async () => renderer.unmount());
+  // Complete cleanup: SDK subscription released, listener removed.
+  expect(harness.state.recoveryUnsubscribes).toBe(1);
+  expect(harness.state.recoveryListeners.size).toBe(0);
+  // A race-delivered late event after unmount must do nothing.
+  await act(async () => {
+    listener({ type: "recovery_available", operationId: recovery.operationId });
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(harness.opStatus.mock.calls.length).toBe(callsBeforeUnmount);
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.toastShow).not.toHaveBeenCalled();
 });

@@ -27,7 +27,7 @@
  * the list on every token of every running agent.
  */
 
-import { type PluginSurfaceProps, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { SettingsCard, SettingsRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { View } from "react-native";
@@ -37,6 +37,7 @@ import {
   getOperationStatusRpc,
   isResidualRef,
   listArchivedSessions,
+  operationRecoverySubscription,
   recheckResidualRpc,
   startOperationRpc,
   type ArchivedSessionItem,
@@ -69,6 +70,9 @@ export const REFRESH_DEBOUNCE_MS = 150;
 
 /** Fix-ASC-Timeout: serial polling interval of the background task status. */
 export const OPERATION_POLL_INTERVAL_MS = 500;
+
+/** Stable subscription input: the recovery signal carries no client state. */
+const RECOVERY_SUBSCRIPTION_INPUT = {};
 
 /** Fix-ASC-Timeout: consecutive transport errors tolerated before giving up. */
 export const OPERATION_POLL_MAX_ERRORS = 3;
@@ -217,6 +221,37 @@ export function ArchivedCleanupScreen({
     }
     setOperation(snapshot);
   }, []);
+
+  /**
+   * R137 r2 / R137-3: controlled refresh driven by the server's read-only
+   * recovery subscription. A startup recovery that lands AFTER this screen
+   * mounted pushes `recovery_available`; we re-read authoritative op.status on
+   * the same mounted screen and ignore stale host/unmounted answers. The SDK
+   * `useSubscription` releases the subscription when this component unmounts.
+   */
+  const refreshRecoveredCleanup = useCallback(async () => {
+    if (!alive.current) return;
+    const hostGen = hostGeneration.current;
+    try {
+      const { operation: snapshot } = await operationStatus({});
+      if (!alive.current || hostGen !== hostGeneration.current) return;
+      if (
+        snapshot?.kind === "cleanup" &&
+        snapshot.status === "interrupted" &&
+        snapshot.archivedCleanupRecovery
+      ) {
+        applyOperation(snapshot);
+      }
+    } catch {
+      // Background refresh is best-effort; the mount probe / normal actions
+      // keep their own explicit error handling and must not toast here.
+    }
+  }, [operationStatus, applyOperation]);
+
+  useSubscription(operationRecoverySubscription, RECOVERY_SUBSCRIPTION_INPUT, () => {
+    if (!alive.current) return;
+    void refreshRecoveredCleanup();
+  });
 
   /**
    * Fix-ASC-Timeout: SERIAL polling — the next setTimeout is scheduled only
@@ -908,9 +943,13 @@ export function ArchivedCleanupScreen({
                       ? "原生数据仍在"
                       : target.assessment === "not_started"
                         ? "尚未开始"
-                        : target.assessment === "paseo_missing_native_present"
-                          ? "Paseo 记录缺失但原生数据仍在"
-                          : "状态未知"
+                        : target.assessment === "no_native_persistence"
+                          ? "无原生持久化（未发生部分删除）"
+                          : target.assessment === "native_deletion_unconfirmed"
+                            ? "未确认原生删除（不属于部分删除）"
+                            : target.assessment === "paseo_missing_native_present"
+                              ? "Paseo 记录缺失但原生数据仍在"
+                              : "状态未知"
               }`}
               hint={target.detail}
               error={null}

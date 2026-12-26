@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 // ---------------------------------------------------------------------------
@@ -64,8 +64,9 @@ export const recordReceiptSchema = z.object({
   paseoDeleted: z.boolean(),
   /**
    * R137 / ASC-1: true when the native provider data was permanently deleted
-   * but the Paseo-side finish is cancelled/refused/failed. Optional on the
-   * wire so older servers/receipts keep parsing; new receipts always emit it.
+   * but the Paseo-side finish is cancelled/refused/failed. Archived-cleanup
+   * receipts emit it explicitly (true/false); Residual/ephemeral cleanup receipts and older servers may omit it (undefined = not applicable or
+   * legacy, never inferred as partial).
    */
   partialDeletion: z.boolean().optional(),
   nativeClean: z.boolean(),
@@ -112,7 +113,9 @@ export const cleanupResultSchema = z.object({
   ]),
   providerDeleted: z.boolean(),
   paseoDeleted: z.boolean(),
-  /** R137 / ASC-1: explicit partial-deletion marker (older servers omit it). */
+  /**
+   * R137 / ASC-1: explicit partial-deletion marker. Archived-cleanup service results always emit this boolean; older servers omit it.
+   */
   partialDeletion: z.boolean().optional(),
   error: z.string().nullable(),
   /** Pre-extracted before deletion so the audit log never records nulls. */
@@ -390,6 +393,8 @@ export const archivedCleanupRecoveryTargetSchema = z.object({
     "partial_deletion",
     "native_present",
     "not_started",
+    "no_native_persistence",
+    "native_deletion_unconfirmed",
     "paseo_missing_native_present",
     "unknown",
   ]),
@@ -488,6 +493,22 @@ export const operationSnapshotSchema = z.object({
 });
 
 /**
+ * R137 r2 / R137-3: lightweight server notification that an interrupted
+ * archived-cleanup intent has just been read-only reconciled and surfaced on
+ * OperationManager. The client treats it as a controlled refresh signal
+ * (calls op.status again) instead of trusting event payload state. It is a
+ * subscription, not a mutating RPC; no recovery/deletion is authorized here.
+ */
+export const operationRecoverySubscription = defineSubscription({
+  name: "archived-cleanup.op.recovery",
+  input: z.object({}),
+  event: z.object({
+    type: z.literal("recovery_available"),
+    operationId: z.string().min(1),
+  }),
+});
+
+/**
  * The repair variant is the ONLY transport gate for consistency repair
  * (dispatch 240-J-r2 removed the synchronous RPC). Its irreversible-
  * confirmation gate is re-checked by `runConsistencyRepair` and again at
@@ -575,3 +596,4 @@ export type OperationSnapshot = z.output<typeof operationSnapshotSchema>;
 export type OperationStartInput = z.input<typeof startOperationRpc.input>;
 /** Parsed start request as the server handler receives it. */
 export type OperationStartRequest = z.output<typeof startOperationRpc.input>;
+export type OperationRecoveryEvent = z.output<typeof operationRecoverySubscription.event>;

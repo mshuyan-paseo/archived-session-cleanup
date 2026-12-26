@@ -211,6 +211,14 @@ export interface ArchivedCleanupReconciliationOptions {
  * DELETE_PASEO, the gateway delete API or any journal writer; a valid intent
  * file stays byte-for-byte unchanged and only an explicit user action can
  * resume deletion of the remaining work.
+ *
+ * R137 r2 / R137-2 assessment rule: `partial_deletion` requires BOTH real
+ * native persistence (journal native id or live Paseo `persistence`) AND entry
+ * into the native deletion phase (`state:"purging"`, or `state:"settled"` with
+ * recorded providerDeleted/partialDeletion true). Pending targets, records
+ * with persistence:null and settled providerDeleted:false targets are reported
+ * as not started / no native persistence / native deletion unconfirmed and
+ * never claim the previous run deleted native data.
  */
 export async function reconcileArchivedCleanupIntent(
   options: ArchivedCleanupReconciliationOptions,
@@ -232,10 +240,20 @@ export async function reconcileArchivedCleanupIntent(
     const paseoRecord = agents?.find((record) => record.id === target.agentId) ?? null;
     const paseoRecordPresent = agents === null ? null : paseoRecord !== null;
     const provider = target.provider ?? paseoRecord?.provider ?? null;
+    const journalNativeId =
+      typeof target.nativeSessionId === "string" && target.nativeSessionId.length > 0
+        ? target.nativeSessionId
+        : null;
+    const liveNativeId = paseoRecord ? extractNativeSessionId(paseoRecord) : null;
     const nativeSessionId =
-      target.nativeSessionId ?? (paseoRecord ? extractNativeSessionId(paseoRecord) : null);
+      journalNativeId ?? liveNativeId;
+    // R137 r2 / R137-2: distinguish a genuinely persisted native session from
+    // an archived record with no native persistence (persistence:null). Only
+    // the former can ever become a partial native deletion.
+    const livePersistence = paseoRecord ? paseoRecord.persistence ?? null : null;
+    const hasNativePersistence = journalNativeId !== null || livePersistence !== null;
     let nativeInspection: "clean" | "present" | "unknown" | null = null;
-    if (provider && nativeSessionId) {
+    if (hasNativePersistence && provider && nativeSessionId) {
       const adapter = options.getAdapter(provider);
       if (!adapter) {
         nativeInspection = "unknown";
@@ -254,30 +272,56 @@ export async function reconcileArchivedCleanupIntent(
           nativeInspection = "unknown";
         }
       }
-    } else if (provider && target.nativeSessionId === null && paseoRecord?.persistence === null) {
-      // Archived cleanup for a target with no native persistence is vacuously clean.
-      nativeInspection = "clean";
     }
 
     let assessment: ArchivedCleanupRecovery["targets"][number]["assessment"] = "unknown";
     let detail: string;
+    // The native deletion phase is only entered for a target that really has
+    // native persistence and was started. A settled target additionally needs
+    // explicit recorded native deletion (providerDeleted/partialDeletion true);
+    // settled providerDeleted:false is historical evidence it did NOT delete.
+    const recordedNativeDeletion =
+      target.providerDeleted === true || target.partialDeletion === true;
+    const enteredNativeDeletionPhase =
+      hasNativePersistence &&
+      (target.state === "purging" ||
+        (target.state === "settled" && recordedNativeDeletion));
     if (paseoRecordPresent === null) {
       detail = "当前无法读取 Paseo 会话列表，仅恢复上次意图，未做任何删除";
     } else if (paseoRecordPresent) {
-      if (nativeInspection === "clean") {
+      if (!hasNativePersistence) {
+        assessment = "no_native_persistence";
+        detail =
+          "该目标无原生持久化数据（persistence:null），未发生原生删除，不属于部分删除；Paseo 记录仍在，未自动删除任何数据";
+      } else if (target.state === "pending") {
+        assessment = "not_started";
+        detail =
+          nativeInspection === "clean"
+            ? "该目标上次尚未开始，未发生部分删除；当前原生数据只读核实已不在（不是上次清理所为），Paseo 记录仍在；未自动删除，需重新发起清理"
+            : nativeInspection === "present"
+              ? "该目标上次尚未开始，未发生部分删除：原生数据与 Paseo 记录仍在；未自动删除，需重新发起清理"
+              : "该目标上次尚未开始，未发生部分删除；无法只读核实原生数据状态，Paseo 记录仍在；未自动删除，需重新发起清理";
+      } else if (enteredNativeDeletionPhase && nativeInspection === "clean") {
         assessment = "partial_deletion";
         detail = "原生数据已核实不在（上次清理可能已永久删除），Paseo 记录仍在；未自动删除，重试仅完成剩余收尾";
       } else if (nativeInspection === "present") {
-        if (target.state === "pending" && target.outcome === null) {
-          assessment = "not_started";
-          detail = "该目标上次尚未开始：原生数据与 Paseo 记录仍在；未自动删除，需重新发起清理";
+        assessment = "native_present";
+        if (target.state === "settled" && !recordedNativeDeletion) {
+          detail =
+            "上次结算未记录原生数据被删除（providerDeleted=false），原生数据与 Paseo 记录仍在；未自动删除，需重新发起清理";
         } else {
-          assessment = "native_present";
           detail = "原生数据与 Paseo 记录仍在：上次清理未完成；未自动删除，需重新发起清理";
         }
+      } else if (target.state === "settled" && !recordedNativeDeletion && nativeInspection === "clean") {
+        assessment = "native_deletion_unconfirmed";
+        detail =
+          "上次结算未记录原生数据被删除（providerDeleted=false）；当前原生数据不在，不能归因于上次清理，不属于部分删除；Paseo 记录仍在，未自动删除";
       } else {
         detail = "无法只读核实原生数据状态；Paseo 记录仍在，未自动删除任何数据";
       }
+    } else if (!hasNativePersistence) {
+      assessment = "completed";
+      detail = "Paseo 记录已不在，且该目标无原生持久化数据；未发生原生删除或部分删除";
     } else if (nativeInspection === "clean") {
       assessment = "completed";
       detail = "Paseo 记录与原生数据均已不在";

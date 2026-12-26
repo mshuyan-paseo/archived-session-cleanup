@@ -5,6 +5,7 @@ import {
   cancelOperationRpc,
   getOperationStatusRpc,
   listArchivedSessions,
+  operationRecoverySubscription,
   recheckResidualRpc,
   startOperationRpc,
   type CleanupResult,
@@ -23,7 +24,7 @@ import { createCrossHostReclaimer } from "./server/state/cross-host-reclaim";
 import { createSessionObserver } from "./server/state/session-observer";
 import { createResurrectionConvergence } from "./server/state/revocation-convergence";
 import { sanitizeErrorForLog } from "./shared/sanitize";
-import { handleSanitized } from "./server/rpc-sanitize";
+import { handleSanitized, handleSanitizedSubscription } from "./server/rpc-sanitize";
 import {
   listArchivedSessions as listArchivedSessionsService,
 } from "./server/service";
@@ -304,6 +305,38 @@ export default function contribute(server: PluginServerContext) {
   handleSanitized(server, cancelOperationRpc, async ({ operationId }) => ({
     operation: operationManager.cancel(operationId),
   }));
+
+  // R137 r2 / R137-3: read-only recovery signal for late startup recovery.
+  // A subscriber gets the current interrupted snapshot immediately if it has
+  // already landed, then one `recovery_available` event if it lands later;
+  // the client answers with an authoritative op.status refresh. Cleanup on
+  // release/abort removes the manager listener completely.
+  handleSanitizedSubscription(server, operationRecoverySubscription, (_input, context) => {
+    let active = true;
+    const pushRecoveryAvailable = (snapshot: { id: string; status?: string }): void => {
+      if (!active || context.signal.aborted) return;
+      if (snapshot.status !== "interrupted") return;
+      void context.push({
+        type: "recovery_available",
+        operationId: snapshot.id,
+      }).catch((error) => {
+        if (!active || context.signal.aborted) return;
+        console.warn(
+          "[archived-session-cleanup] failed to push archived cleanup recovery signal",
+          sanitizeErrorForLog(error),
+        );
+      });
+    };
+    const existing = operationManager.status();
+    if (existing) pushRecoveryAvailable(existing);
+    const unsubscribe = operationManager.subscribeRecoveredArchivedCleanup((snapshot) => {
+      pushRecoveryAvailable(snapshot);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  });
 
   return async () => {
     const observationStopped = stopObservation();

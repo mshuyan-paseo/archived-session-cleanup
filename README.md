@@ -60,8 +60,13 @@ the selected host. The daemon and every viewing app must satisfy
 - **Interrupted-cleanup recovery banner**: after a process crash or abnormal
   restart, a durable unfinished archived-cleanup intent is reconciled read-only
   and exposed as 「上次清理被中断」 with known progress and each target's real
-  observed state (completed / partial deletion / native still present / not
-  started / unknown). Nothing is automatically deleted from this banner.
+  observed state (`completed` / `partial_deletion` / `native_present` /
+  `not_started` / `no_native_persistence` / `native_deletion_unconfirmed` /
+  `paseo_missing_native_present` / `unknown`). Recovery may land after the
+  screen mounted: a read-only server subscription
+  (`archived-cleanup.op.recovery`) signals the client to perform a controlled
+  `op.status` refresh on the same mounted screen, and unmount fully releases
+  the subscription. Nothing is automatically deleted from this banner.
 - **一致性体检** panel: four issue classes with counts and warnings, dry-run
   previews, explicit confirmation for irreversible classes, read-only
   「重新检查」 for `needs_attention` residuals, and result rows/summaries.
@@ -89,6 +94,12 @@ the selected host. The daemon and every viewing app must satisfy
   - `archived-cleanup.residual.recheck` (read-only single-target inspect);
   - `archived-cleanup.op.start`, `archived-cleanup.op.status`,
     `archived-cleanup.op.cancel` (the ONLY mutating path, background-only).
+- The only subscription is the read-only recovery signal
+  `archived-cleanup.op.recovery` (`operationRecoverySubscription`): event
+  `{ type: "recovery_available", operationId }` asks the client to refresh
+  `op.status`; it never carries authority to mutate or delete. It is
+  registered through `handleSanitizedSubscription` (same redaction funnel as
+  RPCs) and cleaned up on release/abort.
 - There are no synchronous cleanup, audit, or repair RPCs. `op.start` returns
   a snapshot in well under the host's 30-second RPC timeout; the client polls
   `op.status` with a serial 500ms `setTimeout` chain and adopts a running task
@@ -100,7 +111,11 @@ the selected host. The daemon and every viewing app must satisfy
   most `OPERATION_DISPOSE_WAIT_MS` (5 seconds); on timeout it only logs a
   sanitized warning and never kills a child, fakes a terminal state, or claims
   lossless shutdown. Durable `purging` intents are what make the leftover work
-  recoverable and visible after restart.
+  recoverable and visible after restart. R137 r2: a monotonic
+  `acceptedOperationEpoch` increments whenever a real operation passes entry
+  validation and is admitted (running OR terminal); a late startup recovery
+  report is rejected permanently after that and can never overwrite the newer
+  snapshot, `cleanupResults` or `cleanupSummary`.
 
 ### Paseo gateway and observation
 
@@ -133,7 +148,10 @@ the selected host. The daemon and every viewing app must satisfy
   periodic timer (default 15s) retries only while deferred revocations remain.
   `flushResurrectionDequeues()` keeps still-purging ids deferred and revokes
   them as soon as the gate withdraws the row back to `pending`, even if no new
-  observation event arrives. `index.server.ts` disposes the driver on unload.
+  observation event arrives. `index.server.ts` also wires
+  `OperationManager.onOperationSettled` so EVERY terminal background operation
+  (audit/repair/cleanup) triggers a convergence pass, in addition to the
+  cleanup service's `onBatchSettled` hook; the driver is disposed on unload.
 - When an external `agent_deleted` is observed, `handleDeletion` enqueues a
   residual into the v2 ledger only if no other live session shares the native
   session (layer-1 protection, family-scoped canonical id aliases) and the
@@ -180,10 +198,17 @@ the selected host. The daemon and every viewing app must satisfy
 
 ### Honest partial deletion (ASC-1 / R137)
 
-- `server/cleanup/types.ts` defines `RecordReceipt` (including explicit
+- `server/cleanup/types.ts` defines `RecordReceipt` (including
   `providerDeleted`, `paseoDeleted`, `nativeClean` and the optional
   `partialDeletion` marker) and `AuditEntry` (including
   `providerDeleted`/`paseoDeleted`/`partialDeletion` on every engine row).
+  `RecordReceipt.partialDeletion` is emitted explicitly by archived cleanup
+  (`true` for a confirmed partial deletion, `false` for a completed/untouched
+  archived target). Residual and ephemeral cleanup receipts keep the historical deletion booleans and may omit `partialDeletion` (undefined = not applicable
+  or legacy, never inferred as partial). On `DeletionAuditEntry` all three
+  deletion booleans are optional: archived-cleanup, residual/ephemeral engine,
+  consistency-repair and instant-skip rows written since R137 populate them,
+  while `cross_host_reclaim` rows are archive-only host/child events and omit these optional deletion booleans; historical lines also omit them.
 - `cleanupArchived` sets `partialDeletion: providerDeleted` whenever the native
   purge already committed but the second guard refused, the DELETE_PASEO gate
   was cancelled/refused (`not_allowed`), or `deleteAgent` threw. A fully
@@ -238,12 +263,28 @@ the selected host. The daemon and every viewing app must satisfy
   `server/cleanup/runtime.ts`) performs a strictly read-only reconciliation:
   it reads the live Paseo list and calls each adapter's `inspect` only. It
   never calls `purge`, `deleteAgent`, or rewrites the intent file. Each target
-  gets an explicit assessment (`completed`, `partial_deletion`,
-  `native_present`, `not_started`, `paseo_missing_native_present`, `unknown`)
-  and detail. The report is exposed on `OperationManager` as a synthetic
+  gets an explicit assessment and detail. `partial_deletion` is reserved for
+  targets that really have native persistence (journal native id non-empty or
+  live Paseo `persistence` non-null) AND entered the native deletion phase:
+  `state:"purging"` (in-flight; `providerDeleted:false` is expected until
+  settlement) or `state:"settled"` with recorded `providerDeleted:true` /
+  `partialDeletion:true`. A `pending` target is `not_started`; a record with
+  `persistence:null` is `no_native_persistence` (never inspected natively); a
+  settled target that recorded `providerDeleted:false` is
+  `native_deletion_unconfirmed` when its native store is currently clean —
+  none of those is labelled or worded as a partial deletion. Other values:
+  `native_present`, `completed`, `paseo_missing_native_present`, `unknown`.
+  The report is exposed on `OperationManager` as a synthetic
   `status:"interrupted"` snapshot (`archivedCleanupRecovery`), and the client
-  shows the recovery card. It is not a running task, does not block new
-  explicit work, and nothing is automatically deleted.
+  shows the recovery card. A late report after any real operation was
+  admitted is ignored (`acceptedOperationEpoch` lock). `OperationManager`
+  notifies `subscribeRecoveredArchivedCleanup` listeners only for an accepted
+  recovery landing; the index subscription pushes `recovery_available` late
+  or the current snapshot immediately to new subscribers, and its cleanup
+  removes the listener. The client `useSubscription` callback only refreshes
+  `op.status`; unmount releases it and the alive/host-generation guards drop
+  late answers. Recovery is not a running task, does not block new explicit
+  work, and nothing is automatically deleted.
 - `OperationManager` comments and `REQUIREMENTS.md` REQ-05 state the real
   guarantee: bounded shutdown wait (5s) plus durable `purging` intents and
   read-only restart recovery/reconciliation, not lossless shutdown or
@@ -281,7 +322,7 @@ regex collection.
 | --- | --- |
 | `residual-ledger.v2.json` | Committed CAS ledger of residual native cleanup: `pending` / `purging` / `needs_attention`. Legacy queues are migrated once behind byte-exact backups. |
 | `archived-cleanup-intent.json` | Single-job durable archived-cleanup `purging` intent, progress, per-target outcomes; terminal states are archived here and interrupt recovery reads it. Corrupt copies are isolated as `archived-cleanup-intent.corrupt-*.json`. |
-| `audit-log.jsonl` (plus rotated `.1` / `.2`) | Append-only redacted audit rows for irreversible repairs/cleanups, recovery inspections, cross-host reclaim and host-level warnings. New rows carry explicit `providerDeleted` / `paseoDeleted` / `partialDeletion`; old rows remain readable. |
+| `audit-log.jsonl` (plus rotated `.1` / `.2`) | Append-only redacted audit rows for irreversible repairs/cleanups, recovery inspections, cross-host reclaim and host-level warnings. Archived-cleanup/residual/ephemeral engine rows, consistency-repair rows and instant-skip rows written since R137 carry explicit `providerDeleted` / `paseoDeleted` / `partialDeletion`; `cross_host_reclaim` rows are archive-only host/child events and omit these optional deletion booleans; old rows without them remain readable and are never guessed partial. |
 | `plugins/` (Paseo-managed) | Paseo owns Git/npm/registry plugin installation; the plugin never writes there. |
 
 ### Source map

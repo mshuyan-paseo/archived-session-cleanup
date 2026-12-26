@@ -26,13 +26,26 @@
  * can prove every registration is wrapped — a future bare `server.handle`
  * registration turns that test red automatically.
  */
-import type { PluginRpcContract, RpcInput, RpcOutput } from "@getpaseo/plugin";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type {
+  PluginRpcContract,
+  PluginSubscriptionContract,
+  RpcInput,
+  RpcOutput,
+  SubscriptionEvent,
+  SubscriptionInput,
+} from "@getpaseo/plugin";
+import type {
+  PluginHandlerContext,
+  PluginServerContext,
+  PluginSubscriptionContext,
+} from "@getpaseo/plugin/server";
 
 import { sanitizeDisplayText } from "../shared/sanitize";
 
 /** Marks a handler registered through the sanitizing boundary. */
 export const SANITIZED_RPC = Symbol("archived-session-cleanup.sanitized-rpc");
+/** Marks a subscription handler registered through the sanitizing boundary. */
+export const SANITIZED_SUBSCRIPTION = Symbol("archived-session-cleanup.sanitized-subscription");
 
 /**
  * Diagnostic free-text fields that may carry upstream failure text / paths.
@@ -115,4 +128,49 @@ export function handleSanitized<C extends PluginRpcContract>(
     contract,
     wrapped,
   );
+}
+
+/**
+ * Register a read-only plugin subscription through the same diagnostic
+ * redaction funnel. Pushed events have diagnostic fields redacted/capped before
+ * leaving the plugin; thrown/rejected handler errors are sanitized while
+ * preserving the cleanup function contract. Subscriptions never authorize
+ * mutations; the recovery signal only asks the client to refresh op.status.
+ */
+export function handleSanitizedSubscription<C extends PluginSubscriptionContract>(
+  server: PluginServerContext,
+  contract: C,
+  handler: (
+    input: SubscriptionInput<C>,
+    context: PluginSubscriptionContext<SubscriptionEvent<C>>,
+  ) => void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>,
+): void {
+  const wrapped = (
+    input: unknown,
+    context: PluginSubscriptionContext<unknown>,
+  ): void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)> => {
+    const safeContext: PluginSubscriptionContext<SubscriptionEvent<C>> = {
+      paseo: context.paseo,
+      signal: context.signal,
+      push: async (event: SubscriptionEvent<C>) => {
+        await context.push(redactDiagnosticFields(event));
+      },
+    };
+    try {
+      const result = handler(input as SubscriptionInput<C>, safeContext);
+      if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(result).catch((err) => {
+          throw sanitizeThrownError(err);
+        });
+      }
+      return result;
+    } catch (err) {
+      throw sanitizeThrownError(err);
+    }
+  };
+  Object.defineProperty(wrapped, SANITIZED_SUBSCRIPTION, { value: true, enumerable: false });
+  (server.handle as (
+    c: PluginSubscriptionContract,
+    h: (i: unknown, ctx: PluginSubscriptionContext<unknown>) => unknown,
+  ) => void)(contract, wrapped);
 }
