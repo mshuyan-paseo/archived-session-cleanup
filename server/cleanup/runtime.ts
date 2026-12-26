@@ -88,15 +88,40 @@ export function resolveEngineAdapter(
  * shape. The native session id is unwrapped exactly like the adapters'
  * `extractNativeSessionId` (plugin envelopes included), so the frozen identity
  * compared by the engine matches what the real adapter will inspect/purge.
+ *
+ * R137 r3 / R137-2: `describeArchivedNativePersistence` is the ONE authority
+ * for whether a record owns persisted native data. `persistence == null`
+ * always means no native persistence, even when providers mirror a runtime-only
+ * `runtimeInfo.sessionId`; both the engine conversion and the durable archived
+ * cleanup intent journal consume this helper so they can never disagree.
  */
+export interface ArchivedNativePersistenceSnapshot {
+  hasNativePersistence: boolean;
+  nativeSessionId: string | null;
+}
+
+export function describeArchivedNativePersistence(
+  record: ArchivedAgentRecord,
+): ArchivedNativePersistenceSnapshot {
+  const persistence = record.persistence ?? null;
+  if (!persistence) {
+    return { hasNativePersistence: false, nativeSessionId: null };
+  }
+  const unwrapped = extractNativeSessionId(record);
+  return {
+    hasNativePersistence: true,
+    nativeSessionId: unwrapped ?? persistence.sessionId ?? null,
+  };
+}
+
 export function toEngineArchivedRecord(record: ArchivedAgentRecord): ArchivedRecord {
   const persistence = record.persistence ?? null;
+  const snapshot = describeArchivedNativePersistence(record);
   let normalizedPersistence: ArchivedRecord["persistence"] = null;
-  if (persistence) {
-    const unwrapped = extractNativeSessionId(record);
+  if (snapshot.hasNativePersistence && persistence) {
     normalizedPersistence = {
       provider: persistence.provider,
-      sessionId: unwrapped ?? persistence.sessionId,
+      sessionId: snapshot.nativeSessionId ?? persistence.sessionId,
     };
   }
   return {
@@ -245,13 +270,25 @@ export async function reconcileArchivedCleanupIntent(
         ? target.nativeSessionId
         : null;
     const liveNativeId = paseoRecord ? extractNativeSessionId(paseoRecord) : null;
-    const nativeSessionId =
-      journalNativeId ?? liveNativeId;
-    // R137 r2 / R137-2: distinguish a genuinely persisted native session from
-    // an archived record with no native persistence (persistence:null). Only
-    // the former can ever become a partial native deletion.
+    // R137 r3 / R137-2: the journal's explicit `hasNativePersistence` (written
+    // by the same authority as the engine: record.persistence != null) wins.
+    // Legacy r1/r2 intents lack the field: when the live Paseo record exists
+    // its persistence is authoritative, so persistence:null overrides an old
+    // runtimeInfo-only id captured in error. Only with no live record at all
+    // can a legacy journal native id be treated as persisted evidence.
     const livePersistence = paseoRecord ? paseoRecord.persistence ?? null : null;
-    const hasNativePersistence = journalNativeId !== null || livePersistence !== null;
+    let hasNativePersistence: boolean;
+    if (target.hasNativePersistence === true) {
+      hasNativePersistence = true;
+    } else if (target.hasNativePersistence === false) {
+      hasNativePersistence = false;
+    } else if (paseoRecord) {
+      hasNativePersistence = livePersistence !== null;
+    } else {
+      hasNativePersistence = journalNativeId !== null;
+    }
+    // Do not echo a legacy runtime-only id as if it were native data.
+    const nativeSessionId = hasNativePersistence ? journalNativeId ?? liveNativeId : null;
     let nativeInspection: "clean" | "present" | "unknown" | null = null;
     if (hasNativePersistence && provider && nativeSessionId) {
       const adapter = options.getAdapter(provider);
@@ -292,7 +329,7 @@ export async function reconcileArchivedCleanupIntent(
       if (!hasNativePersistence) {
         assessment = "no_native_persistence";
         detail =
-          "该目标无原生持久化数据（persistence:null），未发生原生删除，不属于部分删除；Paseo 记录仍在，未自动删除任何数据";
+          "该目标无原生持久化数据（persistence:null 或持久化标记为 false），未发生原生删除，不属于部分删除；Paseo 记录仍在，未自动删除任何数据";
       } else if (target.state === "pending") {
         assessment = "not_started";
         detail =

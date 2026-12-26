@@ -46,9 +46,17 @@ export interface ArchivedCleanupIntentTargetInput {
   agentId: string;
   provider: string | null;
   nativeSessionId: string | null;
+  /**
+   * R137 r3: engine-aligned native persistence authority. New `beginJob`
+   * callers persist it explicitly (`true` only when `record.persistence !=
+   * null`); absent only in legacy r1/r2 intent files.
+   */
+  hasNativePersistence?: boolean;
 }
 
 export interface ArchivedCleanupIntentTarget extends ArchivedCleanupIntentTargetInput {
+  /** Present on new intents (`true`/`false`); undefined only for legacy r1/r2 rows. */
+  hasNativePersistence?: boolean;
   state: ArchivedCleanupTargetState;
   outcome: CleanupResult["status"] | null;
   providerDeleted: boolean;
@@ -145,6 +153,9 @@ function validateIntent(value: unknown): ArchivedCleanupIntent {
     if (target.nativeSessionId !== null && typeof target.nativeSessionId !== "string") {
       throw new Error("invalid target nativeSessionId");
     }
+    if (target.hasNativePersistence !== undefined && typeof target.hasNativePersistence !== "boolean") {
+      throw new Error("invalid target hasNativePersistence");
+    }
     if (typeof target.state !== "string" || !TARGET_STATES.has(target.state)) {
       throw new Error("invalid target state");
     }
@@ -183,7 +194,15 @@ export class ArchivedCleanupIntentJournal {
   }
 
   private async persistFile(next: ArchivedCleanupIntent): Promise<void> {
-    await writeFileAtomic(this.filePath, `${JSON.stringify(next, null, 2)}\n`);
+    // R137 r3 reliability: the journal is rewritten several times per target
+    // (beginJob/markStarted/result/finish) while observation/tests may be
+    // reading it. Windows can surface short-lived EPERM/EBUSY on the atomic
+    // rename under concurrent readers/AV scans, so give this durable write a
+    // slightly wider bounded retry window than the utility default.
+    await writeFileAtomic(this.filePath, `${JSON.stringify(next, null, 2)}\n`, {
+      attempts: 10,
+      baseDelayMs: 20,
+    });
   }
 
   /** Persist the initial `purging` intent before any irreversible target starts. */
@@ -195,6 +214,7 @@ export class ArchivedCleanupIntentJournal {
         agentId: target.agentId,
         provider: target.provider,
         nativeSessionId: target.nativeSessionId,
+        hasNativePersistence: target.hasNativePersistence === true,
         state: "pending",
         outcome: null,
         providerDeleted: false,

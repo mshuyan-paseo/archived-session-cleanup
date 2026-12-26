@@ -263,13 +263,26 @@ export default function contribute(server: PluginServerContext) {
           resolveEngineAdapter(provider, { env: process.env, runCommand: defaultRunCommand }),
         logger: console,
       });
-      operationManager.reportRecoveredArchivedCleanup(reconciliation);
-      console.warn(
-        "[archived-session-cleanup] startup recovery restored an interrupted archived cleanup intent (read-only reconciliation, nothing auto-deleted)",
-        reconciliation.operationId,
-        `known progress ${reconciliation.knownProgress.processed}/${reconciliation.knownProgress.total}`,
-        `targets=${reconciliation.targets.length}`,
-      );
+      // R137 r3 / R137-7: consume the boolean. Only an accepted recovery
+      // (true) may log "restored"; a report rejected because a real operation
+      // was already accepted or the manager was disposed is logged honestly
+      // as skipped/ignored and never claims the snapshot was restored.
+      const restored = operationManager.reportRecoveredArchivedCleanup(reconciliation);
+      if (restored) {
+        console.warn(
+          "[archived-session-cleanup] startup recovery restored an interrupted archived cleanup intent (read-only reconciliation, nothing auto-deleted)",
+          reconciliation.operationId,
+          `known progress ${reconciliation.knownProgress.processed}/${reconciliation.knownProgress.total}`,
+          `targets=${reconciliation.targets.length}`,
+        );
+      } else {
+        console.warn(
+          "[archived-session-cleanup] startup recovery skipped late interrupted archived cleanup intent (a real operation was already accepted or the manager was disposed); snapshot not replaced",
+          reconciliation.operationId,
+          `known progress ${reconciliation.knownProgress.processed}/${reconciliation.knownProgress.total}`,
+          `targets=${reconciliation.targets.length}`,
+        );
+      }
       if (reconciliation.warnings.length > 0) {
         console.warn(
           "[archived-session-cleanup] archived cleanup reconciliation warnings",

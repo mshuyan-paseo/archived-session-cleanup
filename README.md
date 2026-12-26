@@ -247,7 +247,15 @@ the selected host. The daemon and every viewing app must satisfy
   Windows retries) and serialized in-process writes.
 - `cleanupArchivedSessions` (driven by `OperationManager` with the operation id)
   calls `beginJob` BEFORE any target starts and fails closed if the intent
-  cannot be persisted. Each target is marked `purging` just before the engine
+  cannot be persisted. Before writing targets it uses the same single
+  persistence authority as the engine's `toEngineArchivedRecord()` —
+  `describeArchivedNativePersistence(record)` in
+  `server/cleanup/runtime.ts`: only `record.persistence != null` yields
+  `hasNativePersistence:true` and a `nativeSessionId` captured from that
+  persistence. A `persistence:null` DSH/Antigravity record with only
+  `runtimeInfo.sessionId` is journaled explicitly as
+  `hasNativePersistence:false, nativeSessionId:null`; the runtime-only id is
+  never written as native data. Each target is marked `purging` just before the engine
   may run; each settled result persists `settled`, its outcome, the
   `providerDeleted` / `paseoDeleted` / `partialDeletion` booleans, a sanitized
   error, and processed/succeeded/skipped/failed progress. Normal settlement
@@ -264,12 +272,17 @@ the selected host. The daemon and every viewing app must satisfy
   it reads the live Paseo list and calls each adapter's `inspect` only. It
   never calls `purge`, `deleteAgent`, or rewrites the intent file. Each target
   gets an explicit assessment and detail. `partial_deletion` is reserved for
-  targets that really have native persistence (journal native id non-empty or
-  live Paseo `persistence` non-null) AND entered the native deletion phase:
+  targets that really have native persistence (new journal
+  `hasNativePersistence:true`, sealed by the engine-aligned helper above;
+  legacy intents without the field fall back to the live Paseo record's
+  non-null `persistence`) AND entered the native deletion phase:
   `state:"purging"` (in-flight; `providerDeleted:false` is expected until
   settlement) or `state:"settled"` with recorded `providerDeleted:true` /
   `partialDeletion:true`. A `pending` target is `not_started`; a record with
-  `persistence:null` is `no_native_persistence` (never inspected natively); a
+  `persistence:null` / `hasNativePersistence:false` is `no_native_persistence`
+  (never inspected natively, even for legacy r1/r2 intents that recorded a
+  runtime-only `runtimeInfo.sessionId` while the live Paseo record still has
+  `persistence:null`); a
   settled target that recorded `providerDeleted:false` is
   `native_deletion_unconfirmed` when its native store is currently clean —
   none of those is labelled or worded as a partial deletion. Other values:
@@ -277,7 +290,10 @@ the selected host. The daemon and every viewing app must satisfy
   The report is exposed on `OperationManager` as a synthetic
   `status:"interrupted"` snapshot (`archivedCleanupRecovery`), and the client
   shows the recovery card. A late report after any real operation was
-  admitted is ignored (`acceptedOperationEpoch` lock). `OperationManager`
+  admitted is ignored (`acceptedOperationEpoch` lock); `index.server.ts`
+  consumes the boolean result and logs “startup recovery restored …” only
+  when it was accepted, otherwise it logs that the late recovery was skipped
+  and the snapshot was not replaced. `OperationManager`
   notifies `subscribeRecoveredArchivedCleanup` listeners only for an accepted
   recovery landing; the index subscription pushes `recovery_available` late
   or the current snapshot immediately to new subscribers, and its cleanup

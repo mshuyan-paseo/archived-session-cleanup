@@ -32,7 +32,7 @@ import type { PaseoGateway } from "./paseo/gateway";
 import type { CleanupOptions, RecordEngine } from "./cleanup/record-engine";
 import type { ArchivedRecord, RecordReceipt } from "./cleanup/types";
 import type { ArchivedCleanupIntentJournal } from "./cleanup/archived-intent";
-import { toEngineArchivedRecord } from "./cleanup/runtime";
+import { describeArchivedNativePersistence, toEngineArchivedRecord } from "./cleanup/runtime";
 
 export async function listArchivedSessions(_paseo: PaseoApi, gateway: PaseoGateway) {
   const records = await gateway.listLocalAgents();
@@ -219,10 +219,18 @@ export async function cleanupArchivedSessions(
   if (intentJournal) {
     const targets = agentIds.map((agentId) => {
       const original = records.find((candidate) => candidate.id === agentId);
+      if (!original) {
+        return { agentId, provider: null, hasNativePersistence: false, nativeSessionId: null };
+      }
+      // R137 r3 / R137-2: same single authority as toEngineArchivedRecord().
+      // persistence:null records (even with runtimeInfo.sessionId) NEVER
+      // record a native id or a native-persistence claim in the journal.
+      const native = describeArchivedNativePersistence(original);
       return {
         agentId,
-        provider: original?.provider ?? null,
-        nativeSessionId: original ? extractNativeSessionId(original) : null,
+        provider: original.provider,
+        hasNativePersistence: native.hasNativePersistence,
+        nativeSessionId: native.nativeSessionId,
       };
     });
     const operationId =

@@ -230,6 +230,12 @@ describe("R137 r2 / R137-4 real index.server.ts startup recovery IIFE", () => {
     expect(gateway.deleteAgent).not.toHaveBeenCalled();
     expect(gateway.refreshAgent).not.toHaveBeenCalled();
     expect(await readFile(intentPath, "utf8")).toBe(rawBefore);
+    // R137-7: an accepted recovery (report returned true) logs restoration.
+    const acceptedLogs = vi
+      .mocked(console.warn)
+      .mock.calls.map((call) => call.map(String).join(" "))
+      .join("\n");
+    expect(acceptedLogs).toContain("startup recovery restored an interrupted archived cleanup intent");
   });
 
   it("does not create a recovered snapshot when no interrupted intent exists", async () => {
@@ -333,5 +339,65 @@ describe("R137 r2 / R137-5 real index.server.ts onOperationSettled production wi
     // second ONLY from OperationManager's terminal onOperationSettled hook.
     // Removing the production onOperationSettled trigger (M3c) yields 1 here.
     expect(convergence.notifyBatchSettled).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("R137 r3 / R137-7 index.server.ts consumes reportRecoveredArchivedCleanup() boolean", () => {
+  it("a late startup recovery rejected after a real operation was accepted logs skipped/ignored, never 'restored', and keeps the real terminal snapshot", async () => {
+    const rejectedOperationId = "op-r3-late-rejected-by-new-op";
+    await seedIntent(rejectedOperationId, "archived-a1");
+    const startupListGate = deferred<PaseoAgentRecord[]>();
+    let listCalls = 0;
+    const gateway = makeGateway(() => {
+      listCalls += 1;
+      // First call = startup recovery reconciliation (held open). Later calls
+      // belong to the real new cleanup and see an empty live list.
+      return listCalls === 1 ? startupListGate.promise : Promise.resolve([]);
+    });
+    const { handlers } = await mountContribution(gateway);
+    for (let i = 0; i < 200 && gateway.listLocalAgents.mock.calls.length === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(gateway.listLocalAgents).toHaveBeenCalledTimes(1);
+    vi.mocked(console.warn).mockClear();
+
+    // A REAL operation is admitted and reaches its terminal snapshot BEFORE
+    // the delayed startup reconciliation report arrives.
+    const startHandler = handlers.get("archived-cleanup.op.start");
+    expect(typeof startHandler).toBe("function");
+    if (!startHandler) return;
+    const started = (await startHandler(
+      { kind: "cleanup", agentIds: ["late-missing-target"] },
+      { paseo: {} },
+    )) as { operation: { id: string; status: string } };
+    expect(started.operation.status).toBe("running");
+    const realDone = await waitForStatus(
+      handlers,
+      (candidate) => candidate?.id === started.operation.id && candidate.status === "completed",
+    );
+    expect(realDone.cleanupResults).toEqual([
+      expect.objectContaining({ agentId: "late-missing-target", status: "not_found" }),
+    ]);
+    expect(realDone.cleanupSummary).toMatchObject({ submitted: 1, processed: 1, skipped: 1 });
+
+    // Startup reconciliation now finishes; OperationManager rejects the report
+    // (returns false) because a real operation was already accepted.
+    startupListGate.resolve([archivedRecord("archived-a1", "unknown-r137-provider")]);
+    let logs = "";
+    for (let i = 0; i < 400; i += 1) {
+      logs = vi
+        .mocked(console.warn)
+        .mock.calls.map((call) => call.map(String).join(" "))
+        .join("\n");
+      if (logs.includes("skipped late interrupted archived cleanup intent") || logs.includes("startup recovery restored")) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(logs).toContain("startup recovery skipped late interrupted archived cleanup intent");
+    expect(logs).not.toContain("startup recovery restored an interrupted archived cleanup intent");
+    // The newer real terminal snapshot survived intact; old recovery id is not surfaced.
+    const after = await callStatus(handlers);
+    expect(after).toMatchObject({ id: started.operation.id, status: "completed" });
+    expect(after?.archivedCleanupRecovery).toBeUndefined();
+    expect(await callStatus(handlers, rejectedOperationId)).toBeNull();
   });
 });
