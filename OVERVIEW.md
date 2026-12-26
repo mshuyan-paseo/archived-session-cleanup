@@ -46,6 +46,14 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
+### Unreleased
+
+- **R137（派单 242-ASC-r137，r1/r2/r3）归档清理诚实审计、持久恢复与生产收敛**：
+  - **ASC-1 部分删除诚实审计与提示**：归档清理回执、服务结果、操作 `cleanupSummary` 与追加式 `audit-log.jsonl` 显式记录 `providerDeleted` / `paseoDeleted` / `partialDeletion`；原生数据已永久删除而 Paseo 收尾被取消、复核拒绝或失败时，服务端与客户端均如实提示「原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾」，提供常驻部分删除提示卡并兼容历史无字段审计行；真实无头 Edge 桌面/移动场景验证无溢出。
+  - **ASC-2 归档清理持久 `purging` 意图与只读恢复**：新增 `archived-cleanup-intent.json` 原子写意图（fail-closed、脱敏、损坏字节级备份容错），正常结束归档终态；重启 `loadRecovery()` + 只读 `reconcileArchivedCleanupIntent()`（仅列表 + `inspect`，绝不自动删除）并呈现恢复卡；`OperationManager` 以单调 `acceptedOperationEpoch` 阻断迟到恢复覆盖已受理真实操作（含终态）；r2 修正部分删除评估仅在真实持久化且已进入原生删除阶段时成立；r3 以 `describeArchivedNativePersistence()` 作为引擎与 journal 共用单一权威，`persistence:null` 的 DSH/Antigravity 记录即使带 `runtimeInfo.sessionId` 也只落盘无原生持久化，旧 r1/r2 无字段 intent 在线 `persistence:null` 时同样零 `inspect` 判 `no_native_persistence`；新增只读恢复订阅 `archived-cleanup.op.recovery` 经受控 `op.status` 刷新同屏实时显示并在卸载时完整清理。
+  - **ASC-3 延迟复活撤销生产收敛**：`revocation-convergence.ts` 真实接线观察快照/更新、create/open hooks、清理批次 `onBatchSettled`、任意终态后台操作 `onOperationSettled` 与周期定时器，驱动 `flushResurrectionDequeues()`；observer 在记录仍 `purging` 时保留 `deferredRevocations`，门禁撤回 `pending` 后即使无新事件也完成 CAS 撤回，卸载 `dispose()` 清理定时器与在途任务。
+  - **ASC-4 现行架构文档同步**：`README.md` 重写为 Git 受管安装/更新与当前真实架构、持久文件、源码地图及开发门禁，过时手工安装与已退役组件仅保留在明确标注的历史节；`REQUIREMENTS.md` 登记 REQ-18/19/20 与测试绑定；r2 进一步区分 archived 显式三布尔、residual/ephemeral 可选 `partialDeletion` 与 archive-only `cross_host_reclaim` 省略删除布尔，并如实标注原生适配器/sanitizer 探针的 Node ≥23.8 运行要求；r3 补 `index.server.ts` 仅 accepted=true 才记录 restored、否则如实记录 skipped/not replaced。
+
 ### v0.7.16（2026-12-25）
 
 - **R98 终审共享私有文本脱敏母版同步（派单 240-H-r4 组 A，2026-12-25）**：经 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup,paseo-island-reporter,paseo-mobile-file-open,remote-workspaces-sidebar,ctrl-click-explorer` 仅同步首批独立仓；本仓 `shared/private-text-redaction.ts` 对齐 R98 终审母版 **`28e5cc78f501d966bc3b5d29b51a0e6f54c498c1de214569d187a5075fa91c0f`**（`28e5cc78…`，190,312 B），`server/__fixtures__/path-redaction-vectors.json` 保持 560 条向量（SHA-256 `dcb110af…`）。该母版经 240-H2 r4 独立终审 0/0/0/0 `approved` 并完成 R90 原子晋升，隐私默认零放宽；本仓运行时仅共享模块变更（+1140/-127），无生产业务代码改动；另将 `server/state/residual-ledger.test.ts` 中残留位置的旧字面期望 `〔路径已脱敏〕?token=<REDACTED>` 适配为 R98 整段吸收后的 `〔路径已脱敏〕`（输入中的路径、文件名与查询秘密均不出现，原隐私零泄露断言全部保留）。`sync-gates --check` 5/5 PASS，`npm run typecheck`、`build:check`、脱敏 Vitest 8文件2899/2899、五项静态门禁全绿后按选项B零绕过正式发版。
