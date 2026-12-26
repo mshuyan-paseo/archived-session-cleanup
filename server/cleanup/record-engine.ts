@@ -230,6 +230,12 @@ export class RecordEngine {
       status: receipt.status,
       provider: meta.provider,
       nativeSessionId: meta.nativeSessionId,
+      // R137 / ASC-1: append-only audit rows explicitly carry native/Paseo
+      // deletion facts and the partial-deletion marker (never inferred only
+      // from the verdict text).
+      providerDeleted: receipt.providerDeleted,
+      paseoDeleted: receipt.paseoDeleted,
+      partialDeletion: receipt.partialDeletion === true,
       error: receipt.error,
       ...(receipt.notice ? { notice: receipt.notice } : {}),
       ...(receipt.residues ? { residues: receipt.residues } : {}),
@@ -645,6 +651,7 @@ export class RecordEngine {
       status: "skipped",
       providerDeleted: false,
       paseoDeleted: false,
+      partialDeletion: false,
       nativeClean: false,
       error: null,
     };
@@ -782,6 +789,9 @@ export class RecordEngine {
         reason: guard2.reason ?? "guard",
         error: guardErrorText(guard2.reason, "删除前复核拒绝"),
         providerDeleted,
+        // R137 / ASC-1: the native purge already committed before this second
+        // live guard refused the Paseo delete. This is a partial deletion.
+        partialDeletion: providerDeleted,
         nativeClean,
       };
       await this.auditReceipt("archived_cleanup", receipt, auditMeta);
@@ -806,6 +816,9 @@ export class RecordEngine {
           status: "cancelled",
           reason: gate.reason,
           providerDeleted,
+          // R137 / ASC-1: cancelled/refused DELETE_PASEO after the native
+          // purge committed is a partial deletion, not an untouched cancel.
+          partialDeletion: providerDeleted,
           nativeClean,
           error: null,
           attemptId: deleteAttempt.id,
@@ -818,6 +831,7 @@ export class RecordEngine {
         status: "deleted",
         providerDeleted,
         paseoDeleted: true,
+        partialDeletion: false,
         nativeClean,
         notice,
         attemptId: deleteAttempt.id,
@@ -830,6 +844,7 @@ export class RecordEngine {
         status: "failed",
         providerDeleted,
         paseoDeleted: false,
+        partialDeletion: providerDeleted,
         nativeClean,
         error: bounded(`删除 Paseo 记录失败: ${errorMessage(error)}`),
         attemptId: deleteAttempt.id,
@@ -1002,6 +1017,17 @@ export class RecordEngine {
     const receipts: RecordReceipt[] = [];
     for (const record of records) {
       if (options.signal?.aborted) break;
+      if (options.beforeRecord) {
+        // R137 / ASC-2: just-in-time durable purging intent hook. Returning
+        // false (or throwing) skips this record without calling the purge gate.
+        let proceed = true;
+        try {
+          proceed = (await options.beforeRecord(record)) !== false;
+        } catch {
+          proceed = false;
+        }
+        if (!proceed || options.signal?.aborted) continue;
+      }
       const receipt = await this.cleanupArchived(record, options);
       await options.onReceipt?.(receipt, record);
       receipts.push(receipt);
@@ -1191,6 +1217,11 @@ export class RecordEngine {
 export interface ArchivedBatchOptions extends CleanupOptions {
   /** Called immediately after each record settles (before the next record starts). */
   onReceipt?: (receipt: RecordReceipt, record: ArchivedRecord) => void | Promise<void>;
+  /**
+   * R137 / ASC-2: called immediately before each record starts (after the
+   * abort check). Return false to skip the record without running cleanup.
+   */
+  beforeRecord?: (record: ArchivedRecord) => boolean | void | Promise<boolean | void>;
 }
 
 export function createRecordEngine(deps: RecordEngineDeps): RecordEngine {

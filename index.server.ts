@@ -21,6 +21,7 @@ import { defaultRunCommand } from "./server/run-command";
 import { createArchiveGuard } from "./server/safety/archive-guard";
 import { createCrossHostReclaimer } from "./server/state/cross-host-reclaim";
 import { createSessionObserver } from "./server/state/session-observer";
+import { createResurrectionConvergence } from "./server/state/revocation-convergence";
 import { sanitizeErrorForLog } from "./shared/sanitize";
 import { handleSanitized } from "./server/rpc-sanitize";
 import {
@@ -30,8 +31,14 @@ import type { AdapterDependencies } from "./server/adapters/types";
 import {
   createDefaultResidualLedger,
   createEphemeralExecutor,
+  reconcileArchivedCleanupIntent,
+  resolveEngineAdapter,
   createSessionEngine,
 } from "./server/cleanup/runtime";
+import {
+  createArchivedCleanupIntentJournal,
+  defaultArchivedCleanupIntentPath,
+} from "./server/cleanup/archived-intent";
 import type { RecordReceipt } from "./server/cleanup/types";
 
 function cleanupAuditStatus(status: CleanupResult["status"]): DeletionAuditStatus {
@@ -69,6 +76,9 @@ async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
         provider: result.provider,
         nativeSessionId: result.nativeSessionId,
         status: cleanupAuditStatus(result.status),
+        providerDeleted: result.providerDeleted,
+        paseoDeleted: result.paseoDeleted,
+        partialDeletion: result.partialDeletion === true,
         error: result.error,
       },
       {},
@@ -83,6 +93,9 @@ export default function contribute(server: PluginServerContext) {
   // 229-5: the ONLY residual store is the committed v2 ledger. The old
   // v1 queue store and its in-memory generation tokens are gone.
   const ledger = createDefaultResidualLedger();
+  const archivedIntentJournal = createArchivedCleanupIntentJournal({
+    filePath: defaultArchivedCleanupIntentPath(),
+  });
   const guard = createArchiveGuard();
 
   let hookApi: PaseoApi | null = null;
@@ -97,6 +110,9 @@ export default function contribute(server: PluginServerContext) {
     guard,
   });
   const observer = createSessionObserver({ ledger });
+  // R137 / ASC-3: real production driver for deferred resurrection revocations
+  // (observation events + settled batches + bounded periodic retry).
+  const convergence = createResurrectionConvergence({ observer, logger: console });
 
   const liveListGuard: LiveListGuard = {
     getMutationSeq: () => observer.getMutationSeq(),
@@ -149,9 +165,11 @@ export default function contribute(server: PluginServerContext) {
   const hookRemovers: Array<() => void> = [
     server.addHook("agent.create.after", async ({ agent }) => {
       observer.noteCreated(agent);
+      convergence.notifyObservation();
     }),
     server.addHook("agent.open.before", async ({ request }) => {
       observer.noteOpened(request);
+      convergence.notifyObservation();
       return undefined;
     }),
     server.addHook("agent.archive.after", async ({ agent }, context) => {
@@ -163,8 +181,14 @@ export default function contribute(server: PluginServerContext) {
   ];
 
   const stopObservation = gateway.startObservation({
-    onSnapshot: (records) => observer.applySnapshot(records),
-    onUpdate: (record) => observer.applyUpdate(record),
+    onSnapshot: (records) => {
+      observer.applySnapshot(records);
+      convergence.notifyObservation();
+    },
+    onUpdate: (record) => {
+      observer.applyUpdate(record);
+      convergence.notifyObservation();
+    },
     onDeleted: (agentId) => {
       void observer.handleDeletion(agentId).catch((error) =>
         console.warn("[archived-session-cleanup] deletion handling failed", agentId, sanitizeErrorForLog(error)),
@@ -192,6 +216,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const operationManager = createOperationManager({
+    onOperationSettled: () => convergence.notifyBatchSettled(),
     createAuditDependencies: ({ paseo, signal, onProgress }) => ({
       paseo,
       gateway,
@@ -205,15 +230,58 @@ export default function contribute(server: PluginServerContext) {
       archiveAgent: (agentId, prefetchedAgents) =>
         guard.archiveAgentSafely({ paseo, gateway, agentId, prefetchedAgents }),
     }),
-    createCleanupDependencies: ({ paseo, signal, onProgress }) => ({
+    createCleanupDependencies: ({ paseo, signal, onProgress, operationId }) => ({
       gateway,
       engine: taskEngine(paseo, true),
       signal,
       onProgress,
       liveListGuard,
       onResult: appendCleanupResultAudit,
+      intentJournal: archivedIntentJournal,
+      operationId,
+      onBatchSettled: () => convergence.notifyBatchSettled(),
     }),
   });
+
+  // R137 / ASC-2: read-only startup recovery of an interrupted archived
+  // cleanup. The journal is loaded after restart; when it is still `purging`
+  // we reconcile each target against the live Paseo list and adapter inspect
+  // ONLY, then expose the report on OperationManager's synthetic snapshot. No
+  // purge, Paseo delete or intent rewrite happens here.
+  void (async () => {
+    try {
+      const recovery = await archivedIntentJournal.loadRecovery();
+      for (const warning of recovery.warnings) {
+        console.warn("[archived-session-cleanup] archived cleanup intent recovery warning", warning);
+      }
+      if (!recovery.interrupted || !recovery.intent) return;
+      const reconciliation = await reconcileArchivedCleanupIntent({
+        intent: recovery.intent,
+        listAgents: () => gateway.listLocalAgents(),
+        getAdapter: (provider) =>
+          resolveEngineAdapter(provider, { env: process.env, runCommand: defaultRunCommand }),
+        logger: console,
+      });
+      operationManager.reportRecoveredArchivedCleanup(reconciliation);
+      console.warn(
+        "[archived-session-cleanup] startup recovery restored an interrupted archived cleanup intent (read-only reconciliation, nothing auto-deleted)",
+        reconciliation.operationId,
+        `known progress ${reconciliation.knownProgress.processed}/${reconciliation.knownProgress.total}`,
+        `targets=${reconciliation.targets.length}`,
+      );
+      if (reconciliation.warnings.length > 0) {
+        console.warn(
+          "[archived-session-cleanup] archived cleanup reconciliation warnings",
+          sanitizeErrorForLog(reconciliation.warnings.join("; ")),
+        );
+      }
+    } catch (error) {
+      console.warn(
+        "[archived-session-cleanup] archived cleanup intent recovery failed",
+        sanitizeErrorForLog(error),
+      );
+    }
+  })();
 
   handleSanitized(server, listArchivedSessions, async (_input, context) => ({
     items: await listArchivedSessionsService(context.paseo, gateway),
@@ -250,6 +318,7 @@ export default function contribute(server: PluginServerContext) {
     reclaimer.dispose();
     await operationManager.dispose();
     await observationStopped;
+    await convergence.dispose();
     await ledger.whenIdle().catch(() => {});
     await gateway.dispose();
   };

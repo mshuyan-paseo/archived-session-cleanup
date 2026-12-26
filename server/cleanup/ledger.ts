@@ -211,6 +211,18 @@ export class ResidualLedger {
     );
   }
 
+  /**
+   * R137 / ASC-3: true while the committed snapshot still holds a `purging`
+   * record for `agentId`. Used by the observer's deferred-revocation retry so
+   * an id is kept pending until the gate withdraws the row back to pending.
+   */
+  hasPurgingForAgent(agentId: string): boolean {
+    if (!this.loaded || this.committedState === null) return false;
+    return this.committedState.records.some(
+      (r) => r.agentId === agentId && r.state === "purging",
+    );
+  }
+
   whenIdle(): Promise<void> {
     return this.queue.then(() => undefined);
   }

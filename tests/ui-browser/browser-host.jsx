@@ -602,6 +602,30 @@ function cleanupResultFor(agentId) {
       }),
     };
   }
+  if (outcome?.kind === 'partial_cancelled' || outcome?.kind === 'partial_refused' || outcome?.kind === 'partial_failed') {
+    // R137 / ASC-1: native data was permanently deleted, but the Paseo-side
+    // finish was cancelled / refused by the live re-check / failed. The Paseo
+    // record stays in the list and every surface must state the partial fact.
+    const item = controls.items[index];
+    const partial = outcome.kind === 'partial_cancelled'
+      ? { receiptStatus: 'cancelled', reason: 'cancelled', legacyStatus: 'provider_failed', error: null }
+      : outcome.kind === 'partial_refused'
+        ? { receiptStatus: 'skipped', reason: 'not_archived', legacyStatus: 'not_archived', error: '目标已不再归档' }
+        : { receiptStatus: 'failed', reason: undefined, legacyStatus: 'paseo_failed', error: '删除 Paseo 记录失败: daemon denied' };
+    controls.auditLog.push({
+      kind: 'cleanup', agentId, provider: item.provider, at: new Date().toISOString(),
+      providerDeleted: true, paseoDeleted: false, partialDeletion: true, verdict: partial.receiptStatus,
+    });
+    bump();
+    return {
+      agentId, status: partial.legacyStatus, providerDeleted: true, paseoDeleted: false,
+      partialDeletion: true, error: partial.error, provider: item.provider, nativeSessionId: `native-${agentId}`,
+      receipt: makeReceipt({
+        targetId: agentId, status: partial.receiptStatus, reason: partial.reason,
+        providerDeleted: true, paseoDeleted: false, nativeClean: true, partialDeletion: true, error: partial.error,
+      }),
+    };
+  }
   const [item] = controls.items.splice(index, 1);
   controls.auditLog.push({ kind: 'cleanup', agentId, provider: item.provider, at: new Date().toISOString() });
   bump();

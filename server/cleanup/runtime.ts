@@ -22,8 +22,11 @@ import type { AdapterDependencies, LifecycleAdapter } from "../adapters/types";
 import { appendDeletionAuditEntry, type DeletionAuditEntry, type DeletionAuditStatus } from "../audit/audit-log";
 import { isSharedNativeSession, recheckLiveBeforeDelete, type ArchivedAgentRecord } from "../cleanup";
 import { createLiveListReader, type LiveListGuard, type LiveListReader } from "../live-list";
-import type { PaseoGateway } from "../paseo/gateway";
+import type { PaseoAgentRecord, PaseoGateway } from "../paseo/gateway";
 import { resolvePaseoHome } from "../storage";
+import type { ArchivedCleanupRecovery } from "../../shared/contracts";
+import { sanitizeErrorForLog } from "../../shared/sanitize";
+import type { ArchivedCleanupIntent } from "./archived-intent";
 import { createResidualLedger, ResidualLedger } from "./ledger";
 import { createRecordEngine, type EphemeralCleanupTarget, type EphemeralExecutor, type RecordEngine, type RecordEngineDeps } from "./record-engine";
 import type {
@@ -191,6 +194,130 @@ export function createResidualGuard(options: {
   };
 }
 
+export interface ArchivedCleanupReconciliationOptions {
+  intent: ArchivedCleanupIntent;
+  /** Read-only full local Paseo agent list (`gateway.listLocalAgents`). */
+  listAgents: () => Promise<PaseoAgentRecord[]>;
+  /** Read-only provider lifecycle lookup; purge is deliberately never called. */
+  getAdapter: (provider: string) => ProviderLifecycleAdapter | null;
+  now?: () => Date;
+  logger?: { warn: (...args: unknown[]) => void };
+}
+
+/**
+ * R137 / ASC-2: read-only startup reconciliation of an interrupted archived
+ * cleanup intent. It observes the live Paseo list and each target's native
+ * store through the lifecycle adapter's `inspect` only. It never calls purge,
+ * DELETE_PASEO, the gateway delete API or any journal writer; a valid intent
+ * file stays byte-for-byte unchanged and only an explicit user action can
+ * resume deletion of the remaining work.
+ */
+export async function reconcileArchivedCleanupIntent(
+  options: ArchivedCleanupReconciliationOptions,
+): Promise<ArchivedCleanupRecovery> {
+  const now = options.now ?? (() => new Date());
+  const log = options.logger ?? console;
+  const warnings: string[] = [];
+  let agents: PaseoAgentRecord[] | null = null;
+  try {
+    agents = await options.listAgents();
+  } catch (error) {
+    const warning = `Paseo agent list unavailable during archived cleanup reconciliation: ${sanitizeErrorForLog(error, 200)}`;
+    warnings.push(warning);
+    log.warn("[archived-session-cleanup] archived cleanup reconciliation warning", warning);
+  }
+
+  const targets: ArchivedCleanupRecovery["targets"] = [];
+  for (const target of options.intent.targets) {
+    const paseoRecord = agents?.find((record) => record.id === target.agentId) ?? null;
+    const paseoRecordPresent = agents === null ? null : paseoRecord !== null;
+    const provider = target.provider ?? paseoRecord?.provider ?? null;
+    const nativeSessionId =
+      target.nativeSessionId ?? (paseoRecord ? extractNativeSessionId(paseoRecord) : null);
+    let nativeInspection: "clean" | "present" | "unknown" | null = null;
+    if (provider && nativeSessionId) {
+      const adapter = options.getAdapter(provider);
+      if (!adapter) {
+        nativeInspection = "unknown";
+      } else {
+        try {
+          const inspection = await adapter.inspect({
+            provider,
+            nativeSessionId,
+            cwd: paseoRecord?.cwd ?? "",
+          });
+          nativeInspection =
+            inspection?.verdict === "clean" || inspection?.verdict === "present" || inspection?.verdict === "unknown"
+              ? inspection.verdict
+              : "unknown";
+        } catch {
+          nativeInspection = "unknown";
+        }
+      }
+    } else if (provider && target.nativeSessionId === null && paseoRecord?.persistence === null) {
+      // Archived cleanup for a target with no native persistence is vacuously clean.
+      nativeInspection = "clean";
+    }
+
+    let assessment: ArchivedCleanupRecovery["targets"][number]["assessment"] = "unknown";
+    let detail: string;
+    if (paseoRecordPresent === null) {
+      detail = "当前无法读取 Paseo 会话列表，仅恢复上次意图，未做任何删除";
+    } else if (paseoRecordPresent) {
+      if (nativeInspection === "clean") {
+        assessment = "partial_deletion";
+        detail = "原生数据已核实不在（上次清理可能已永久删除），Paseo 记录仍在；未自动删除，重试仅完成剩余收尾";
+      } else if (nativeInspection === "present") {
+        if (target.state === "pending" && target.outcome === null) {
+          assessment = "not_started";
+          detail = "该目标上次尚未开始：原生数据与 Paseo 记录仍在；未自动删除，需重新发起清理";
+        } else {
+          assessment = "native_present";
+          detail = "原生数据与 Paseo 记录仍在：上次清理未完成；未自动删除，需重新发起清理";
+        }
+      } else {
+        detail = "无法只读核实原生数据状态；Paseo 记录仍在，未自动删除任何数据";
+      }
+    } else if (nativeInspection === "clean") {
+      assessment = "completed";
+      detail = "Paseo 记录与原生数据均已不在";
+    } else if (nativeInspection === "present") {
+      assessment = "paseo_missing_native_present";
+      detail = "Paseo 记录已不在但原生数据仍在；未自动删除，请通过一致性体检核实后再处理";
+    } else if (nativeInspection === null && (target.paseoDeleted || target.outcome === "deleted")) {
+      assessment = "completed";
+      detail = "Paseo 记录已不在，上次清理回执已完成";
+    } else {
+      detail = "Paseo 记录或原生数据状态无法核实；未自动删除任何数据";
+    }
+    targets.push({
+      agentId: target.agentId,
+      provider,
+      nativeSessionId,
+      journalState: target.state,
+      journalOutcome: target.outcome,
+      providerDeleted: target.providerDeleted,
+      paseoDeleted: target.paseoDeleted,
+      partialDeletion: target.partialDeletion,
+      paseoRecordPresent,
+      nativeInspection,
+      assessment,
+      detail,
+    });
+  }
+
+  return {
+    operationId: options.intent.operationId,
+    state: options.intent.state,
+    interrupted: options.intent.state === "purging",
+    reconciledAt: now().toISOString(),
+    startedAt: options.intent.startedAt,
+    knownProgress: { ...options.intent.progress, total: options.intent.total },
+    targets,
+    warnings,
+  };
+}
+
 function isSameNative(provider: string, left: string, right: string): boolean {
   // Uses the registry's canonical comparison (family-scoped).
   const adapter = registryGetAdapter(provider);
@@ -229,6 +356,9 @@ export function engineAuditToDeletionEntry(entry: AuditEntry): DeletionAuditEntr
     provider: entry.provider,
     nativeSessionId: entry.nativeSessionId,
     status: legacyAuditStatus(entry.action, entry.status),
+    providerDeleted: entry.providerDeleted,
+    paseoDeleted: entry.paseoDeleted,
+    partialDeletion: entry.partialDeletion,
     error: entry.error,
     ...(entry.ref ? { recordId: entry.ref.recordId, generation: entry.ref.generation } : {}),
     ...(entry.attemptId ? { attemptId: entry.attemptId } : {}),

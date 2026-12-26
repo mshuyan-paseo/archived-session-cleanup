@@ -20,16 +20,23 @@
  *  - `status` returns the current/latest snapshot (only ONE is kept in memory
  *    — no unbounded history array);
  *  - `cancel` cooperatively aborts the matching running task: the executor
- *    checks the signal before every next target, lets an already-started
- *    target finish cleanly (including its immediate audit-log write) and
- *    closes as `cancelled` with the partial results preserved;
+ *    checks the signal before every next target, work that already passed a
+ *    commit gate continues to its truthful settlement (including its immediate
+ *    audit-log write), and the snapshot closes as `cancelled` with the partial
+ *    results preserved;
  *  - background repair/cleanup are not bound by the legacy synchronous RPC
  *    time budgets or batch limits (bounded by MAX_OPERATION_TARGETS +
  *    cancellation instead of the host RPC cap), so a 119-item brain_orphan
  *    confirmation completes in ONE task;
- *  - `dispose` aborts any running task and AWAITS its settlement before the
- *    gateway is disposed, so plugin unload never leaves a dangling promise or
- *    an unhandled rejection.
+ *  - `dispose` aborts any running task and waits at most
+ *    OPERATION_DISPOSE_WAIT_MS (5 seconds) for already-admitted work to settle
+ *    before the gateway is disposed. This is a BOUNDED shutdown wait, not a
+ *    guarantee of lossless shutdown: on timeout it logs a sanitized warning,
+ *    never kills a child and never writes a fake terminal state. Durable
+ *    `purging` intents stay on disk — v2 ledger rows for residuals and the
+ *    `archived-cleanup-intent.json` journal for archived cleanup — so the next
+ *    startup can read-only recover/reconcile (never auto-delete) the leftover
+ *    work (R137 / ASC-2).
  */
 
 import type { PaseoApi } from "@getpaseo/client";
@@ -41,7 +48,8 @@ import {
   type OperationSnapshot,
   type OperationStartRequest,
 } from "../shared/contracts";
-import { sanitizeDisplayError } from "../shared/sanitize";
+import type { ArchivedCleanupRecovery } from "../shared/contracts";
+import { sanitizeDisplayError, sanitizeErrorForLog } from "../shared/sanitize";
 import {
   HARD_DELETE_CONFIRM_ERROR,
   OPERATION_TARGETS_ERROR,
@@ -71,6 +79,8 @@ export interface OperationExecutionContext {
   paseo: PaseoApi;
   signal: AbortSignal;
   onProgress: (update: Partial<OperationProgress>) => void;
+  /** R137 / ASC-2: snapshot/operation id, persisted in durable cleanup intents. */
+  operationId: string;
 }
 
 export interface OperationManagerOptions {
@@ -90,6 +100,12 @@ export interface OperationManagerOptions {
   now?: () => Date;
   /** Injectable id factory for deterministic tests. */
   createId?: () => string;
+  /**
+   * R137 / ASC-3: called after any background operation reaches a terminal
+   * snapshot (non-blocking; failures are sanitized and swallowed). Production
+   * wires observer resurrection-dequeue convergence here.
+   */
+  onOperationSettled?: (snapshot: OperationSnapshot) => void | Promise<void>;
 }
 
 export interface OperationManager {
@@ -101,6 +117,12 @@ export interface OperationManager {
   cancel(operationId: string): OperationSnapshot | null;
   /** Abort + await any in-flight task; called BEFORE gateway.dispose(). */
   dispose(): Promise<void>;
+  /**
+   * R137 / ASC-2: surface a read-only reconciled interrupted archived cleanup
+   * as a synthetic `status:"interrupted"` snapshot. It never blocks a new
+   * explicit cleanup and is never presented as a running task.
+   */
+  reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): void;
 }
 
 interface OperationEntry {
@@ -134,7 +156,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     try {
       if (input.kind === "audit") {
         const report = await runConsistencyAudit(
-          options.createAuditDependencies({ paseo, signal, onProgress }),
+          options.createAuditDependencies({ paseo, signal, onProgress, operationId: snapshot.id }),
         );
         // A cancelled scan is partial: never surface it as a finished report.
         if (!signal.aborted) snapshot.auditReport = report;
@@ -148,7 +170,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
             confirmResidualRefs: input.confirmResidualRefs,
           },
           {
-            ...options.createAuditDependencies({ paseo, signal, onProgress }),
+            ...options.createAuditDependencies({ paseo, signal, onProgress, operationId: snapshot.id }),
             signal,
             // Background repair is the only repair path (240-J-r2 removed the
             // synchronous RPC): it has no wall-clock or count budget; the
@@ -159,10 +181,11 @@ export function createOperationManager(options: OperationManagerOptions): Operat
         snapshot.repairReport = report;
       } else {
         const outcome = await cleanupArchivedSessions(input.agentIds, {
-          ...options.createCleanupDependencies({ paseo, signal, onProgress }),
+          ...options.createCleanupDependencies({ paseo, signal, onProgress, operationId: snapshot.id }),
           signal,
         });
         snapshot.cleanupResults = outcome.results;
+        snapshot.cleanupSummary = outcome.summary;
       }
       snapshot.status = signal.aborted ? "cancelled" : "completed";
     } catch (error) {
@@ -172,6 +195,24 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     } finally {
       snapshot.finishedAt = now().toISOString();
       snapshot.progress.phase = "finalizing";
+      if (options.onOperationSettled) {
+        try {
+          const outcome = options.onOperationSettled(copy(snapshot));
+          if (outcome && typeof (outcome as PromiseLike<void>).then === "function") {
+            void Promise.resolve(outcome).catch((error) => {
+              console.warn(
+                "[archived-session-cleanup] onOperationSettled hook failed",
+                sanitizeErrorForLog(error),
+              );
+            });
+          }
+        } catch (error) {
+          console.warn(
+            "[archived-session-cleanup] onOperationSettled hook failed",
+            sanitizeErrorForLog(error),
+          );
+        }
+      }
     }
   }
 
@@ -239,6 +280,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       auditReport: null,
       repairReport: null,
       cleanupResults: null,
+      cleanupSummary: null,
       // Adoption contract: a re-entering screen must learn the submitted ids
       // from the snapshot alone, so a cancelled adopted cleanup keeps its
       // remainder continuable (client cleanupIds adoption).
@@ -297,5 +339,36 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     }
   }
 
-  return { start, status, cancel, dispose };
+  function reportRecoveredArchivedCleanup(recovery: ArchivedCleanupRecovery): void {
+    // Never clobber a live task: the recovery banner is only for an idle
+    // manager after restart, before the user starts anything new.
+    if (current && current.snapshot.status === "running") return;
+    const snapshot: OperationSnapshot = {
+      id: recovery.operationId,
+      kind: "cleanup",
+      status: "interrupted",
+      startedAt: recovery.startedAt ?? recovery.reconciledAt,
+      finishedAt: null,
+      cancelRequested: false,
+      progress: {
+        phase: "finalizing",
+        processed: recovery.knownProgress.processed,
+        total: recovery.knownProgress.total,
+        succeeded: recovery.knownProgress.succeeded,
+        skipped: recovery.knownProgress.skipped,
+        failed: recovery.knownProgress.failed,
+        detail: "上次清理被中断，已完成只读对账（不会自动删除）",
+      },
+      error: null,
+      auditReport: null,
+      repairReport: null,
+      cleanupResults: null,
+      cleanupSummary: null,
+      agentIds: recovery.targets.map((target) => target.agentId),
+      archivedCleanupRecovery: recovery,
+    };
+    current = { snapshot, controller: new AbortController(), settled: Promise.resolve() };
+  }
+
+  return { start, status, cancel, dispose, reportRecoveredArchivedCleanup };
 }

@@ -40,6 +40,7 @@ import {
   recheckResidualRpc,
   startOperationRpc,
   type ArchivedSessionItem,
+  type ArchivedCleanupRecovery,
   type AuditCategory,
   type CleanupResult,
   type ConsistencyAuditReport,
@@ -146,6 +147,8 @@ export function ArchivedCleanupScreen({
   const [remainingCleanupIds, setRemainingCleanupIds] = useState<string[]>([]);
   /** Fix-ASC-Timeout: the adopted/started background task (latest snapshot). */
   const [operation, setOperation] = useState<OperationSnapshot | null>(null);
+  /** R137 / ASC-2: read-only reconciliation of an interrupted archived cleanup after restart. */
+  const [recoveredCleanup, setRecoveredCleanup] = useState<ArchivedCleanupRecovery | null>(null);
   /**
    * 229-5: the ref key (`recordId#generation`) of the residual whose read-only
    * 重新检查 RPC is in flight, or null. Non-null keeps every other action
@@ -192,6 +195,18 @@ export function ArchivedCleanupScreen({
   }, [list, toast]);
 
   const applyOperation = useCallback((snapshot: OperationSnapshot | null) => {
+    if (
+      snapshot?.kind === "cleanup" &&
+      snapshot.status === "interrupted" &&
+      snapshot.archivedCleanupRecovery
+    ) {
+      // R137 / ASC-2: startup read-only reconciliation snapshot. It is never
+      // a running task; surface the banner and leave every action enabled.
+      setRecoveredCleanup(snapshot.archivedCleanupRecovery);
+      operationRef.current = null;
+      setOperation(null);
+      return;
+    }
     operationRef.current = snapshot;
     // Adoption contract (R26 82-B1): a RUNNING cleanup snapshot carries the
     // submitted agentIds, so a task adopted on re-entry keeps its cancel/failure
@@ -310,6 +325,7 @@ export function ArchivedCleanupScreen({
     setRepairResults([]);
     setRepairResultsExpanded(false);
     setResults([]);
+    setRecoveredCleanup(null);
     setHardConfirm(null);
     setRemainingCleanupIds([]);
     setConfirming(null);
@@ -320,6 +336,10 @@ export function ArchivedCleanupScreen({
       try {
         const { operation: snapshot } = await operationStatus({});
         if (!isCurrentHost()) return;
+        if (snapshot?.kind === "cleanup" && snapshot.status === "interrupted" && snapshot.archivedCleanupRecovery) {
+          applyOperation(snapshot);
+          return;
+        }
         if (!snapshot || snapshot.status !== "running") {
           // Probe answered null / terminal: explicitly clear any operation snapshot from state.
           applyOperation(null);
@@ -497,6 +517,7 @@ export function ArchivedCleanupScreen({
       if (agentIds.length === 0) return;
       cleanupIds.current = agentIds;
       setRemainingCleanupIds([]);
+      setRecoveredCleanup(null);
       void beginOperation({ kind: "cleanup", agentIds });
     },
     [beginOperation],
@@ -784,12 +805,24 @@ export function ArchivedCleanupScreen({
     // notice card in ArchivedList carries the details).
     const presentedRows = rows.map((result) => ({ result, view: presentCleanupResult(result) }));
     const failures = presentedRows.filter((row) => row.view.tone === "failure");
+    // R137 / ASC-1: provider data is already permanently gone; these rows must
+    // drive an honest toast even when the task itself ended cancelled or failed.
+    const partialRows = presentedRows.filter((row) => row.view.partialDeletion);
     const attentionRows = presentedRows.filter((row) => row.view.tone === "attention");
     const deletedCount = presentedRows.filter((row) => row.view.tone === "success").length;
     const notFoundCount = presentedRows.filter((row) => row.view.status === "not_found").length;
     const noticeCount = presentedRows.filter((row) => row.view.notice !== null).length;
-    if (snapshot.status === "failed") {
+    if (snapshot.status === "failed" && partialRows.length === 0) {
       toast.error(snapshot.error ?? "清理失败");
+    } else if (partialRows.length > 0) {
+      let message =
+        partialRows.length === 1
+          ? partialRows[0]?.view.detail?.split("\n")[0] ?? "原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾"
+          : `原生数据已永久删除 ${partialRows.length} 项，Paseo 记录保留，重试仅完成剩余收尾`;
+      if (remaining.length > 0) {
+        message += `；另有 ${remaining.length} 项未处理，可继续清理`;
+      }
+      toast.error(message);
     } else if (failures.length > 0) {
       toast.error(failures[0]?.view.detail?.split("\n")[0] ?? "部分会话删除失败");
     } else if (snapshot.status === "cancelled") {
@@ -854,6 +887,37 @@ export function ArchivedCleanupScreen({
           hint={`归档清理 v${PLUGIN_VERSION} · 仅显示和操作此主机的会话`}
         />
       </SettingsCard>
+
+      {recoveredCleanup ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="archived-cleanup-recovery"
+            label={`上次清理被中断（已处理 ${recoveredCleanup.knownProgress.processed} / ${recoveredCleanup.knownProgress.total} 项）`}
+            hint={`只读恢复与对账：不会自动删除任何数据。${recoveredCleanup.warnings.length > 0 ? `告警 ${recoveredCleanup.warnings.length} 条，请查看结果后重新发起清理。` : "请核对各项真实状态后，再决定是否重新发起清理。"}`}
+          />
+          {recoveredCleanup.targets.map((target, index) => (
+            <SettingsRow
+              key={`${target.agentId}-${index}`}
+              testID={`archived-cleanup-recovery-target-${index}`}
+              label={`${target.provider ?? "Provider"} · ${target.agentId} · ${
+                target.assessment === "completed"
+                  ? "已完成"
+                  : target.assessment === "partial_deletion"
+                    ? "部分删除"
+                    : target.assessment === "native_present"
+                      ? "原生数据仍在"
+                      : target.assessment === "not_started"
+                        ? "尚未开始"
+                        : target.assessment === "paseo_missing_native_present"
+                          ? "Paseo 记录缺失但原生数据仍在"
+                          : "状态未知"
+              }`}
+              hint={target.detail}
+              error={null}
+            />
+          ))}
+        </SettingsCard>
+      ) : null}
 
       <AuditSection
         theme={theme}

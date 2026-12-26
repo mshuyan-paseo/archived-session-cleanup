@@ -114,6 +114,13 @@ export interface RecordReceipt {
   status: ReceiptStatus;
   providerDeleted: boolean;
   paseoDeleted: boolean;
+  /**
+   * R137 / ASC-1: true only when the provider's native data was permanently
+   * deleted but the Paseo-side finish did not complete (cancelled, refused by
+   * a live re-check, or failed). Optional so receipts emitted by older
+   * servers keep parsing; new engine receipts always set it explicitly.
+   */
+  partialDeletion?: boolean;
   nativeClean: boolean;
   error: string | null;
   reason?: string;
@@ -152,6 +159,10 @@ export interface AuditEntry {
   status: ReceiptStatus;
   provider: string | null;
   nativeSessionId: string | null;
+  /** R137 / ASC-1: deletion facts are part of every engine audit row. */
+  providerDeleted: boolean;
+  paseoDeleted: boolean;
+  partialDeletion: boolean;
   error: string | null;
   notice?: RecordNotice;
   residues?: ResidueView[];

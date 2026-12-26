@@ -732,3 +732,96 @@ test('229-5 桌面端：残余确认清理成功后附属提示常驻结果卡�
   await snap('desktop-08-repair-notice.png');
   await fx(() => window.fixture.unmount());
 });
+
+// R137 / ASC-1: provider data already permanently deleted while Paseo-side
+// finish was cancelled / refused / failed. Real DOM, real clicks, desktop and
+// 390x844 mobile: honest wording everywhere, retained Paseo rows, no overflow.
+const R137_PARTIAL_PHRASE = '原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾';
+
+async function runPartialDeletionScenario({ tag, compact, viewport }) {
+  await fx(({ compact }) => {
+    const f = window.fixture;
+    f.reset();
+    f.seedItems(3, 'p');
+    f.cleanupOutcomes = {
+      p1: { kind: 'partial_cancelled' },
+      p2: { kind: 'partial_refused' },
+      p3: { kind: 'partial_failed' },
+    };
+    f.mount({ compact });
+  }, { compact });
+  if (viewport) await page.setViewportSize(viewport);
+  await page.waitForSelector('[data-testid="archived-session-p1"]');
+  await page.getByRole('checkbox', { name: '全选已归档会话' }).click();
+  await page.getByRole('button', { name: '永久删除已选会话' }).click();
+  await actionButton('确认批量删除', '永久删除').click();
+  await page.waitForFunction(() => window.__toastErrors.some((message) => message.includes('原生数据已永久删除')));
+  await page.locator('[data-testid="cleanup-partial-notices"]').waitFor({ state: 'visible' });
+  const state = await fx(() => {
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, height: r.height }; };
+    const shell = document.querySelector('[data-testid="settings-detail-scroll-body"]');
+    const card = document.querySelector('[data-testid="cleanup-partial-notices"]');
+    const rows = ['p1', 'p2', 'p3'].map((id) => document.querySelector(`[data-testid="archived-session-${id}"]`));
+    const partialRows = [0, 1, 2].map((index) => document.querySelector(`[data-testid="cleanup-partial-${index}"]`));
+    return {
+      items: window.fixture.items.map((item) => item.agentId),
+      audit: window.fixture.auditLog.filter((entry) => entry.kind === 'cleanup').map((entry) => ({
+        agentId: entry.agentId, providerDeleted: entry.providerDeleted, paseoDeleted: entry.paseoDeleted, partialDeletion: entry.partialDeletion,
+      })),
+      cardLabel: card.getAttribute('data-row-label'),
+      cardText: card.textContent,
+      cardRect: rect(card),
+      partialTexts: partialRows.map((row) => row.textContent),
+      partialRects: partialRows.map(rect),
+      retainedTexts: rows.map((row) => row.textContent),
+      retainedRects: rows.map(rect),
+      toastErrors: [...window.__toastErrors],
+      toastShows: window.__toastShows.map((toast) => toast.message),
+      viewportWidth: window.innerWidth,
+      docScrollWidth: document.documentElement.scrollWidth,
+      shellScrollWidth: shell.scrollWidth, shellClientWidth: shell.clientWidth,
+      nestedScrolls: document.querySelector('[data-testid="archived-session-content"]').querySelectorAll('[data-scrollview]').length,
+    };
+  });
+  assert.deepEqual(state.items, ['p1', 'p2', 'p3'], `${tag}: Paseo records stay because finish did not complete`);
+  assert.deepEqual(state.audit, [
+    { agentId: 'p1', providerDeleted: true, paseoDeleted: false, partialDeletion: true },
+    { agentId: 'p2', providerDeleted: true, paseoDeleted: false, partialDeletion: true },
+    { agentId: 'p3', providerDeleted: true, paseoDeleted: false, partialDeletion: true },
+  ]);
+  const allVisibleText = [state.cardText, ...state.partialTexts, ...state.retainedTexts].join('\n');
+  assert.ok(state.cardLabel.includes('部分删除提示（3）'), `${tag}: partial card label=${state.cardLabel}`);
+  assert.ok(state.cardText.includes('原生数据已永久删除'), `${tag}: card states permanent native deletion`);
+  for (let index = 0; index < 3; index += 1) {
+    assert.ok(state.partialTexts[index].includes(R137_PARTIAL_PHRASE), `${tag}: partial row ${index} honest phrase: ${state.partialTexts[index]}`);
+    assert.ok(state.retainedTexts[index].includes(R137_PARTIAL_PHRASE), `${tag}: retained row ${index} honest phrase: ${state.retainedTexts[index]}`);
+    assert.ok(state.retainedTexts[index].includes('部分删除'), `${tag}: retained row ${index} labels 部分删除`);
+  }
+  assert.ok(state.partialTexts[2].includes('daemon denied'), `${tag}: failed branch keeps the redacted reason`);
+  assert.ok(!allVisibleText.includes('已取消，未完成'), `${tag}: forbidden misleading cancellation wording`);
+  const toastText = `${state.toastErrors.join('\n')}\n${state.toastShows.join('\n')}`;
+  assert.ok(state.toastErrors.some((message) => message.includes('原生数据已永久删除 3 项')), `${tag}: terminal error toast honest: ${toastText}`);
+  assert.ok(!toastText.includes('已取消，未完成') && !toastText.includes('清理已取消，已处理'), `${tag}: no generic cancel toast`);
+  for (const [label, r] of [['card', state.cardRect], ...state.partialRects.map((r, i) => [`partial-${i}`, r]), ...state.retainedRects.map((r, i) => [`row-${i}`, r])]) {
+    assert.ok(r.height > 0 && r.left >= -1 && r.right <= state.viewportWidth + 1, `${tag}: ${label} clipped: ${JSON.stringify(r)} in ${state.viewportWidth}`);
+  }
+  assert.ok(state.docScrollWidth <= state.viewportWidth, `${tag}: document horizontal overflow ${state.docScrollWidth} > ${state.viewportWidth}`);
+  assert.ok(state.shellScrollWidth <= state.shellClientWidth + 1, `${tag}: host shell horizontal overflow`);
+  assert.equal(state.nestedScrolls, 0, `${tag}: no nested ScrollView`);
+  await page.locator('[data-testid="cleanup-partial-notices"]').scrollIntoViewIfNeeded();
+  await snap(`${tag}-09-partial-deletion.png`);
+  await fx(() => window.fixture.unmount());
+  await page.setViewportSize({ width: 1280, height: 900 });
+}
+
+test('R137 ASC-1 桌面端：原生已永久删除但 Paseo 收尾取消/拒绝/失败 → 诚实部分删除提示、记录保留、无横向溢出', async () => {
+  const errorsBefore = pageErrors.length;
+  await runPartialDeletionScenario({ tag: 'desktop', compact: false, viewport: { width: 1280, height: 900 } });
+  assert.deepEqual(pageErrors.slice(errorsBefore), []);
+});
+
+test('R137 ASC-1 移动端 390×844：原生已永久删除但 Paseo 收尾取消/拒绝/失败 → 诚实部分删除提示、记录保留、无横向溢出', async () => {
+  const errorsBefore = pageErrors.length;
+  await runPartialDeletionScenario({ tag: 'mobile', compact: true, viewport: { width: 390, height: 844 } });
+  assert.deepEqual(pageErrors.slice(errorsBefore), []);
+});

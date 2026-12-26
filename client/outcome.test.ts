@@ -164,7 +164,7 @@ describe("229-5 presentCleanupResult", () => {
       label: "已取消",
       tone: "info",
     });
-    expect(presentCleanupResult(legacyCleanup({ receipt: receipt({ status: "skipped", reason: "not_archived", error: "目标不是已归档会话" }) }))).toMatchObject({
+    expect(presentCleanupResult(legacyCleanup({ receipt: receipt({ status: "skipped", reason: "not_archived", providerDeleted: false, error: "目标不是已归档会话" }) }))).toMatchObject({
       label: "未归档",
       tone: "info",
     });
@@ -313,5 +313,93 @@ describe("229-5 describeRecheckReceipt (read-only 重新检查 wording)", () => 
     expect(describeRecheckReceipt(receipt({ status: "skipped", reason: "not_needs_attention", providerDeleted: false, nativeClean: false })).message).toContain("不是需处理状态");
     expect(describeRecheckReceipt(receipt({ status: "skipped", reason: "state", providerDeleted: false, nativeClean: false })).message).toContain("记录已变化");
     expect(describeRecheckReceipt(receipt({ status: "cancelled", providerDeleted: false, nativeClean: false, error: null }))).toMatchObject({ level: "info" });
+  });
+});
+
+describe("R137 ASC-1 partial deletion presentation (provider gone, Paseo finish incomplete)", () => {
+  const PARTIAL = "原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾";
+
+  test("cancelled / refused / failed receipts with providerDeleted true are honest partial deletions", () => {
+    const cancelled = presentCleanupResult(
+      legacyCleanup({
+        receipt: receipt({
+          status: "cancelled",
+          reason: "cancelled",
+          providerDeleted: true,
+          paseoDeleted: false,
+          nativeClean: true,
+          partialDeletion: true,
+          error: null,
+        }),
+      }),
+    );
+    expect(cancelled).toMatchObject({ status: "partial_deletion", label: "部分删除", partialDeletion: true });
+    expect(cancelled.detail).toContain(PARTIAL);
+    expect(`${cancelled.label}\n${cancelled.detail}`).not.toContain("已取消，未完成");
+    expect(cancelled.label).not.toBe("已取消");
+
+    const refused = presentCleanupResult(
+      legacyCleanup({
+        receipt: receipt({
+          status: "skipped",
+          reason: "not_archived",
+          providerDeleted: true,
+          paseoDeleted: false,
+          nativeClean: true,
+          partialDeletion: true,
+          error: "目标已不再归档",
+        }),
+      }),
+    );
+    expect(refused).toMatchObject({ status: "partial_deletion", label: "部分删除", partialDeletion: true });
+    expect(refused.detail).toContain(PARTIAL);
+    expect(refused.detail).not.toContain("已取消，未完成");
+
+    const failed = presentCleanupResult(
+      legacyCleanup({
+        receipt: receipt({
+          status: "failed",
+          providerDeleted: true,
+          paseoDeleted: false,
+          nativeClean: true,
+          partialDeletion: true,
+          error: "删除 Paseo 记录失败: daemon denied",
+        }),
+      }),
+    );
+    expect(failed).toMatchObject({ status: "partial_deletion", label: "部分删除", tone: "failure", partialDeletion: true });
+    expect(failed.detail).toContain(PARTIAL);
+    expect(failed.detail).toContain("daemon denied");
+    expect(failed.detail).not.toContain("已取消，未完成");
+  });
+
+  test("older servers omitting partialDeletion still present providerDeleted=true finish failures honestly", () => {
+    const legacy = presentCleanupResult(
+      legacyCleanup({
+        status: "paseo_failed",
+        providerDeleted: true,
+        paseoDeleted: false,
+        error: "daemon denied",
+      }),
+    );
+    expect(legacy).toMatchObject({ status: "partial_deletion", label: "部分删除", partialDeletion: true });
+    expect(legacy.detail).toContain(PARTIAL);
+    expect(legacy.detail).not.toContain("已取消，未完成");
+  });
+
+  test("ordinary cancellation without native deletion keeps the old non-partial wording", () => {
+    const view = presentCleanupResult(
+      legacyCleanup({
+        receipt: receipt({
+          status: "cancelled",
+          providerDeleted: false,
+          paseoDeleted: false,
+          nativeClean: false,
+          error: null,
+        }),
+      }),
+    );
+    expect(view).toMatchObject({ label: "已取消", tone: "info", partialDeletion: false });
+    expect(view.detail).not.toContain(PARTIAL);
   });
 });

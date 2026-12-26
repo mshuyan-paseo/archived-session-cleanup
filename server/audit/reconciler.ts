@@ -505,6 +505,11 @@ export async function runConsistencyRepair(
       await appendAudit({
         timestamp: now().toISOString(),
         source: "consistency_repair",
+        // R137 / ASC-1: every new durable row spells out the deletion facts;
+        // rows for archive-only repairs are explicitly false for all three.
+        providerDeleted: entry.providerDeleted ?? false,
+        paseoDeleted: entry.paseoDeleted ?? false,
+        partialDeletion: entry.partialDeletion ?? false,
         ...entry,
       });
     } catch (error) {
@@ -712,6 +717,13 @@ export async function runConsistencyRepair(
           // it is persisted through the same appendDeletionAuditEntry channel.
           ...(receipt?.notice ? { notice: receipt.notice } : {}),
           ...(receipt ? { verdict: receipt.status } : {}),
+          ...(receipt
+            ? {
+                providerDeleted: receipt.providerDeleted,
+                paseoDeleted: receipt.paseoDeleted,
+                partialDeletion: receipt.partialDeletion === true,
+              }
+            : {}),
         });
       for (const item of report.ephemeralOrphans) {
         if (signal?.aborted) break;
@@ -912,6 +924,9 @@ export async function runConsistencyRepair(
             verdict: receipt.status,
             ...(receipt.notice ? { notice: receipt.notice } : {}),
             ...(receipt.residues ? { residues: receipt.residues } : {}),
+            providerDeleted: receipt.providerDeleted,
+            paseoDeleted: receipt.paseoDeleted,
+            partialDeletion: receipt.partialDeletion === true,
           });
         }
       }

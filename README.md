@@ -1,524 +1,368 @@
-# Archived session cleanup plugin
+# Archived session cleanup
 
-This is a local Paseo plugin that adds an `归档清理` (Archive cleanup) screen under
-**Settings → Plugin settings** and a global Command Center entry (`Ctrl+K`). It is
-intentionally separate from the Paseo application source so an official Paseo update
-does not remove the feature.
+`archived-session-cleanup` is a local Paseo plugin (manifest id
+`archived-session-cleanup`) that adds an **归档清理** (Archive cleanup) settings
+screen under **Settings → Plugin settings** and a global Command Center entry
+(`Ctrl+K`). It reviews archived Paseo sessions, permanently deletes selected
+sessions after native/Paseo safety checks, and runs a read-only consistency
+audit with preview-and-confirm repairs.
 
-The installed copy lives in the user plugin directory. Reload it from the daemon host:
+The plugin only deletes native provider data and Paseo records. It never
+deletes a working directory and never restores/unarchives a session (Paseo core
+owns unarchiving). This document describes the current `0.7.16` architecture.
+Historical changes and retired components are kept only in the clearly marked
+section at the end.
+
+## Install and update (Git-managed)
+
+Paseo manages the installation from the Git repository. Do not edit or modify files inside the managed installation: Paseo owns that folder and replaces it on update. Install/update through the Paseo CLI on each daemon host:
 
 ```powershell
-paseo plugin reload archived-session-cleanup
-paseo plugin ls
+paseo plugin install git@github.com:mshuyan-paseo/archived-session-cleanup.git
+paseo plugin ls archived-session-cleanup
+paseo plugin update archived-session-cleanup
 ```
 
-The development copy can stay in this workspace. After editing it, copy the changed files into
-`$env:USERPROFILE\.paseo\plugins\archived-session-cleanup`, then reload the plugin.
+Pin a released tag or branch when needed with `--ref <branch-or-tag>`, for
+example `paseo plugin install git@github.com:mshuyan-paseo/archived-session-cleanup.git --ref main`.
+The manifest declares `build: [["npm", "ci", "--omit=dev"]]`; Paseo runs that
+build step for managed installations. A Git-managed installation is refreshed
+with `paseo plugin update`, not by copying files into the daemon home.
 
-The plugin reads archived sessions through the official Paseo SDK (one gateway
-module, full pagination), deletes the provider session first, then deletes the
-Paseo record through the daemon API. It never forks the Paseo CLI, never reads
-Paseo's private agent record files, and never deletes a working directory.
+Archives belong to the selected daemon, not to the viewing app. When multiple
+connected hosts run the plugin, Paseo shows a host picker; cleanup only affects
+the selected host. The daemon and every viewing app must satisfy
+`paseo-plugin.json` `requirements.paseo` (`>=0.22.4`).
 
-2026-10-30: Provider CLI deletion preserves a saved working directory when it still
-exists. If that directory was moved/removed or is a file, Codex/OpenCode ID-based
-cleanup starts from the existing OS user directory instead. This avoids Windows
-reporting `spawn cmd.exe ENOENT` for a missing cwd. It does not recreate the old
-directory, change session paths, retry a deletion after execution, or hide launch
-errors. Permission errors remain failures. Claude transcript lookup is unchanged.
-Isolated tests exercise real child-process and Windows-shell startup without
-executing any real provider deletion.
+## What the user sees
 
-2026-11-05: The archived-session screen owns its vertical scrolling on desktop,
-iOS, Android, and narrow web layouts. The list also observes Paseo agent updates
-so an open screen refreshes after another client deletes a session. Successful
-cleanup is reported only after the Paseo agent record is confirmed absent on disk.
+- **已归档会话** list: select individual or all archived sessions, review
+  inline or batch confirmation, start one background cleanup, follow live
+  progress, and cooperatively cancel. Cancellation stops starting new targets;
+  already-admitted targets settle truthfully. Targets that never started stay
+  selected with a 「继续清理剩余 N 项」 banner that resubmits only the remainder.
+- **Cleanup result rows** are receipt-aware:
+  - `deleted`: provider data was verified absent and the Paseo record was
+    deleted;
+  - `not_found`: neutral "record no longer exists", never phrased as cleaned;
+  - `needs_attention`: shows the redacted reason and blocking residue
+    locations;
+  - `deleted_with_ancillary_residue`: the session was deleted but ancillary
+    provider data remains; a persistent notice explains that it is not
+    auto-deleted and points to 一致性体检;
+  - **partial deletion** (`partialDeletion: true`): the native provider data
+    was already permanently deleted, but Paseo-side finish was cancelled,
+    refused by a live re-check, or failed. The UI never shows the generic
+    「已取消，未完成」 wording in that case; it states clearly
+    「原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾」 in the row, the
+    dedicated persistent partial-deletion card, and the terminal toast. The
+    same row survives the list refresh because the Paseo record is still there.
+- **Interrupted-cleanup recovery banner**: after a process crash or abnormal
+  restart, a durable unfinished archived-cleanup intent is reconciled read-only
+  and exposed as 「上次清理被中断」 with known progress and each target's real
+  observed state (completed / partial deletion / native still present / not
+  started / unknown). Nothing is automatically deleted from this banner.
+- **一致性体检** panel: four issue classes with counts and warnings, dry-run
+  previews, explicit confirmation for irreversible classes, read-only
+  「重新检查」 for `needs_attention` residuals, and result rows/summaries.
+- **Layout**: the settings screen renders a plain `View`; the host settings
+  `PageLayout` owns vertical scrolling on desktop, web, iOS and Android. There
+  is no nested `ScrollView` or self-drawn text/box component. Host-native
+  `SettingsCard` / `SettingsRow` / `SettingsAction` rows wrap long reasons and
+  paths on compact mobile layouts.
 
-2026-11-05 (0.1.3): The page shows its host and plugin version on all layouts.
-Archives belong to the selected daemon, not to the viewing device. Deploy this
-plugin to every connected host; restarting a mobile app does not update plugins
-on another daemon. Deleting an archive on one host does not delete independent
-records on another host.
+## Current runtime architecture
 
-2026-11-05 (0.1.4): Support Paseo >=0.15.0, including the current iOS
-0.15.0 client and desktop/daemon 0.15.1. Requirements are checked by each
-viewing app before plugin evaluation, so setting the minimum to only the
-desktop version can remove the entire menu from a supported mobile client.
-The UI hooks and scrolling APIs used here are available in the official 0.15.0
-SDK. Compatibility tests exercise the actual manifest against mobile, desktop,
-future stable versions, and a client below the supported API floor.
+### Entry points and RPC surface
 
-2026-12-08 (superseded by the 2026-12-09 architecture convergence below):
-Architecture upgrade to a session lifecycle governance and
-consistency audit center, built only on the public `@getpaseo/plugin` /
-`@getpaseo/client` 0.20.2 APIs (manifest requirement stays `>=0.15.0`; newer
-client APIs are feature-detected at runtime). Decoupled modules:
+- `index.client.tsx` registers the settings screen (`addSettingsScreen`, id
+  `archived-cleanup`) and the Command Center item that calls
+  `openSettings("archived-cleanup")`. Client UI lives in
+  `client/cleanup-screen.tsx` (orchestration/state), `client/archived-list.tsx`,
+  `client/audit-section.tsx` and `client/outcome.ts` (receipt-aware wording).
+- `index.server.ts` wires the daemon-side plugin: one Paseo gateway, the v2
+  residual ledger, the durable archived-cleanup intent journal, the session
+  observer, cross-host reclaim, the single-flight `OperationManager`, startup
+  recovery, and five RPC handlers registered through `handleSanitized`
+  (`server/rpc-sanitize.ts`):
+  - `archived-cleanup.list` (read-only archived list);
+  - `archived-cleanup.residual.recheck` (read-only single-target inspect);
+  - `archived-cleanup.op.start`, `archived-cleanup.op.status`,
+    `archived-cleanup.op.cancel` (the ONLY mutating path, background-only).
+- There are no synchronous cleanup, audit, or repair RPCs. `op.start` returns
+  a snapshot in well under the host's 30-second RPC timeout; the client polls
+  `op.status` with a serial 500ms `setTimeout` chain and adopts a running task
+  when the screen remounts. `OperationManager` enforces single-flight, validates
+  every irreversible confirmation gate at entry, and copies snapshots deeply.
+  `MAX_OPERATION_TARGETS` (2000) bounds the submitted target/confirmation
+  arrays; there is no wall-clock or batch-count truncation. Cancellation is
+  cooperative via `AbortSignal`. `dispose()` aborts admitted work and waits at
+  most `OPERATION_DISPOSE_WAIT_MS` (5 seconds); on timeout it only logs a
+  sanitized warning and never kills a child, fakes a terminal state, or claims
+  lossless shutdown. Durable `purging` intents are what make the leftover work
+  recoverable and visible after restart.
 
-- `server/adapters/` — one lifecycle adapter per provider (codex, opencode,
-  claude, dsh, antigravity, devin) behind a registry; `server/provider-delete.ts`
-  remains a thin backward-compatible facade. Plugin-wrapped persistence
-  (`plugin:{"version":1,"data":{"sessionId":...}}`) is unwrapped recursively.
-  DSH archive/unarchive uses a file lock plus atomic tmp+rename writes that
-  preserve every other `workspace.json` field; deletion validates strict id
-  shapes and matches session directories by exact name inside the sessions
-  root (never derived from cwd). Antigravity/Devin follow strategy 1A: no
-  native soft-archive, hard delete via the official CLIs, read-only SQLite
-  scans for strictly identified ephemeral shells.
-- `server/ledger/` — authoritative ownership ledger at
-  `PASEO_HOME/plugin-data/archived-session-cleanup/ledger.json`, serial write
-  queue + atomic writes, disk calibration. Safety invariant: entries only come
-  from Paseo records; external tool sessions are never deletion targets.
-  Disk calibration never marks entries deleted: a missing directory, corrupt
-  files or an incomplete read only produce warnings, and `deletedAt` is written
-  exclusively by the explicit background cleanup operation or a real-time `agent_deleted` event.
-- `server/guard/` — lifecycle hooks (ledger recording, DSH native archive sync,
-  guarded fallback archives for orphaned agents and same-host children) plus
-  deletion observation and a 60s reconciliation that only calibrates the ledger
-  from disk. Automatic archiving shares one fail-closed safety contract
-  (`evaluateAutoArchiveSafety` / `archiveAgentSafely`): live status is read via
-  the public `PaseoAgentHandle.refresh()` (`refreshed?.agent.status`), only
-  `idle`/`closed` sessions are archivable, `running`/`initializing`/`error` and
-  unknown statuses are protected, and any unarchived descendant with a
-  protected or unverified status blocks archiving its parent. The guard never
-  hard-deletes native sessions on timers or deletion events; `agent_deleted`
-  only marks the ledger `pending_retry` for user-confirmed cleanup. Paseo core
-  owns unarchiving; this plugin no longer offers a restore/unarchive RPC.
-- `server/audit/` — consistency audit and repair implementation
-  (`runConsistencyAudit` / `runConsistencyRepair`), exposed only through the
-  background `archived-cleanup.op.start` operation (`kind:"audit"|"repair"`).
-  The legacy synchronous `archived-cleanup.audit` / `archived-cleanup.repair`
-  RPCs were removed by dispatch 240-J-r2. Four issue classes with counts,
-  dry-run previews and idempotent repairs; read/scan failures are returned as
-  `warnings` and shown in the UI. Irreversible repairs (`ephemeralOrphans`,
-  `uncleanedNativeResiduals`) require a preview plus explicit confirmation
-  (`confirmTargetIds`, and valid `confirmResidualRefs` for persisted
-  residuals), delete only the confirmed targets, and append every execution to
-  the persistent `audit-log.jsonl` (`server/audit/audit-log.ts`), as does the
-  background cleanup operation.
+### Paseo gateway and observation
 
-2026-12-09 (scheme A rework): removed the `client/visibility/` module entirely
-(cross-host/background visibility governance is owned by
-`remote-workspaces-sidebar` v0.4.0+); removed the `workspace.create.before`
-background-workspace rewrite, automatic island workspace restoration, Devin
-ephemeral auto-cleanup and all timer-driven native hard deletion with its
-exponential-backoff retry loop. `scripts/release.mjs` now also synchronizes
-`shared/version.ts` (plain-text UTF-8 edit) with `package.json` and the
-manifest, covered by `scripts/release-selftest.mjs`.
+- `server/paseo/gateway.ts` is the single Paseo communication module. Local
+  full lists and observation use the managed lean connection
+  `createLeanHostClient` (`@getpaseo/client/node/lean`, SDK pinned `0.22.4`)
+  with complete pagination and the `projectless_workspaces` opt-in, so archived,
+  projectless, background and active sessions are all observed consistently.
+  `deleteAgent` uses the same managed connection and resolves only after the
+  daemon's `agent_deleted` acknowledgement. Observation init retries with
+  capped exponential backoff until the daemon is ready and never duplicates
+  listeners; bounded shutdown awaits handle release and logs at most one
+  sanitized warning instead of raw SDK `console.error`/AggregateError output.
+- `server/paseo/local-daemon.ts` and `server/local-daemon-connection.ts` own
+  local-only daemon discovery and transport. They prefer the owner IPC endpoint
+  published in `paseo.pid` when present, fall back to the validated local
+  listen address, refuse remote targets, and re-read discovery on reconnect.
+- `server/state/session-observer.ts` keeps a pure in-memory index of live
+  agents (snapshots, `agent_update`, and the read-only `agent.create.after` /
+  `agent.open.before` hooks). Normal observation does no disk I/O. The single
+  bounded exception is resurrection revocation: if a live agent reappears while
+  the v2 ledger still holds a revocable `pending` / `needs_attention` residual
+  for that agentId, a serialized CAS `revokeForAgent(agentId,"resurrected")`
+  command is issued. A `purging` record is never revoked; a revocation that
+  arrives while the record is still `purging` is remembered in
+  `deferredRevocations`. `hasDeferredRevocations()` exposes that state.
+- `server/state/revocation-convergence.ts` is the real production driver for
+  `flushResurrectionDequeues()`: observation events and settled cleanup/repair
+  batches schedule a coalesced, non-blocking microtask flush, and an unref'd
+  periodic timer (default 15s) retries only while deferred revocations remain.
+  `flushResurrectionDequeues()` keeps still-purging ids deferred and revokes
+  them as soon as the gate withdraws the row back to `pending`, even if no new
+  observation event arrives. `index.server.ts` disposes the driver on unload.
+- When an external `agent_deleted` is observed, `handleDeletion` enqueues a
+  residual into the v2 ledger only if no other live session shares the native
+  session (layer-1 protection, family-scoped canonical id aliases) and the
+  provider supports hard deletion. This plugin's own delete uses a one-shot
+  `markOwnDeletion` / `clearOwnDeletion` receipt so its echo is not enqueued.
+  Observed agents with `agent.archive.after` trigger cross-host child reclaim
+  through the guarded archive path.
 
-2026-12-09 (architecture convergence, task G): collapsed the four Paseo access
-channels (direct `.paseo/agents` disk reads, forked CLI subprocesses, two
-ad-hoc WebSocket clients, SDK) into a single gateway, removed all background
-auto-archive behavior, and split the high-frequency ledger into a pure
-in-memory observer plus a bounded residual queue. Version stays 0.2.0; the
-manifest requirement tightening to the verified SDK floor was deferred to the
-v0.3.0 release (see the requirement-tightening entry below). Current boundaries:
+### RecordEngine and irreversible gates
 
-- `server/paseo/gateway.ts` — the single Paseo communication gateway.
-  `listAgents(paseo)` / `reloadAgent(paseo, id)` use the official
-  `context.paseo` SDK with a complete `page: { limit, cursor }` /
-  `pageInfo: { hasMore, nextCursor }` pagination loop and map snapshots to one
-  unified record type (all `ArchivedAgentRecord` fields plus live `status`).
-  `deleteAgent` fills the documented SDK gap (the
-  high-level `PaseoApi` does not expose it yet) over ONE managed local lean
-  host client (`createLeanHostClient`, "archived-session-cleanup-gateway"): lazy connect with
-  concurrent-connect dedup, transport auto-reconnect, a failed first connect
-  releases the stale instance so the next attempt re-reads `paseo.pid` /
-  `local-credential`, and `dispose()` releases everything. `deleteAgent` resolves only after the daemon's `agent_deleted`
-  ack — the former 3s/100ms disk-polling existence check is gone.
-  `startObservation` reuses the same client via `createPaseoApi` for the full
-  agent list subscription plus `status.server_info` resync.
-  `server/paseo/local-daemon.ts` owns local-only address/credential
-  discovery (loopback TCP, `unix://`, `pipe://` / `\\.\pipe\…` via the
-  official `@getpaseo/protocol/host-target` grammar). `server/paseo-cli.ts` and `server/workspace-restore.ts` were
-  deleted.
-- `server/storage.ts` — only `resolvePaseoHome` and the read-only
-  `projects/workspaces.json` projection remain (the official
-  `WorkspaceDescriptorPayload` does not return archived workspaces yet, and
-  the audit must distinguish `workspace_archived` from `workspace_missing`).
-  Zero direct reads of `.paseo/agents/` remain anywhere in the source.
-  (Superseded on 2026-12-14 by the W3 entry below: the workspace projection
-  was removed once Paseo 0.21.3 exposed official archived-workspace queries.)
-- `server/safety/archive-guard.ts` — manual-repair-only archive safety for the
-  audit panel's `orphanWorkspaceAgents` fix. Fail-closed: in-flight reentrancy
-  protection, live target status via `ref.refresh()` (throw/empty refuses),
-  then a REAL-TIME full gateway list checks every same-host descendant's live
-  status before `ref.archive()`. The former `server/guard/lifecycle-guard.ts`
-  (workspace/agent archive hooks, DSH soft-archive sync, 60s reconcile timer)
-  was deleted: Paseo core natively owns archive cascades and detach protection.
-- `server/state/session-observer.ts` — pure in-memory `SessionIndex` fed by the
-  gateway observation and two read-only hooks (`agent.create.after`,
-  `agent.open.before`). Snapshots/updates/hooks never write disk. A full
-  snapshot upserts every record then prunes index entries absent from it
-  (memory only — snapshot absence is never deletion evidence, P2), so zombie
-  rows cannot false-positive the sharing check. External deletions enqueue a
-  residual only when the native session is unshared (protection layer 1,
-  alias-aware) and the adapter supports hard deletion; the plugin's own
-  cleanup registers a suppression marker to avoid the `agent_deleted` echo
-  and rolls it back if the delete fails. Resurrected agents are dequeued
-  automatically, and a one-time startup reconciliation after the queue load
-  covers snapshots that arrived before the load finished.
-- `server/state/pending-native-cleanup-store.ts` — bounded persistent queue at
-  `PASEO_HOME/plugin-data/archived-session-cleanup/pending-native-cleanups.json`
-  (the same plugin-data directory as the audit log; the Paseo-core-managed
-  `plugins/` installation directory is never written).
-  Idempotent load, serial writes, dirty check (no change → no write), atomic
-  tmp+rename. Every mutation first ensures the initial load completed inside
-  the serial queue, so an early write can never overwrite an existing on-disk
-  queue or skip the migration. Successful cleanup dequeues; failures keep
-  `lastError`. One-time lossless migration from the legacy ledger (the actually
-  written `plugin-data/` location first, the alternate `plugins/` location as
-  fallback); the legacy file is preserved for rollback.
-  `server/ledger/store.ts` was deleted.
-- `server/adapters/` — capabilities converge to `{ hardDelete, detectEphemeral }`;
-  `archiveNative` / `unarchiveNative` / `listNativeArchivedIds` are gone.
-  DSH option A: `storages/workspace.json` is never read/written/locked;
-  deletion only removes `sessions/<slug>/<id>` and projcache pairs.
-  Antigravity/Devin scans probe database existence first and surface every
-  open/query failure as explicit `warnings` (no more `catch { return []; }`);
-  DSH warns when zstd is unavailable but sessions exist. All native-id
-  extraction goes through `registry.extractNativeSessionId` (single source of
-  truth).
-- `server/audit/` + `shared/contracts.ts` — three issue classes
-  (`orphanWorkspaceAgents`, `ephemeralOrphans`, `uncleanedNativeResiduals`).
-  Audit and repair share one real-time snapshot collection. The repair RPC
-  input is rejected at parse time (`.superRefine`) and again at the function
-  entry when an irreversible `dryRun: false` call lacks non-empty
-  `confirmTargetIds` — even with zero pending items. Shared-native protection
-  keeps three layers: observer enqueue gate, audit live-list filter, and a
-  fresh live re-check immediately before every irreversible deletion.
-  Cleanup results carry pre-extracted `provider`/`nativeSessionId` so the
-  audit log never records nulls after a successful delete.
+- `server/cleanup/record-engine.ts` is the ONLY owner of irreversible deletion.
+  The single `commitGate` (`server/cleanup/commit-gate.ts`) persists intent or
+  re-checks cancellation/stage/guard, then in one synchronous section checks
+  `isStillAllowed` against observer memory before calling the executor.
+- `cleanupArchived(record)` flow: read-only `inspect` → live guard → `commitGate`
+  (PURGE) → provider `purge` → fresh read-only `inspect` → second live guard →
+  `commitGate` (DELETE_PASEO) → `deleteAgent` → append-only audit. A fresh
+  `inspect` is the sole cleanliness authority; purge reports, exit codes and
+  exceptions never decide cleanliness. If native cleanup cannot be verified,
+  Paseo record is retained.
+- `cleanupResidual(recordId,generation)` is the ledger-backed equivalent for
+  externally deleted Paseo records whose native data remains. The v2 ledger
+  records only `pending`, `purging` (with `activeAttemptId`) and `needs_attention`
+  (redacted reason + residue locations). Every mutation is a CAS command keyed
+  by `recordId + generation`, serialized and written atomically; a failed write
+  never mutates the committed snapshot.
+- `cleanupEphemeral(target)` handles ownerless derived residues (Antigravity
+  zero-step conversations via the official lifecycle CLI behind a live
+  zero-step probe, manual-only stale `brain_orphan` / `jetbox_tmp_orphan`
+  helpers, and DSH header-only shells) through the same gate and fresh inspect.
+- `cleanupArchivedBatch` is only a per-target loop for Antigravity scheduling
+  slices (25 ids). Each target still performs its own inspect, guards, both
+  commits and official CLI invocation; a `beforeRecord` hook persists durable
+  purging intent just in time before each target may start.
+- Provider lifecycle adapters under `server/adapters/` cover five active
+  providers: Codex, OpenCode, Claude Code, DSH (`dsh` / `dsh-managed`) and
+  Antigravity. Each exposes only `inspect(target)` and `purge(target)` behind
+  the frozen lifecycle contract plus provider-specific launch resolution.
+  Cleanliness rules include strict id validation before path joins, symlink and
+  root-containment refusal, Claude sibling/file-history/tasks cleanup before
+  the transcript anchor, OpenCode DB-row verification and part-before-index
+  removal, DSH SQLite-backend refusal, Codex read-only `threads` inspection and
+  official CLI purge, and Antigravity summary-row/conversation blocking rules.
 
-2026-12-09 (v0.3.0 requirement tightening): `requirements.paseo` raised from
-`>=0.15.0` to `>=0.20.0`, matching the verified `@getpaseo/client@0.20.2` /
-`@getpaseo/protocol@0.20.2` contracts the gateway actually uses (full agent
-pagination, `persistence` on archived snapshots, `ref.reload()`,
-`deleteAgent`/`restoreWorkspace` on the managed connection). Each viewing app
-still checks the requirement before plugin evaluation, so clients below
-0.20.0 no longer load the plugin. Compatibility tests cover supported
-0.20.0/0.20.2/0.21.0/1.0.0 and rejected 0.19.9/0.15.0 against the real
-manifest. The plugin description now reflects the converged architecture
-(single gateway, in-memory observation, bounded residual queue, three audit
-classes, no background auto-archive).
+### Honest partial deletion (ASC-1 / R137)
 
-2026-12-09 (task K, v0.3.1 development; version files stay 0.3.0 until release):
-cross-host child reclaim and Paseo-config provider executable resolution.
+- `server/cleanup/types.ts` defines `RecordReceipt` (including explicit
+  `providerDeleted`, `paseoDeleted`, `nativeClean` and the optional
+  `partialDeletion` marker) and `AuditEntry` (including
+  `providerDeleted`/`paseoDeleted`/`partialDeletion` on every engine row).
+- `cleanupArchived` sets `partialDeletion: providerDeleted` whenever the native
+  purge already committed but the second guard refused, the DELETE_PASEO gate
+  was cancelled/refused (`not_allowed`), or `deleteAgent` threw. A fully
+  completed row records `providerDeleted: true, paseoDeleted: true,
+  partialDeletion: false`; rows before any native deletion record false.
+- `server/service.ts` projects `CleanupResult.partialDeletion` and builds a
+  `cleanupSummary` (submitted/processed/deleted/failed/skipped counts,
+  `providerDeletedCount`, `paseoDeletedCount`, `partialDeletionCount`, and the
+  exact `providerDeletedAgentIds` / `partialDeletionAgentIds`). The operation
+  snapshot carries both `cleanupResults` and `cleanupSummary`.
+  `shared/contracts.ts` declares all fields additively so older servers and
+  older audit lines without them keep parsing.
+- `server/cleanup/runtime.ts` maps engine audit entries into the durable
+  append-only JSONL row with the explicit deletion booleans.
+  `server/audit/reconciler.ts` and `index.server.ts` likewise write explicit
+  facts for consistency-repair and instant skip rows.
+- `server/audit/audit-log.ts` persists redacted/500-capped errors, rotates at
+  5 MiB keeping two copies, and exports `parseDeletionAuditEntry` /
+  `isPartialDeletionAuditEntry`. Historical lines without `providerDeleted` or
+  `partialDeletion` load normally and are never retroactively guessed partial.
+- `client/outcome.ts` maps partial receipts (and older-server rows with
+  `providerDeleted: true` but no explicit marker) to status
+  `partial_deletion`, label 「部分删除」, attention/failure tone, and the honest
+  message; it never emits 「已取消，未完成」 for them. `client/archived-list.tsx`
+  renders the persistent partial-deletion card and `client/cleanup-screen.tsx`
+  prioritizes the honest partial-deletion toast over generic cancel/failure
+  wording.
 
-- `server/provider-launch.ts` — provider executables now resolve with ONE
-  authority: the Paseo daemon config read through the public `config.get()`
-  RPC (the RPC surface exposes the config-file `agents.providers` overrides
-  under the top-level `providers` record; verified on daemon 0.20.2). Replace
-  argv whose head is the target program uses that executable; wrapper launches
-  (node + `agy-bridge.mjs` + account dir + real program) extract the real
-  program element — the bridge was verified read-only to be ACP-only with a
-  fixed helper whitelist, so it cannot carry cleanup subcommands, and it never
-  changes the child's env/cwd/data directory. Append/default/no-config keep the
-  legacy PATH search but with the provider env overlay applied. Config read
-  failures, malformed overrides, a replace argv without the target program and
-  missing configured absolute paths are fail-closed errors; env VALUES never
-  appear in logs, details or error messages. All four CLI adapters
-  (antigravity, devin, codex, opencode) resolve through this module; provider
-  session launch args (`acp` etc.) are never prepended to cleanup subcommands.
-- `server/state/cross-host-reclaim.ts` — when the in-memory observer sees a
-  LOCAL agent transition from unarchived to archived, every registered online
-  remote host is queried through the public `hosts.list()` / `hosts.client()`
-  contracts for unarchived children labeled
-  `paseo.parent-server-id === self && paseo.parent-agent-id === parent`
-  (self comes from `hosts.list().self.serverId`). Hits are archived through the
-  SAME fail-closed guard against the remote API (live refresh, idle/closed
-  only, real-time descendant protection). Every outcome is appended to the
-  local audit log with the distinct `cross_host_reclaim` source. Offline or
-  unreachable hosts are recorded and skipped (no retry storms). Grandchildren
-  are handled layer-by-layer by the plugin on each child's own host (assumes
-  every host runs this version); the only trigger is the parent's archive
-  transition, never a child's finished turn.
-- `server/audit/cross-host-children.ts` + fourth audit category
-  `crossHostOrphanChildren` — fallback for plugin-offline windows and deleted
-  parents: local unarchived agents with a cross-host parent label are verified
-  through the parent host's FULL read-only agent list (never `refresh()` /
-  `reload()` on the parent, which could unarchive). Verified archived/missing
-  parents yield repairable orphans; unregistered/offline parent hosts or failed
-  queries yield `unverified` items that are never repairable. Repair archives
-  through the same fail-closed guard, supports dry-run previews and writes the
-  audit log. The consistency screen shows the fourth category.
-- `server/paseo/gateway.ts` gained `getBackgroundApi()`: one lazily-created
-  PaseoApi on the same managed connection for background (non-RPC) work,
-  released by `dispose()`.
+### Durable archived-cleanup intent and read-only recovery (ASC-2 / R137)
 
-`shared/version.ts` is the single authoritative version for client surfaces
-(unit-tested against `package.json`). `@types/node` was aligned to the Node 24
-runtime (zstd/sqlite). All tests run against temp-directory fixtures and mocks;
-no production `~/.paseo`, `~/.dsh` or `~/.gemini` data is touched.
+- Archived cleanup targets still have Paseo records and are not v2-ledger
+  residuals. `server/cleanup/archived-intent.ts` therefore writes a separate
+  single-job write-ahead intent to
+  `PASEO_HOME/plugin-data/archived-session-cleanup/archived-cleanup-intent.json`
+  using `server/atomic-write.ts` (unique temp + fsync + rename with bounded
+  Windows retries) and serialized in-process writes.
+- `cleanupArchivedSessions` (driven by `OperationManager` with the operation id)
+  calls `beginJob` BEFORE any target starts and fails closed if the intent
+  cannot be persisted. Each target is marked `purging` just before the engine
+  may run; each settled result persists `settled`, its outcome, the
+  `providerDeleted` / `paseoDeleted` / `partialDeletion` booleans, a sanitized
+  error, and processed/succeeded/skipped/failed progress. Normal settlement
+  archives the file atomically as `completed` / `cancelled` / `failed` with
+  `finishedAt`; a terminal file is not reported as interrupted on restart.
+- The journal stores no cwd/title and redacts free-form errors through
+  `shared/private-text-redaction.ts` via `shared/sanitize.ts` before writing.
+  A corrupt file is isolated byte-exact as
+  `archived-cleanup-intent.corrupt-<timestamp>.json`, logged as a sanitized
+  warning, and ignored instead of crashing startup.
+- On startup `index.server.ts` calls `loadRecovery()`. If the file is still
+  `state:"purging"`, `reconcileArchivedCleanupIntent` (in
+  `server/cleanup/runtime.ts`) performs a strictly read-only reconciliation:
+  it reads the live Paseo list and calls each adapter's `inspect` only. It
+  never calls `purge`, `deleteAgent`, or rewrites the intent file. Each target
+  gets an explicit assessment (`completed`, `partial_deletion`,
+  `native_present`, `not_started`, `paseo_missing_native_present`, `unknown`)
+  and detail. The report is exposed on `OperationManager` as a synthetic
+  `status:"interrupted"` snapshot (`archivedCleanupRecovery`), and the client
+  shows the recovery card. It is not a running task, does not block new
+  explicit work, and nothing is automatically deleted.
+- `OperationManager` comments and `REQUIREMENTS.md` REQ-05 state the real
+  guarantee: bounded shutdown wait (5s) plus durable `purging` intents and
+  read-only restart recovery/reconciliation, not lossless shutdown or
+  automatic completion.
 
-2026-12-09 (v0.3.3 maintenance): moved the last deprecated React Native client
-compatibility import to the supported `client/ui` entry (the old alias only
-re-exported the UI module and is scheduled for removal), so every client surface
-imports from the supported entry. The SDK moved to
-`@getpaseo/plugin@0.20.3` / `@getpaseo/client@0.20.3` and
-`requirements.paseo` to `>=0.20.3`; compatibility tests now accept
-0.20.3/0.21.0/1.0.0 and reject 0.20.2 and older. The archived-cleanup screen
-copy is unified in Chinese (labels, hints, confirmations, toasts, result
-statuses, repair action descriptions and accessibility labels); diagnostic text
-from the server (audit warnings and error messages) is shown verbatim in its
-original language. Orphan-workspace session repairs now append every executed
-outcome (repaired/skipped/failed) to `audit-log.jsonl` with the source
-`consistency_repair`, the session id, the native session id, the workspace id,
-the timestamp and the result, without changing the repair decision logic; dry
-runs and calls without an archive API still write nothing.
+### Consistency audit and repair
 
-2026-12-14 (W3, Paseo 0.21.3 upgrade): removed the LAST direct read of Paseo
-private storage — the read-only `projects/workspaces.json` projection. The SDK
-moved to `@getpaseo/plugin@0.21.3` / `@getpaseo/client@0.21.3` (zod `^4.6.7`)
-and `requirements.paseo` to `>=0.21.3`; compatibility tests now accept
-0.21.3/0.21.4/1.0.0 and reject 0.21.2 and older.
+- `server/audit/reconciler.ts` reports four classes:
+  `orphanWorkspaceAgents`, `crossHostOrphanChildren`, `ephemeralOrphans`, and
+  `uncleanedNativeResiduals` (read from the committed v2 ledger, including
+  `purging` rows as non-confirmable skips). Read failures become explicit
+  `warnings`; missing/unreadable storage is never treated as proof of deletion.
+- Repairs are background `op.start kind:"repair"` only. Archive repairs
+  (`orphanWorkspaceAgents`, verified `crossHostOrphanChildren`) use the
+  fail-closed `server/safety/archive-guard.ts` (live `refresh()`, idle/closed
+  only, deep-descendant protection). Irreversible classes require a dry-run
+  preview plus explicit confirmation (`confirmTargetIds`, plus authoritative
+  `confirmResidualRefs` `{recordId,generation}` for residuals). Execution uses
+  the same engine gates and writes every executed row to `audit-log.jsonl`.
+- Cross-host child reclaim runs from the official `agent.archive.after` hook
+  through the same guarded archive path and records every outcome, including
+  offline/skipped hosts, in the audit trail.
 
-- `server/paseo/gateway.ts` gained `resolveWorkspaceStatuses(paseo, ids)`:
-  active membership comes from a complete pagination of the official
-  `paseo.workspaces.list` (`includeBackground: true` top level AND filter, so
-  background workspaces are never mistaken for missing); every remaining
-  unique id is probed through the SAME managed connection's official
-  `DaemonClient.listArchivedWorkspaces({ workspaceId, limit: 1,
-  includeBackground: true })` with an exact `workspaceId` match. Fail-safe by
-  construction: a failed active list marks ALL requested ids `unknown`, a
-  failed per-id probe marks only that id `unknown` — neither is ever reported
-  as `missing`. Unsafe ids and pagination stalls also degrade to `unknown`.
-- `server/audit/reconciler.ts` resolves only the unique workspace ids
-  referenced by non-archived agents through that gateway method; `active` and
-  `unknown` memberships never produce orphans, and an unexpected resolver
-  failure withholds all workspace orphans with a warning. The
-  `readWorkspaceRecordsWithDiagnostics` dependency override is gone.
-- `server/storage.ts` keeps only `resolvePaseoHome` (plugin-owned queue/audit
-  paths and local daemon discovery still need it); the workspace record
-  interfaces and readers were deleted. No source or test reads
-  `projects/workspaces.json` anymore.
-- The sidebar entry, screen title and Command Center item are unchanged.
-  (Superseded later the same day by the phase-2 entry below: the entry moved
-  to the sidebar footer and was renamed 归档清理.)
+### Privacy, redaction and persistent files
 
-2026-12-14 (phase 2, sidebar footer + rename): the entry now lives at the
-sidebar BOTTOM alongside account management, matching the Paseo 0.21.x native
-layout, and every user-visible entry title is unified to 归档清理 so it never
-collides with the native footer's 已归档 view. (Superseded the same day by the
-phase-3 entry below: the footer row was removed and the entry moved into
-Settings → Plugin settings.)
+All logs, user-visible errors, RPC diagnostics and durable audit errors go
+through the repository funnel `shared/sanitize.ts`, which delegates to the
+fleet shared redaction module `shared/private-text-redaction.ts`. Credentials,
+tokens, e-mail addresses and absolute paths are redacted before the strict
+500-character cap; structured functional ids stay intact. The module is
+synced from the shared redaction master and is not this plugin's private
+regex collection.
 
-- `index.client.tsx` — `addSidebarHeaderItem` → `addSidebarFooterItem` (same
-  `{ id, title, Component }` contribution shape, verified against the installed
-  0.21.3 `dist/client/contracts.d.ts:293-294`); `addScreen`, the footer item and
-  `addCommandCenterItem` titles are all 归档清理. The ids `archived-cleanup` /
-  `open-archived-cleanup` and the Command Center keywords are unchanged, so
-  external references and existing contracts stay intact.
-- `client/sidebar-entry.tsx` — `SidebarRow label` 已归档 → 归档清理 (id, icon,
-  active detection and openScreen target unchanged).
-- The cleanup screen's internal session-list section heading 已归档会话 stays
-  as-is: it names the listed content, not the entry, and does not collide with
-  the native view. Loading/empty/toast/accessibility copy is likewise unchanged.
-- Tests: new `tests/ui-structure/sidebar-footer.structure.test.tsx` proves
-  contribute() registers through `addSidebarFooterItem` (never
-  `addSidebarHeaderItem`), the unified titles, stable ids/keywords, cleanup
-  releasing every registration, and the rendered footer row label 归档清理;
-  the existing sidebar structure test also asserts the new label.
+| File (under daemon `PASEO_HOME/plugin-data/archived-session-cleanup/` unless noted) | Purpose |
+| --- | --- |
+| `residual-ledger.v2.json` | Committed CAS ledger of residual native cleanup: `pending` / `purging` / `needs_attention`. Legacy queues are migrated once behind byte-exact backups. |
+| `archived-cleanup-intent.json` | Single-job durable archived-cleanup `purging` intent, progress, per-target outcomes; terminal states are archived here and interrupt recovery reads it. Corrupt copies are isolated as `archived-cleanup-intent.corrupt-*.json`. |
+| `audit-log.jsonl` (plus rotated `.1` / `.2`) | Append-only redacted audit rows for irreversible repairs/cleanups, recovery inspections, cross-host reclaim and host-level warnings. New rows carry explicit `providerDeleted` / `paseoDeleted` / `partialDeletion`; old rows remain readable. |
+| `plugins/` (Paseo-managed) | Paseo owns Git/npm/registry plugin installation; the plugin never writes there. |
 
-2026-12-14 (phase 3, settings screen + mobile 0.21.2): the persistent sidebar
-footer row is gone. The cleanup screen is now registered with
-`addSettingsScreen` (`{ id: "archived-cleanup", title: "归档清理", icon:
-"Trash2" }`), so the entry lives in **Settings → Plugin settings**, and the
-global Command Center item (`Ctrl+K`) opens that settings screen through
-`openSettings("archived-cleanup")` instead of `openScreen`.
-`client/sidebar-entry.tsx` was deleted. The screen's batch cleanup, restore and
-consistency-audit behavior is unchanged.
+### Source map
 
-- `requirements.paseo` relaxed from `>=0.21.3` to `>=0.21.2` so the 0.21.2
-  mobile app loads the plugin again. Compatibility tests now accept
-  0.21.2/0.21.3/0.21.4/1.0.0 and reject 0.21.1 and older. The host-compile gate
-  still runs against the installed 0.21.3 desktop host.
-- Tests: `tests/ui-structure/settings-entry.structure.test.tsx` proves
-  contribute() registers only `addSettingsScreen` (strictly never
-  `addSidebarHeaderItem` / `addSidebarFooterItem` / `addScreen`), the Command
-  Center calls `openSettings("archived-cleanup")` (never `openScreen`), the
-  cleanup removes the command before the settings screen, and the registered
-  component renders cleanly with the settings-page `PluginSurfaceProps`
-  contract.
+- `server/cleanup/record-engine.ts`, `server/cleanup/commit-gate.ts`,
+  `types.ts`, `runtime.ts`, `server/cleanup/ledger.ts`, `migration.ts`,
+  `archived-intent.ts` — engine, gates, contracts,
+  runtime composition, v2 ledger and durable archived intent.
+- `server/service.ts` — archived-cleanup scheduler projection, summary,
+  intent-journal progress, settled-batch hook.
+- `server/operation-manager.ts` — single-flight background operation snapshots,
+  cancellation/dispose bounds, recovered-interrupted snapshot reporting.
+- `server/audit/audit-log.ts`, `reconciler.ts`, `cross-host-children.ts` —
+  durable audit format/parser and consistency audit/repair.
+- `server/paseo/gateway.ts`, `local-daemon.ts`, `local-transport.ts`,
+  `server/local-daemon-connection.ts`, `server/storage.ts` — Paseo access.
+- `server/state/session-observer.ts`, `revocation-convergence.ts`,
+  `warning-throttle.ts`, `cross-host-reclaim.ts` — observation, protection
+  layers, deferred revocation convergence and reclaim.
+- `server/adapters/` — five provider lifecycle adapters and registry;
+  `server/run-command.ts`, `provider-launch.ts`, `command-resolution.ts`,
+  `env.ts`, `atomic-write.ts` — execution and platform utilities.
+- `shared/contracts.ts`, `shared/sanitize.ts`,
+  `shared/private-text-redaction.ts`, `shared/version.ts` — wire contracts,
+  redaction funnel/master and version surface.
+- `scripts/check-*.mjs`, `tests/ui-browser/verify-ui.mjs`,
+  `tests/ui-structure/`, `client/*.test.*`, `server/**/*.test.ts` — gates and
+  tests (synthetic temp-directory fixtures only; no real session data touched).
 
-2026-12-14 (v0.6.0, post-audit batch B2): the restore (unarchive) flow was
-removed by decision and the remaining cleanup/audit path was modernised. The
-four-category consistency audit, the ghost-session archive repairs
-(`orphanWorkspaceAgents`, `crossHostOrphanChildren`) and the six provider
-hard-delete adapters are unchanged in behaviour.
+## Development and verification
 
-- Restore removal: `archived-cleanup.unarchive` RPC, `unarchiveArchivedSessions`
-  service, the gateway's `reloadAgent` / `restoreWorkspace`, the
-  `unarchive_rpc` audit source, the screen's restore button and its tests are
-  gone. Paseo core owns unarchiving. The retired `antigravity-forms` provider
-  alias (zero archived sessions on every online host) was removed from the
-  adapter, registry comments and fixtures; `antigravity` is the only
-  Antigravity provider id (the daemon config may still carry the alias for
-  executable resolution).
-- Cross-host reclaim is driven by the official `agent.archive.after` hook
-  (`index.server.ts`), which hands the plugin the daemon-backed
-  `context.paseo`; `SessionObserver` lost its `onArchived` callback and the
-  gateway lost `getBackgroundApi()` (one less `PaseoApi` instance).
-- Consistency repair and cleanup run only as server-side single-flight background
-  operations (`op.start` audit/repair/cleanup). The former synchronous
-  `archived-cleanup.repair` / `archived-cleanup.cleanup` RPCs and their
-  `MAX_BATCH_SIZE` (200) / 20-second sync budgets were removed (240-J-r2 / 240-J).
-  Confirmation is validated by the op.start repair schema and again by
-  `OperationManager.start`: every confirmation array is capped at
-  `MAX_OPERATION_TARGETS` (2000), `dryRun:false` hard deletion requires non-empty
-  `confirmTargetIds`, and persisted residuals additionally require valid
-  `confirmResidualRefs` (`recordId` + positive integer `generation`). Background
-  repair has no wall-clock, hard-delete or archive count budget; it stops
-  starting new targets on cancel or plugin dispose, and the settings screen
-  submits the whole selection at once.
-  The layer-3 shared-session guard re-reads the live list through one observation-gated
-  reader (`createLiveListReader`) reused across items while healthy/quiescent (TTL 2s),
-  and re-verifies each concurrent/batch target immediately before its irreversible delete;
-  the `uncleanedNativeResiduals` branch short-circuits when that list is unavailable.
-- Ephemeral ownership is scoped per provider family
-  (`NativeSessionOwnership`, built by `createNativeSessionOwnership`): a raw
-  session id reused by an unrelated provider no longer hides a real orphan.
-- `opencode --version` is probed once per process window
-  (`createOpenCodeVersionProbe`, 10-minute TTL, failures never cached) instead
-  of once per deleted session.
-- Shared `server/adapters/sqlite.ts` replaces the duplicated `node:sqlite`
-  type stubs (the repo is on `@types/node@^24`, which declares the module).
-  Codex/OpenCode/Claude/Devin extract their native ids through
-  `unwrapNativeSessionId`. The thin `server/provider-delete.ts` facade and
-  the unused `paseoRecordExists` hook were deleted; the cleanup service calls
-  the registry directly.
-- Client: the 991-line screen is split into `client/cleanup-screen.tsx`
-  (orchestrator), `client/audit-section.tsx` and `client/archived-list.tsx`.
-  The former `client/batch.ts` (`CLIENT_BATCH_SIZE = 25`, `submitInBatches`) was
-  removed with the last synchronous repair RPC by dispatch 240-J-r2. The nested `ScrollView` was
-  replaced by a plain `View`: the host settings page already wraps plugin
-  settings screens in its own scroll container (`PageLayout`,
-  `settings-detail-scroll-body`). The live subscription reloads the list only
-  when a session's `archivedAt` changes or a record is removed; streaming
-  updates of active sessions are ignored.
-- Not done (reported to main control): reusing the SDK's
-  `resolveSpawnInvocation` in `server/run-command.ts` is blocked by the
-  canonical UI-structure test gate, which only doubles `@getpaseo/plugin` and
-  `@getpaseo/plugin/client` and rejects any runtime import of
-  `@getpaseo/plugin/server` from server code (CANON-V3-R2 §2.4). The
-  hand-written Windows `.cmd`/`.bat` quoting, POSIX process-group kill and
-  `taskkill /T /F` therefore stay as they were. (Superseded by the v0.6.1
-  entry below: the vitest gate split unblocked the SDK process primitives.)
+Clone the repository into a folder outside the daemon home; do not develop or
+commit inside Paseo's managed `plugins/` installation. The repository's tests
+run with `vitest` and `node --test`; the native-adapter suites and sanitizer
+probe require a Node runtime that provides `node:sqlite` and zstd (Node 23.8
+or newer; validated here with Node 24):
 
-2026-12-14 (v0.6.1, Paseo 0.21.4 forward-compatibility + 0.21.3 defect fixes):
-`requirements.paseo` stays `>=0.21.2` and the SDK stays `0.21.3`. On 0.21.2
-hosts the official workspace list is unavailable, so `resolveWorkspaceStatuses`
-degrades EVERY workspace id to `unknown` and the fail-safe protection applies;
-the real workspace-orphan audit requires 0.21.3+.
+```powershell
+npm ci
+npm run typecheck
+npm run build:check
+npm test
+npm run check:requirements
+npm run check:docs
+npm run check:log-sanitize
+```
 
-- Gateway lean client: the managed connection now uses `createLeanHostClient`
-  (`@getpaseo/client/node/lean`). Envelope-level protocol parsing tolerates
-  `projectId: null` in responses such as `workspace.archive.list.response`
-  (Paseo 0.21.4 projectless workspaces) instead of rejecting them through the
-  full up-front Zod/AOT validator, and lowers the plugin process's cold-start
-  memory. `DaemonClientCore` exposes the same public surface as `DaemonClient`,
-  so the derived `GatewayDaemonClient` / `GatewayDaemonEvent` types and the
-  disconnect/reconnect lifecycle are unchanged (regression-tested in
-  `server/paseo/gateway-lean.test.ts`).
-- `PaseoAgentRecord` extracts and passes through `waitingOn` (number|null) and
-  `backgroundWork` (protocol summary|null). `evaluateArchiveSafety` protects
-  any session — target or unarchived descendant — with `waitingOn > 0` or
-  `backgroundWork.count > 0` (fail-closed), and `archiveAgentSafely` returns
-  `skipped` ("already archived") when `ref.refresh()` shows a non-null
-  `archivedAt`, so concurrent callers never archive twice.
-- Local daemon discovery uses the official `parseHostTarget` /
-  `isLocalHostTarget` (`@getpaseo/protocol/host-target`, now an explicit
-  dependency) instead of the loopback-only regex: `unix://`, `pipe://`,
-  `\\.\pipe\…` and protocol-headed loopback (`tcp://`, `ws://`) listens are
-  accepted; SSH, relay/pairing and every non-local remote target are refused.
-- Client (historical v0.6.1 note): hard-delete confirmation once submitted the
-  previewed targets in serial `CLIENT_BATCH_SIZE` (25) batches via
-  `submitInBatches`, clamped to `MAX_BATCH_SIZE`. Those helpers and the
-  synchronous repair RPC were removed by dispatch 240-J-r2; the current screen
-  submits the whole selection through one background `op.start` repair operation.
-  The live `useAgents`-equivalent subscription now
-  uses `filter: { includeArchived: true, includeBackground: true,
-  includeInternal: false }`, aligned with the server's `FULL_AGENT_FILTER`.
-- Vitest gate split: `uiStructureAliases()` now applies ONLY to
-  `tests/ui-structure/**` through `vitest.ui-structure.config.ts`
-  (`npm run test:ui-structure`); the main `vitest.config.ts` runs the regular
-  suites against the real installed SDK without the doubles.
-  `redirects.mjs` and the alignment guard are unchanged. `npm test` chains
-  both configs.
-- `server/run-command.ts` default production path reuses the SDK's public
-  `spawnProcess` (Windows command-script handling, argv quoting, PATH-only
-  bare-name resolution and the `NoDefaultCurrentDirectoryInExePath=1`
-  baseline) and `terminateProcess` (Windows `taskkill /T /F` retry
-  semantics). POSIX keeps `detached: true` + `process.kill(-pid)` whole-group
-  SIGKILL because the SDK's `terminateProcess` only kills the single PID, not
-  the process group; the injectable `primitives` unit-test path is preserved.
-- `scripts/release.mjs` runs the FULL workspace checks (typecheck,
-  build:check, test incl. test:ui-structure) AFTER the idempotent tag check,
-  aligned with plan-checklist / remote-workspaces-sidebar;
-  `scripts/release-selftest.mjs` covers the new gate order.
-- zod pinned to `4.6.7` (was `^4.6.7`).
+`npm test` runs `vitest run`, the UI-structure suite (`test:ui-structure`) and
+the real headless-browser `verify:ui` suite. `npm run check:log-sanitize`
+verifies the package's declared sanitizer probes; all `scripts/check-*.mjs`
+gates are expected to pass before a push. Tests and builds never install,
+update or reload a production plugin and never restart Paseo.
 
-2026-12-16 (post-audit hardening, task 1B): the active provider list is now
-FIVE — codex, opencode, claude, dsh/dsh-managed, antigravity.
+## Retired and historical components
 
-- Devin adapter removed by explicit user authorization: `server/adapters/devin.ts`
-  and its tests are deleted, the registry entry is gone, and every test fixture
-  moved to active providers. Retired/unknown providers keep the fail-safe
-  semantics: `deleteProviderSession` returns `unsupported` without throwing,
-  spawning a CLI or touching the disk (explicit boundary test in
-  `server/adapters/retired-provider.test.ts`). The plugin still only cleans up
-  and scans/repairs ghosts; single-session restore stays removed.
-- A2-ASC-3: the opencode "CLI uninstalled + database gone → missing" verdict now
-  additionally requires `~/.local/share/opencode/storage/` to be absent or
-  provably free of any file/symlink residue (recursive, fail-closed: any
-  residue or any scan error other than ENOENT/ENOTDIR keeps the Paseo record
-  and surfaces the launch error).
-- A2-ASC-4 (historical; the synchronous limits were removed by dispatch
-  240-J-r2): archiving repairs (`orphanWorkspaceAgents`,
-  `crossHostOrphanChildren`) once used `ARCHIVE_REPAIR_BATCH_LIMIT` (50) and
-  the shared `repairBudgetMs` (20s) budget. Current background repair has no
-  such count/time budget: every eligible target is attempted unless cancelled
-  or the plugin is disposed. `archiveAgentSafely`
-  accepts an optional batch-prefetched real-time full agent list (ONE
-  `gateway.listAgents` fetch per executed archive batch instead of one per
-  target); the guard keeps the per-target `refresh()` and descendant
-  protection, and marks each successfully archived target in the shared local
-  copy. A failed prefetch fails the archive targets closed. Without the
-  parameter the original per-target behavior is unchanged (cross-host
-  reclaim).
-- `requirements.paseo` raised from `>=0.21.2` to `>=0.21.4` — the cross-platform
-  floor min(PC 0.21.5, mobile 0.21.4). `resolveWorkspaceStatuses` keeps its
-  fail-safe `unknown` protection as defense in depth; only the outdated 0.21.2
-  narrative was removed. SDK aligned to `@getpaseo/plugin` / `@getpaseo/client`
-  / `@getpaseo/protocol` `0.21.5` (package.json and lockfile). Compatibility
-  tests now accept 0.21.4/0.21.5/1.0.0 and reject 0.21.3 and older.
+This section is history only. The following were real in earlier versions but
+are NOT part of the current runtime; do not look for or wire them today.
 
-2026-12-17 (Impl-3, A-ASC-1 IPC unification + fleet floor): the hand-written
-`DaemonTransport` in `server/paseo/local-transport.ts` (send drain wait, close
-code/reason normalization, binaryType, early-close error suppression — about
-100 lines duplicating the official wrapper) is replaced by the official
-`createWebSocketTransportFactory` from
-`@getpaseo/client/internal/daemon-client-websocket-transport` with only a custom
-`createConnection` dial function, the same shape as antigravity-accounts
-(`server/paseo-client.ts`) and dsh-orchestrator (`server/local-daemon.ts`).
-
-- The upstream 21b2705 dial shape is unchanged: fixed `ws://localhost/ws` URL,
-  `createConnection: () => net.connect(socketPath)`, `maxPayload` 100 MiB
-  (required on Windows named pipes with Node >= 24 autoSelectFamily).
-- `socket.once("close", () => socket.terminate())` (pipe/socket handle release
-  even when the peer never answers the close frame) is kept INSIDE the custom
-  dial function.
-- `withOwnerFallback` is untouched: the one-shot pre-open fallback still decides
-  strictly on `!opened` (never on error codes), stays local-only, and the
-  official wrapper's ErrorEvent-wrapped errors do not affect that decision.
-- `requirements.paseo` raised from `>=0.21.4` to `>=0.21.5` (fleet-unified
-  floor). Compatibility tests now accept 0.21.5/1.0.0 and reject 0.21.4 and
-  older. OVERVIEW/README narrative corrected: verified against 0.21.5, the
-  daemon still writes `local-credential` unconditionally and `paseo.pid` carries
-  no `ownerEndpoint` — the legacy listen track is the effective main path; the
-  owner track is forward-compatible retention.
-- Hard constraints unchanged: Devin stays retired, no single-session unarchive,
-  brain/jetbox orphans stay manual-confirmation-only with the UI risk warning,
-  and the pre-delete `refresh()` fail-closed liveness check plus symlink safety
-  boundaries are untouched. Real OS-level IPC integration tests
-  (`local-ipc-integration.test.ts`) and the gateway suite re-run green against
-  the unified transport.
+- Pre-Git-managed installations copied files manually into the user plugin
+  directory and relied on `paseo plugin reload` for edits. That workflow is
+  retired; Paseo now manages installation/update from Git and owns the managed
+  folder.
+- Early architecture lines used `server/ledger/` (disk ownership ledger),
+  `server/guard/` (lifecycle hooks, DSH soft-archive sync and a 60s calibration
+  timer), `server/paseo-cli.ts`, `server/workspace-restore.ts`,
+  `server/provider-delete.ts` (facade), `client/visibility/`,
+  `client/batch.ts` and `client/sidebar-entry.tsx`. All were removed or
+  replaced by the gateway/observer/record-engine design above.
+- The old bounded queue `server/state/pending-native-cleanup-store.ts` and its
+  `pending-native-cleanups.json` file were replaced by the committed v2 ledger;
+  legacy files are only read for one-time migration behind a byte-exact backup
+  and are never the current store.
+- Old provider sets included a Devin adapter and a six-provider list, plus
+  three-state `deleteProviderSession` / `deleteNativeBatch` methods. Devin is
+  retired, the three-state deletion surface was removed, and only the five
+  active providers listed above remain on the lifecycle `inspect`/`purge`
+  surface.
+- Restore/unarchive RPCs and UI actions were removed in v0.6.0; Paseo core
+  owns unarchiving. Synchronous cleanup/audit/repair RPCs, client 25-id
+  batching, `MAX_BATCH_SIZE`, `ARCHIVE_REPAIR_BATCH_LIMIT`, `repairBudgetMs`
+  and timer-driven native hard deletion were retired by later dispatches.
+- Detailed dated release history lives in `OVERVIEW.md` 「Version notes」 and
+  `REQUIREMENTS.md`; those entries are historical records, not current
+  operating instructions.

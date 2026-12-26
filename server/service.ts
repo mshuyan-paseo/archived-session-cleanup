@@ -23,14 +23,15 @@
 
 import type { PaseoApi } from "@getpaseo/client";
 
-import type { CleanupResult, OperationProgress } from "../shared/contracts";
+import type { CleanupResult, CleanupSummary, OperationProgress } from "../shared/contracts";
 import { extractNativeSessionId, resolveProviderFamily } from "./adapters/registry";
-import { sanitizeDisplayError, sanitizeDisplayText } from "../shared/sanitize";
+import { sanitizeDisplayError, sanitizeDisplayText, sanitizeErrorForLog } from "../shared/sanitize";
 import type { ArchivedAgentRecord } from "./cleanup";
 import { createLiveListReader, type LiveListGuard } from "./live-list";
 import type { PaseoGateway } from "./paseo/gateway";
 import type { CleanupOptions, RecordEngine } from "./cleanup/record-engine";
 import type { ArchivedRecord, RecordReceipt } from "./cleanup/types";
+import type { ArchivedCleanupIntentJournal } from "./cleanup/archived-intent";
 import { toEngineArchivedRecord } from "./cleanup/runtime";
 
 export async function listArchivedSessions(_paseo: PaseoApi, gateway: PaseoGateway) {
@@ -61,6 +62,8 @@ const ANTIGRAVITY_BATCH_SIZE = 25;
 export interface CleanupBatchOutcome {
   /** Completed part of the batch (including instant not_found/not_archived). */
   results: CleanupResult[];
+  /** R137 / ASC-1: operation-level summary including providerDeleted/partial facts. */
+  summary: CleanupSummary;
 }
 
 /** The subset of the RecordEngine the cleanup scheduler is allowed to call. */
@@ -79,6 +82,20 @@ export interface CleanupSessionsDependencies {
   onResult?: (result: CleanupResult) => Promise<void> | void;
   /** Observation-sequence guard enabling the shared gated live-list reader. */
   liveListGuard?: LiveListGuard;
+  /**
+   * R137 / ASC-2: durable `purging` intent journal for archived cleanup jobs.
+   * When supplied, the job is persisted before any target starts and updated
+   * after each settlement; normal termination archives it as a terminal state.
+   */
+  intentJournal?: ArchivedCleanupIntentJournal;
+  /** Operation id recorded in the durable intent (tests/traceability). */
+  operationId?: string;
+  /**
+   * R137 / ASC-3: production wiring hook called once after the batch settles
+   * (observer resurrection-dequeue convergence). A rejection is logged through
+   * the sanitized funnel and never flips the settled cleanup outcome.
+   */
+  onBatchSettled?: () => void | Promise<void>;
 }
 
 /**
@@ -128,16 +145,62 @@ export function cleanupResultFromReceipt(
     // archived cleanup; keep a truthful failed projection if one ever appears.
     status = "provider_failed";
   }
+  // R137 / ASC-1: partial deletion means the native provider data was
+  // permanently deleted while this archived cleanup did not finish deleting
+  // the Paseo record. Legacy receipts without the marker are derived strictly
+  // for archived-cleanup results (a residual receipt carries a ledger ref).
+  const partialDeletion =
+    receipt.partialDeletion === true ||
+    (receipt.providerDeleted &&
+      !receipt.paseoDeleted &&
+      receipt.ref === undefined &&
+      receipt.status !== "deleted" &&
+      receipt.status !== "verified_absent");
   return {
     agentId,
     status,
     providerDeleted: receipt.providerDeleted,
     paseoDeleted: receipt.paseoDeleted,
+    partialDeletion,
     error,
     provider,
     nativeSessionId,
     receipt,
   };
+}
+
+/** R137 / ASC-1: aggregate deletion facts for a settled cleanup batch. */
+export function summarizeCleanupResults(
+  results: readonly CleanupResult[],
+  submitted: number,
+): CleanupSummary {
+  const summary: CleanupSummary = {
+    submitted,
+    processed: results.length,
+    deleted: 0,
+    failed: 0,
+    skipped: 0,
+    providerDeletedCount: 0,
+    paseoDeletedCount: 0,
+    partialDeletionCount: 0,
+    providerDeletedAgentIds: [],
+    partialDeletionAgentIds: [],
+  };
+  for (const result of results) {
+    if (result.status === "deleted") summary.deleted += 1;
+    else if (result.status === "not_found") summary.skipped += 1;
+    else summary.failed += 1;
+    if (result.providerDeleted) {
+      summary.providerDeletedCount += 1;
+      summary.providerDeletedAgentIds.push(result.agentId);
+    }
+    if (result.paseoDeleted) summary.paseoDeletedCount += 1;
+    if (result.partialDeletion === true) {
+      summary.partialDeletionCount += 1;
+      summary.partialDeletionAgentIds.push(result.agentId);
+    }
+  }
+  return summary;
 }
 
 export async function cleanupArchivedSessions(
@@ -152,6 +215,28 @@ export async function cleanupArchivedSessions(
   const reader = createLiveListReader(gateway, dependencies.liveListGuard);
   const records = await gateway.listLocalAgents();
   const total = agentIds.length;
+  const intentJournal = dependencies.intentJournal;
+  if (intentJournal) {
+    const targets = agentIds.map((agentId) => {
+      const original = records.find((candidate) => candidate.id === agentId);
+      return {
+        agentId,
+        provider: original?.provider ?? null,
+        nativeSessionId: original ? extractNativeSessionId(original) : null,
+      };
+    });
+    const operationId =
+      dependencies.operationId ??
+      `cleanup-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      await intentJournal.beginJob({ operationId, targets });
+    } catch (error) {
+      // Fail closed: without a durable purging intent no provider purge starts.
+      throw new Error(
+        `持久化清理意图失败，已中止清理: ${sanitizeDisplayError(error, "清理意图写入失败")}`,
+      );
+    }
+  }
   let processed = 0;
   let succeeded = 0;
   let skipped = 0;
@@ -173,6 +258,20 @@ export async function cleanupArchivedSessions(
     const safe: CleanupResult =
       result.error == null ? result : { ...result, error: sanitizeDisplayText(result.error) };
     if (slots[index] !== null) return;
+    if (intentJournal) {
+      try {
+        await intentJournal.recordTargetResult(safe);
+      } catch (error) {
+        // The irreversible work already happened; keep the truthful in-memory
+        // result and let read-only restart reconciliation inspect the leftover
+        // purging intent instead of pretending nothing happened.
+        console.warn(
+          "[archived-session-cleanup] failed to persist archived cleanup target result",
+          safe.agentId,
+          sanitizeErrorForLog(error),
+        );
+      }
+    }
     slots[index] = safe;
     await dependencies.onResult?.(safe);
     processed += 1;
@@ -193,6 +292,7 @@ export async function cleanupArchivedSessions(
     status: "not_found",
     providerDeleted: false,
     paseoDeleted: false,
+    partialDeletion: false,
     error: null,
     provider: null,
     nativeSessionId: null,
@@ -235,9 +335,39 @@ export async function cleanupArchivedSessions(
   type Candidate = { index: number; original: ArchivedAgentRecord; record: ArchivedRecord };
   const agCandidates: Candidate[] = [];
 
+  const markStarted = async (agentId: string): Promise<boolean> => {
+    if (!intentJournal) return true;
+    try {
+      await intentJournal.markTargetStarted(agentId);
+      return true;
+    } catch (error) {
+      console.warn(
+        "[archived-session-cleanup] failed to persist cleanup target purging intent; refusing to start this target",
+        agentId,
+        sanitizeErrorForLog(error),
+      );
+      return false;
+    }
+  };
+
+  const intentFailureResult = (original: ArchivedAgentRecord): CleanupResult => ({
+    agentId: original.id,
+    status: "provider_failed",
+    providerDeleted: false,
+    paseoDeleted: false,
+    partialDeletion: false,
+    error: "无法持久化清理意图，未执行此目标的清理",
+    provider: original.provider,
+    nativeSessionId: extractNativeSessionId(original),
+  });
+
   const runOne = async (candidate: Candidate): Promise<void> => {
     const { index, original, record } = candidate;
     try {
+      if (!(await markStarted(original.id))) {
+        await settle(index, intentFailureResult(original));
+        return;
+      }
       const receipt = await engine.cleanupArchived(record, { signal });
       if (receipt.paseoDeleted) reader.forget(original.id);
       await settle(index, cleanupResultFromReceipt(receipt, original));
@@ -249,6 +379,7 @@ export async function cleanupArchivedSessions(
         status: "provider_failed",
         providerDeleted: false,
         paseoDeleted: false,
+        partialDeletion: false,
         error: sanitizeDisplayError(error, "Failed to delete provider session"),
         provider: original.provider,
         nativeSessionId: extractNativeSessionId(original),
@@ -274,6 +405,7 @@ export async function cleanupArchivedSessions(
         status: "not_archived",
         providerDeleted: false,
         paseoDeleted: false,
+        partialDeletion: false,
         error: null,
         provider: original.provider,
         nativeSessionId: extractNativeSessionId(original),
@@ -338,6 +470,15 @@ export async function cleanupArchivedSessions(
           {
             signal,
             onReceipt,
+            beforeRecord: async (record) => {
+              const candidate = slice.find((entry) => entry.record.id === record.id);
+              if (!candidate || slots[candidate.index] !== null) return false;
+              if (!(await markStarted(candidate.original.id))) {
+                await settle(candidate.index, intentFailureResult(candidate.original));
+                return false;
+              }
+              return true;
+            },
           },
         );
       } catch (error) {
@@ -348,6 +489,7 @@ export async function cleanupArchivedSessions(
             status: "provider_failed",
             providerDeleted: false,
             paseoDeleted: false,
+            partialDeletion: false,
             error: sanitizeDisplayError(error, "Failed to delete provider session"),
             provider: candidate.original.provider,
             nativeSessionId: extractNativeSessionId(candidate.original),
@@ -363,15 +505,43 @@ export async function cleanupArchivedSessions(
     }
   }
 
-  await Promise.all(pending);
+  let terminalState: "completed" | "cancelled" | "failed" = "failed";
+  try {
+    await Promise.all(pending);
 
-  const results: CleanupResult[] = [];
-  for (let index = 0; index < slots.length; index += 1) {
-    const slot = slots[index];
-    if (slot) results.push(slot);
+    const results: CleanupResult[] = [];
+    for (let index = 0; index < slots.length; index += 1) {
+      const slot = slots[index];
+      if (slot) results.push(slot);
+    }
+    const summary = summarizeCleanupResults(results, total);
+    dependencies.onProgress?.({ phase: "finalizing" });
+    terminalState = signal?.aborted ? "cancelled" : "completed";
+    if (dependencies.onBatchSettled) {
+      try {
+        await dependencies.onBatchSettled();
+      } catch (error) {
+        // Convergence is best-effort and must never flip a settled cleanup
+        // into a failure; raw error text (credentials/paths) never reaches logs.
+        console.warn(
+          "[archived-session-cleanup] onBatchSettled hook failed",
+          sanitizeErrorForLog(error),
+        );
+      }
+    }
+    return { results, summary };
+  } finally {
+    if (intentJournal) {
+      try {
+        await intentJournal.finishJob(terminalState);
+      } catch (error) {
+        console.warn(
+          "[archived-session-cleanup] failed to archive archived cleanup intent; it stays recoverable as purging on restart",
+          sanitizeErrorForLog(error),
+        );
+      }
+    }
   }
-  dependencies.onProgress?.({ phase: "finalizing" });
-  return { results };
 }
 
 export type { CleanupOptions };

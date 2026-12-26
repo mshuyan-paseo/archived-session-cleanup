@@ -62,6 +62,12 @@ export const recordReceiptSchema = z.object({
   status: recordReceiptStatusSchema,
   providerDeleted: z.boolean(),
   paseoDeleted: z.boolean(),
+  /**
+   * R137 / ASC-1: true when the native provider data was permanently deleted
+   * but the Paseo-side finish is cancelled/refused/failed. Optional on the
+   * wire so older servers/receipts keep parsing; new receipts always emit it.
+   */
+  partialDeletion: z.boolean().optional(),
   nativeClean: z.boolean(),
   error: z.string().nullable(),
   /** Machine-readable reason: not_found | stale | state | purging | guard | not_allowed | persistence | residue_present | inspect_retryable | not_needs_attention | refused text … */
@@ -106,6 +112,8 @@ export const cleanupResultSchema = z.object({
   ]),
   providerDeleted: z.boolean(),
   paseoDeleted: z.boolean(),
+  /** R137 / ASC-1: explicit partial-deletion marker (older servers omit it). */
+  partialDeletion: z.boolean().optional(),
   error: z.string().nullable(),
   /** Pre-extracted before deletion so the audit log never records nulls. */
   provider: z.string().nullable(),
@@ -341,6 +349,72 @@ export type RecordReceiptStatus = z.output<typeof recordReceiptStatusSchema>;
 export type RecordReceipt = z.output<typeof recordReceiptSchema>;
 export type ResidualRecheckReport = z.output<typeof recheckResidualRpc.output>;
 
+/**
+ * R137 / ASC-1: operation-level summary of an archived cleanup snapshot.
+ * Counts are derived from the settled results; the id lists identify exactly
+ * which native sessions were deleted and which still need Paseo-side finish.
+ */
+export const cleanupSummarySchema = z.object({
+  submitted: z.number().int().nonnegative(),
+  processed: z.number().int().nonnegative(),
+  deleted: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  skipped: z.number().int().nonnegative(),
+  providerDeletedCount: z.number().int().nonnegative(),
+  paseoDeletedCount: z.number().int().nonnegative(),
+  partialDeletionCount: z.number().int().nonnegative(),
+  providerDeletedAgentIds: z.array(z.string()),
+  partialDeletionAgentIds: z.array(z.string()),
+});
+
+export type CleanupSummary = z.output<typeof cleanupSummarySchema>;
+
+/**
+ * R137 / ASC-2: read-only startup reconciliation report for a durable archived
+ * cleanup `purging` intent. It records what was actually observed; it never
+ * authorizes or triggers a deletion by itself.
+ */
+export const archivedCleanupRecoveryTargetSchema = z.object({
+  agentId: z.string(),
+  provider: z.string().nullable(),
+  nativeSessionId: z.string().nullable(),
+  journalState: z.string(),
+  journalOutcome: z.string().nullable(),
+  providerDeleted: z.boolean(),
+  paseoDeleted: z.boolean(),
+  partialDeletion: z.boolean(),
+  paseoRecordPresent: z.boolean().nullable(),
+  nativeInspection: z.enum(["clean", "present", "unknown"]).nullable(),
+  assessment: z.enum([
+    "completed",
+    "partial_deletion",
+    "native_present",
+    "not_started",
+    "paseo_missing_native_present",
+    "unknown",
+  ]),
+  detail: z.string(),
+});
+
+export const archivedCleanupRecoverySchema = z.object({
+  operationId: z.string(),
+  state: z.string(),
+  interrupted: z.boolean(),
+  reconciledAt: z.string(),
+  startedAt: z.string().optional(),
+  knownProgress: z.object({
+    processed: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+    succeeded: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+  }),
+  targets: z.array(archivedCleanupRecoveryTargetSchema),
+  warnings: z.array(z.string()),
+});
+
+export type ArchivedCleanupRecovery = z.output<typeof archivedCleanupRecoverySchema>;
+
 // ---------------------------------------------------------------------------
 // Fix-ASC-Timeout: server-side single-flight background operations.
 //
@@ -367,7 +441,7 @@ export type ResidualRecheckReport = z.output<typeof recheckResidualRpc.output>;
 export const MAX_OPERATION_TARGETS = 2000;
 
 export const operationKindSchema = z.enum(["audit", "repair", "cleanup"]);
-export const operationStatusSchema = z.enum(["running", "completed", "cancelled", "failed"]);
+export const operationStatusSchema = z.enum(["running", "completed", "cancelled", "failed", "interrupted"]);
 export const operationPhaseSchema = z.enum(["scanning", "running", "finalizing"]);
 
 export const operationProgressSchema = z.object({
@@ -394,6 +468,15 @@ export const operationSnapshotSchema = z.object({
   auditReport: consistencyAuditReportSchema.nullable(),
   repairReport: consistencyRepairReportSchema.nullable(),
   cleanupResults: z.array(cleanupResultSchema).nullable(),
+  /** R137 / ASC-1: aggregate deletion facts for the settled cleanup results. */
+  cleanupSummary: cleanupSummarySchema.nullable().optional(),
+  /**
+   * R137 / ASC-2: present on the synthetic snapshot returned after a restart
+   * that found a durable, unfinished archived-cleanup `purging` intent.
+   * `status:"interrupted"` is never a live/running task and never blocks a new
+   * explicit user cleanup.
+   */
+  archivedCleanupRecovery: archivedCleanupRecoverySchema.nullable().optional(),
   /**
    * Submitted cleanup target ids (cleanup kind only; null for audit/repair).
    * A screen re-entering mid-task adopts the running operation through

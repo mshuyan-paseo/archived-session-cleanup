@@ -40,11 +40,25 @@ export interface PresentedOutcome {
   /** The confirmation is no longer valid: refresh and preview again. */
   stale: boolean;
   notice: RecordNotice | null;
+  /**
+   * R137 / ASC-1: true when the native provider data was permanently deleted
+   * but the Paseo record remained (finish cancelled / refused / failed).
+   */
+  partialDeletion: boolean;
 }
 
 export interface PresentedRepairOutcome extends PresentedOutcome {
   bucket: RepairBucket;
 }
+
+/**
+ * R137 / ASC-1 honest wording: native data is permanently gone, so the row
+ * must never read like an ordinary untouched cancellation.
+ */
+export const PARTIAL_DELETION_MESSAGE =
+  "原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾";
+export const PARTIAL_DELETION_NO_RECORD_MESSAGE =
+  "原生数据已永久删除，Paseo 记录已不存在，无需继续收尾";
 
 /** Reasons on a `skipped` receipt that mean "this confirmation is stale". */
 export const STALE_CONFIRMATION_REASONS: ReadonlySet<string> = new Set([
@@ -99,13 +113,54 @@ function noticeOf(receipt: RecordReceipt | undefined): RecordNotice | null {
   return receipt?.notice ?? null;
 }
 
+function isPartialReceipt(receipt: RecordReceipt): boolean {
+  return (
+    receipt.partialDeletion === true ||
+    (receipt.providerDeleted &&
+      !receipt.paseoDeleted &&
+      receipt.ref === undefined &&
+      receipt.status !== "deleted" &&
+      receipt.status !== "verified_absent" &&
+      receipt.status !== "reopened" &&
+      // Historical receipts without the explicit marker: "not_found" is the
+      // neutral already-gone answer, never retroactively labelled partial.
+      !(receipt.status === "skipped" && receipt.reason === "not_found"))
+  );
+}
+
+function presentPartialReceipt(receipt: RecordReceipt, tail: string | null): PresentedOutcome {
+  const missingRecord = receipt.status === "skipped" && receipt.reason === "not_found";
+  const base = missingRecord ? PARTIAL_DELETION_NO_RECORD_MESSAGE : PARTIAL_DELETION_MESSAGE;
+  const lines = [base];
+  const extra = tail?.trim();
+  if (extra && extra !== base && !extra.includes(PARTIAL_DELETION_MESSAGE)) {
+    lines.push(`收尾详情：${extra}`);
+  }
+  return {
+    status: "partial_deletion",
+    label: "部分删除",
+    tone: receipt.status === "failed" ? "failure" : "attention",
+    detail: lines.join("\n"),
+    stale: false,
+    notice: receipt.notice ?? null,
+    partialDeletion: true,
+  };
+}
+
 function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
   const notice = noticeOf(receipt);
+  if (isPartialReceipt(receipt)) {
+    const tail =
+      receipt.status === "failed"
+        ? receipt.error ?? receipt.reason ?? null
+        : receipt.error ?? (receipt.reason && receipt.reason !== "cancelled" && receipt.reason !== "not_allowed" ? receipt.reason : null);
+    return presentPartialReceipt(receipt, tail);
+  }
   switch (receipt.status) {
     case "deleted":
-      return { status: "deleted", label: "已删除", tone: "success", detail: null, stale: false, notice };
+      return { status: "deleted", label: "已删除", tone: "success", detail: null, stale: false, notice, partialDeletion: false };
     case "verified_absent":
-      return { status: "verified_absent", label: "已核实不存在", tone: "success", detail: null, stale: false, notice };
+      return { status: "verified_absent", label: "已核实不存在", tone: "success", detail: null, stale: false, notice, partialDeletion: false };
     case "reopened":
       return {
         status: "reopened",
@@ -114,6 +169,7 @@ function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
         detail: null,
         stale: false,
         notice: null,
+        partialDeletion: false,
       };
     case "needs_attention":
       return {
@@ -123,6 +179,7 @@ function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
         detail: formatNeedsAttentionDetail(receipt.error ?? receipt.reason, receipt.residues),
         stale: false,
         notice: null,
+        partialDeletion: false,
       };
     case "cancelled":
       return {
@@ -132,6 +189,7 @@ function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
         detail: receipt.error ?? "已取消，未完成",
         stale: false,
         notice: null,
+        partialDeletion: false,
       };
     case "failed": {
       const reason = receipt.error ?? receipt.reason ?? "失败";
@@ -143,24 +201,25 @@ function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
         detail: locations ? `${reason}\n残留位置：\n${locations}` : reason,
         stale: false,
         notice: null,
+        partialDeletion: false,
       };
     }
     case "skipped":
     default: {
       const reason = receipt.reason ?? "";
       if (reason === "not_found") {
-        return { status: "not_found", label: "记录已不存在", tone: "neutral", detail: null, stale: true, notice: null };
+        return { status: "not_found", label: "记录已不存在", tone: "neutral", detail: null, stale: true, notice: null, partialDeletion: false };
       }
       if (reason === "not_archived") {
-        return { status: "not_archived", label: "未归档", tone: "info", detail: receipt.error ?? "目标不是已归档会话", stale: false, notice: null };
+        return { status: "not_archived", label: "未归档", tone: "info", detail: receipt.error ?? "目标不是已归档会话", stale: false, notice: null, partialDeletion: false };
       }
       if (reason === "purging") {
-        return { status: "skipped", label: "清理中", tone: "info", detail: receipt.error ?? "记录正在清理中", stale: true, notice: null };
+        return { status: "skipped", label: "清理中", tone: "info", detail: receipt.error ?? "记录正在清理中", stale: true, notice: null, partialDeletion: false };
       }
       if (isStaleConfirmationReason(reason)) {
-        return { status: "skipped", label: "记录已变化", tone: "info", detail: receipt.error ?? "记录已变化，未执行不可逆操作", stale: true, notice: null };
+        return { status: "skipped", label: "记录已变化", tone: "info", detail: receipt.error ?? "记录已变化，未执行不可逆操作", stale: true, notice: null, partialDeletion: false };
       }
-      return { status: "skipped", label: "已跳过", tone: "info", detail: receipt.error ?? null, stale: false, notice: null };
+      return { status: "skipped", label: "已跳过", tone: "info", detail: receipt.error ?? null, stale: false, notice: null, partialDeletion: false };
     }
   }
 }
@@ -168,24 +227,45 @@ function presentReceipt(receipt: RecordReceipt): PresentedOutcome {
 /** Label/tone/detail for one archived-list cleanup result. */
 export function presentCleanupResult(result: CleanupResult): PresentedOutcome {
   if (result.receipt) return presentReceipt(result.receipt);
+  const legacyPartial =
+    result.partialDeletion === true ||
+    (result.providerDeleted && !result.paseoDeleted && result.status !== "deleted");
+  if (legacyPartial) {
+    const base =
+      result.status === "not_found" ? PARTIAL_DELETION_NO_RECORD_MESSAGE : PARTIAL_DELETION_MESSAGE;
+    const lines = [base];
+    const extra = result.error?.trim();
+    if (extra && extra !== base && !extra.includes(PARTIAL_DELETION_MESSAGE)) {
+      lines.push(`收尾详情：${extra}`);
+    }
+    return {
+      status: "partial_deletion",
+      label: "部分删除",
+      tone: result.status === "paseo_failed" || result.status === "provider_failed" ? "failure" : "attention",
+      detail: lines.join("\n"),
+      stale: false,
+      notice: null,
+      partialDeletion: true,
+    };
+  }
   switch (result.status) {
     case "deleted":
-      return { status: "deleted", label: "已删除", tone: "success", detail: null, stale: false, notice: null };
+      return { status: "deleted", label: "已删除", tone: "success", detail: null, stale: false, notice: null, partialDeletion: false };
     case "not_found":
       // Neutral: the idempotent "nothing left to do" answer never claims a cleanup.
-      return { status: "not_found", label: "记录已不存在", tone: "neutral", detail: null, stale: false, notice: null };
+      return { status: "not_found", label: "记录已不存在", tone: "neutral", detail: null, stale: false, notice: null, partialDeletion: false };
     case "not_archived":
-      return { status: "not_archived", label: "未归档", tone: "failure", detail: result.error ?? "目标不是已归档会话", stale: false, notice: null };
+      return { status: "not_archived", label: "未归档", tone: "failure", detail: result.error ?? "目标不是已归档会话", stale: false, notice: null, partialDeletion: false };
     case "provider_unsupported":
-      return { status: "provider_unsupported", label: "Provider 不支持", tone: "failure", detail: result.error ?? "Provider 不支持原生清理", stale: false, notice: null };
+      return { status: "provider_unsupported", label: "Provider 不支持", tone: "failure", detail: result.error ?? "Provider 不支持原生清理", stale: false, notice: null, partialDeletion: false };
     case "provider_shared":
-      return { status: "provider_shared", label: "Provider 会话被共享", tone: "failure", detail: result.error ?? "Provider 会话被其他会话共享", stale: false, notice: null };
+      return { status: "provider_shared", label: "Provider 会话被共享", tone: "failure", detail: result.error ?? "Provider 会话被其他会话共享", stale: false, notice: null, partialDeletion: false };
     case "provider_failed":
-      return { status: "provider_failed", label: "Provider 删除失败", tone: "failure", detail: result.error ?? "Provider 删除失败", stale: false, notice: null };
+      return { status: "provider_failed", label: "Provider 删除失败", tone: "failure", detail: result.error ?? "Provider 删除失败", stale: false, notice: null, partialDeletion: false };
     case "paseo_failed":
-      return { status: "paseo_failed", label: "Paseo 记录删除失败", tone: "failure", detail: result.error ?? "Paseo 记录删除失败", stale: false, notice: null };
+      return { status: "paseo_failed", label: "Paseo 记录删除失败", tone: "failure", detail: result.error ?? "Paseo 记录删除失败", stale: false, notice: null, partialDeletion: false };
     default:
-      return { status: String(result.status), label: String(result.status), tone: "info", detail: result.error ?? null, stale: false, notice: null };
+      return { status: String(result.status), label: String(result.status), tone: "info", detail: result.error ?? null, stale: false, notice: null, partialDeletion: false };
   }
 }
 
@@ -209,11 +289,11 @@ export function presentRepairResult(result: RepairResult): PresentedRepairOutcom
   }
   switch (result.status) {
     case "planned":
-      return { status: "planned", label: "计划", tone: "neutral", detail: result.error, stale: false, notice: null, bucket: "planned" };
+      return { status: "planned", label: "计划", tone: "neutral", detail: result.error, stale: false, notice: null, bucket: "planned", partialDeletion: false };
     case "repaired":
-      return { status: "repaired", label: "已修复", tone: "success", detail: result.error, stale: false, notice: null, bucket: "repaired" };
+      return { status: "repaired", label: "已修复", tone: "success", detail: result.error, stale: false, notice: null, bucket: "repaired", partialDeletion: false };
     case "failed":
-      return { status: "failed", label: "失败", tone: "failure", detail: result.error ?? "失败", stale: false, notice: null, bucket: "failed" };
+      return { status: "failed", label: "失败", tone: "failure", detail: result.error ?? "失败", stale: false, notice: null, bucket: "failed", partialDeletion: false };
     case "skipped":
     default: {
       if (isStaleConfirmationReason(result.reason)) {
@@ -226,9 +306,10 @@ export function presentRepairResult(result: RepairResult): PresentedRepairOutcom
           stale: true,
           notice: null,
           bucket: "skipped",
+          partialDeletion: false,
         };
       }
-      return { status: "skipped", label: "跳过", tone: "info", detail: result.error, stale: false, notice: null, bucket: "skipped" };
+      return { status: "skipped", label: "跳过", tone: "info", detail: result.error, stale: false, notice: null, bucket: "skipped", partialDeletion: false };
     }
   }
 }

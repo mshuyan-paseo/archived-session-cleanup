@@ -107,6 +107,8 @@ export interface SessionObserver {
   reconcileResurrected(): Promise<void>;
   /** Await settlement of every scheduled revocation, retrying failed live ids. */
   flushResurrectionDequeues(): Promise<void>;
+  /** R137 / ASC-3: true while at least one deferred revocation still needs a retry. */
+  hasDeferredRevocations(): boolean;
   /** Handle agent_deleted / agent_update remove; may enqueue one residual. */
   handleDeletion(agentId: string): Promise<void>;
   /** Layer-1 shared-native check against the live in-memory index. */
@@ -214,8 +216,12 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     const needed = ledger.hasRevocable(agentId);
     if (!needed) {
       failedRevocations.delete(agentId);
-      deferredRevocations.delete(agentId);
       revokeWarningThrottle.resolve(agentId, agentId);
+      // R137 / ASC-3: a purging row cannot be revoked yet, but the id must stay
+      // in the deferred set until the gate withdraws it back to pending. Any
+      // other non-revocable state (already removed) is dropped.
+      if (ledger.hasPurgingForAgent(agentId)) deferredRevocations.add(agentId);
+      else deferredRevocations.delete(agentId);
       return;
     }
     failedRevocations.delete(agentId);
@@ -320,8 +326,23 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
   async function flushResurrectionDequeues(): Promise<void> {
     await revokeChain;
     for (const agentId of [...deferredRevocations]) {
-      if (index.has(agentId)) maybeRevokeResurrected(agentId);
-      else deferredRevocations.delete(agentId);
+      if (!index.has(agentId)) {
+        deferredRevocations.delete(agentId);
+        continue;
+      }
+      if (ledger.hasRevocable(agentId)) {
+        // The gate withdrew the row back to pending (or the row was re-opened):
+        // issue the revocation now. scheduleResurrectionRevoke clears the
+        // deferred id once the CAS command is applied.
+        failedRevocations.delete(agentId);
+        scheduleResurrectionRevoke(agentId);
+      } else if (!ledger.hasPurgingForAgent(agentId)) {
+        // Neither revocable nor purging: the record is gone/U with no pending
+        // work left for this live agent.
+        deferredRevocations.delete(agentId);
+        revokeWarningThrottle.resolve(agentId, agentId);
+      }
+      // Still purging: keep the deferred id for the next convergence pass.
     }
     await revokeChain;
   }
@@ -415,6 +436,7 @@ export function createSessionObserver(dependencies: SessionObserverDependencies)
     clearOwnDeletion,
     reconcileResurrected,
     flushResurrectionDequeues,
+    hasDeferredRevocations: () => deferredRevocations.size > 0,
     handleDeletion,
     isNativeSessionShared,
     isStillAllowed,

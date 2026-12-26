@@ -57,6 +57,50 @@ export interface DeletionAuditEntry {
   verdict?: ReceiptStatus;
   notice?: RecordNotice;
   residues?: ResidueView[];
+  /**
+   * R137 / ASC-1: explicit deletion facts. Optional so historical lines that
+   * predate these fields keep loading; new engine-written lines always carry
+   * all three booleans. `partialDeletion` means the provider's native data was
+   * permanently deleted while the Paseo record remained.
+   */
+  providerDeleted?: boolean;
+  paseoDeleted?: boolean;
+  partialDeletion?: boolean;
+}
+
+/**
+ * Parse one append-only audit line. Returns null for malformed JSON or a line
+ * missing the historical baseline fields; additive fields absent from older
+ * lines (providerDeleted / partialDeletion …) simply stay undefined.
+ */
+export function parseDeletionAuditEntry(line: string): DeletionAuditEntry | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const entry = parsed as Record<string, unknown>;
+  if (
+    typeof entry.timestamp !== "string" ||
+    typeof entry.source !== "string" ||
+    typeof entry.category !== "string" ||
+    typeof entry.targetId !== "string" ||
+    typeof entry.status !== "string" ||
+    (entry.error !== null && typeof entry.error !== "string")
+  ) {
+    return null;
+  }
+  return entry as unknown as DeletionAuditEntry;
+}
+
+/**
+ * True only when the line explicitly records a partial deletion. Historical
+ * lines without the marker are never guessed into the partial state.
+ */
+export function isPartialDeletionAuditEntry(entry: Pick<DeletionAuditEntry, "partialDeletion">): boolean {
+  return entry.partialDeletion === true;
 }
 
 export interface AppendDeletionAuditOptions {

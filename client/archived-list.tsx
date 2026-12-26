@@ -96,6 +96,15 @@ export function ArchivedList({
     const notice = presentCleanupResult(result).notice;
     return notice ? [{ key: `${result.agentId}-${index}`, notice }] : [];
   });
+  // R137 / ASC-1: native data already permanently deleted while the Paseo
+  // record remained (finish cancelled / refused / failed). Kept in its own
+  // persistent card so the irreversible fact is never hidden by a refresh.
+  const partialRows = results.flatMap((result, index) => {
+    const view = presentCleanupResult(result);
+    return view.partialDeletion
+      ? [{ key: `${result.agentId}-${index}`, result, view }]
+      : [];
+  });
   const iconSize = layout.compact ? 20 : 18;
   const checkSize = layout.compact ? 22 : 20;
 
@@ -166,7 +175,9 @@ export function ArchivedList({
               hint={[item.provider, item.cwd, `归档于 ${item.archivedAt}`].join("\n")}
               error={
                 outcome && outcome.tone !== "success" && outcome.status !== "not_found"
-                  ? outcome.tone === "attention"
+                  ? outcome.partialDeletion
+                    ? `部分删除：${outcome.detail ?? outcome.label}`
+                    : outcome.tone === "attention"
                     ? `需处理：${outcome.detail ?? outcome.label}`
                     : outcome.detail ?? outcome.label
                   : null
@@ -339,6 +350,25 @@ export function ArchivedList({
               testID={`cleanup-notice-${index}`}
               label={entry.notice.message}
               hint={formatNoticeText(entry.notice).split("\n").slice(1).join("\n")}
+              error={null}
+            />
+          ))}
+        </SettingsCard>
+      ) : null}
+
+      {partialRows.length > 0 ? (
+        <SettingsCard>
+          <SettingsRow
+            testID="cleanup-partial-notices"
+            label={`部分删除提示（${partialRows.length}）`}
+            hint="原生数据已永久删除且不可恢复；Paseo 记录仍在，重试只会继续完成剩余收尾。"
+          />
+          {partialRows.map((entry, index) => (
+            <SettingsRow
+              key={entry.key}
+              testID={`cleanup-partial-${index}`}
+              label={`${entry.result.provider ?? "Provider"} · ${entry.result.agentId}`}
+              hint={entry.view.detail ?? entry.view.label}
               error={null}
             />
           ))}

@@ -848,7 +848,7 @@ test("L7: a real deletion failure still surfaces as an error toast", async () =>
         {
           agentId: "archived-agent",
           status: "paseo_failed" as const,
-          providerDeleted: true,
+          providerDeleted: false,
           paseoDeleted: false,
           error: "daemon denied",
           provider: "codex",
@@ -2379,5 +2379,189 @@ test("229-5: compact mobile layout renders long needs_attention text and notice 
   expect(row.type).toBe("SettingsRow");
   // The notice hint also survives long paths intact (rendered by the archived-list notice row).
   expect(notice.residues[0]!.location.length).toBeGreaterThan(80);
+  await act(async () => renderer.unmount());
+});
+
+const R137_PARTIAL_TEXT = "原生数据已永久删除，Paseo 记录保留，重试仅完成剩余收尾";
+
+const R137_PARTIAL_SCENARIOS: Array<{
+  name: string;
+  snapshotStatus: OperationSnapshot["status"];
+  resultStatus: CleanupResult["status"];
+  receipt: RecordReceipt;
+  layout: { compact: boolean; platform: string };
+}> = [
+  {
+    name: "Paseo finish cancelled after native delete",
+    snapshotStatus: "cancelled",
+    resultStatus: "provider_failed",
+    receipt: {
+      targetId: "ag-partial",
+      status: "cancelled",
+      reason: "cancelled",
+      providerDeleted: true,
+      paseoDeleted: false,
+      nativeClean: true,
+      partialDeletion: true,
+      error: null,
+    },
+    layout: { compact: false, platform: "web" },
+  },
+  {
+    name: "live re-check refused Paseo finish after native delete",
+    snapshotStatus: "completed",
+    resultStatus: "not_archived",
+    receipt: {
+      targetId: "ag-partial",
+      status: "skipped",
+      reason: "not_archived",
+      providerDeleted: true,
+      paseoDeleted: false,
+      nativeClean: true,
+      partialDeletion: true,
+      error: "目标已不再归档",
+    },
+    layout: { compact: true, platform: "ios" },
+  },
+  {
+    name: "Paseo delete failed after native delete",
+    snapshotStatus: "completed",
+    resultStatus: "paseo_failed",
+    receipt: {
+      targetId: "ag-partial",
+      status: "failed",
+      providerDeleted: true,
+      paseoDeleted: false,
+      nativeClean: true,
+      partialDeletion: true,
+      error: "删除 Paseo 记录失败: daemon denied",
+    },
+    layout: { compact: true, platform: "android" },
+  },
+];
+
+test.each(R137_PARTIAL_SCENARIOS)(
+  "R137 ASC-1 UI: $name renders an honest partial-deletion notice and toast on all layouts",
+  async (scenario) => {
+    harness.state.items = [{ ...archivedSession, agentId: "ag-partial", title: "Partial session" }];
+    harness.opStart.mockImplementationOnce(async (input) => ({
+      operation: {
+        ...harness.makeSnapshot(input),
+        status: scenario.snapshotStatus,
+        cleanupResults: [
+          {
+            agentId: "ag-partial",
+            status: scenario.resultStatus,
+            providerDeleted: true,
+            paseoDeleted: false,
+            partialDeletion: true,
+            error: scenario.receipt.error,
+            provider: "dsh",
+            nativeSessionId: "native-ag-partial",
+            receipt: scenario.receipt,
+          },
+        ],
+      },
+    }));
+    const renderer = await renderScreen(scenario.layout);
+    await pressButton(renderer, "永久删除 Partial session");
+    const confirm = renderer.root.findByProps({ label: "确认永久删除" });
+    await act(async () => {
+      confirm.props.onPress();
+    });
+
+    // Toast: must state the permanent native deletion and remaining Paseo finish.
+    const errorCalls = harness.toastError.mock.calls.map((call) => String(call[0]));
+    const shownCalls = harness.toastShow.mock.calls.map((call) => String(call[0]));
+    expect(errorCalls.join("\n")).toContain(R137_PARTIAL_TEXT);
+    const allToasts = [...errorCalls, ...shownCalls].join("\n");
+    expect(allToasts).not.toContain("已取消，未完成");
+    expect(shownCalls.join("\n")).not.toContain("清理已取消，已处理");
+
+    // The retained row keeps the honest detail visible.
+    const row = renderer.root.findByProps({ testID: "archived-session-ag-partial" });
+    expect(row.props.error).toContain(R137_PARTIAL_TEXT);
+    expect(String(row.props.error)).not.toContain("已取消，未完成");
+
+    // Dedicated persistent partial-deletion card (host-native rows, no custom layout).
+    const card = renderer.root.findByProps({ testID: "cleanup-partial-notices" });
+    expect(card.props.label).toContain("部分删除");
+    expect(card.props.hint).toContain("原生数据已永久删除");
+    const noticeRow = renderer.root.findByProps({ testID: "cleanup-partial-0" });
+    expect(noticeRow.props.hint).toContain(R137_PARTIAL_TEXT);
+    // Still no nested ScrollView / self-drawn text on compact layouts.
+    expect(renderer.root.findAllByType("ScrollView" as never)).toHaveLength(0);
+    expect(renderer.root.findAllByType("Text" as never)).toHaveLength(0);
+    await act(async () => renderer.unmount());
+  },
+);
+
+test("R137 ASC-2 UI: a recovered interrupted archived cleanup renders read-only reconciliation without becoming a running task", async () => {
+  const recovery = {
+    operationId: "op-r137-recovered",
+    state: "purging",
+    interrupted: true,
+    reconciledAt: "2026-12-26T08:05:00.000Z",
+    startedAt: "2026-12-26T08:00:00.000Z",
+    knownProgress: { processed: 1, total: 2, succeeded: 1, skipped: 0, failed: 0 },
+    targets: [
+      {
+        agentId: "a1",
+        provider: "dsh",
+        nativeSessionId: "native-a1",
+        journalState: "purging",
+        journalOutcome: null,
+        providerDeleted: false,
+        paseoDeleted: false,
+        partialDeletion: false,
+        paseoRecordPresent: true,
+        nativeInspection: "clean" as const,
+        assessment: "partial_deletion" as const,
+        detail: "原生数据已核实不在（上次清理可能已永久删除），Paseo 记录仍在；未自动删除，重试仅完成剩余收尾",
+      },
+    ],
+    warnings: [],
+  };
+  harness.opStatus.mockImplementationOnce(async () => ({
+    operation: {
+      id: recovery.operationId,
+      kind: "cleanup",
+      status: "interrupted",
+      startedAt: recovery.startedAt,
+      finishedAt: null,
+      cancelRequested: false,
+      progress: {
+        phase: "finalizing",
+        processed: 1,
+        total: 2,
+        succeeded: 1,
+        skipped: 0,
+        failed: 0,
+        detail: "上次清理被中断，已完成只读对账（不会自动删除）",
+      },
+      error: null,
+      auditReport: null,
+      repairReport: null,
+      cleanupResults: null,
+      cleanupSummary: null,
+      agentIds: ["a1"],
+      archivedCleanupRecovery: recovery,
+    },
+  }));
+  const renderer = await renderScreen({ compact: true, platform: "ios" });
+  const banner = renderer.root.findByProps({ testID: "archived-cleanup-recovery" });
+  expect(banner.props.label).toBe("上次清理被中断（已处理 1 / 2 项）");
+  expect(banner.props.hint).toContain("不会自动删除");
+  const target = renderer.root.findByProps({ testID: "archived-cleanup-recovery-target-0" });
+  expect(target.props.label).toContain("a1");
+  expect(target.props.label).toContain("部分删除");
+  expect(target.props.hint).toContain("原生数据已核实不在");
+  // Not a running task: no progress cancel control, refresh remains enabled, no toast.
+  expect(renderer.root.findAllByProps({ testID: "cleanup-operation-cancel" })).toHaveLength(0);
+  expect(renderer.root.findByProps({ accessibilityLabel: "刷新已归档会话" }).props.disabled).toBe(false);
+  expect(harness.toastError).not.toHaveBeenCalled();
+  expect(harness.toastShow).not.toHaveBeenCalled();
+  expect(renderer.root.findAllByType("ScrollView" as never)).toHaveLength(0);
+  expect(renderer.root.findAllByType("Text" as never)).toHaveLength(0);
   await act(async () => renderer.unmount());
 });
