@@ -46,7 +46,7 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
-### Unreleased
+### v0.7.18（2026-12-27）
 
 - **R141 r15 共享私有文本脱敏母版与发布门禁同步（派单 242-R141，独立分支 `chore/r141-sync-gates` 基于 `main` `44f7cc1f`，2026-12-27，不升版本号、不发版；现行口径取代此前 R98）**：经母仓 `node scripts/sync-gates.mjs --apply --repos archived-session-cleanup` 精准同步，`shared/private-text-redaction.ts` 对齐 R141 r15 晋升母版（母仓 `8f8986c1`，LF 287,019 B，SHA-256 `b3781963ebe1a7f1499e0ac3f20822ee302c7f64422faff2eb8635321c5b7646`），修复 URL 密码脱敏泄漏等；`server/__fixtures__/path-redaction-vectors.json` 对齐统一向量 1,892 条（LF 619,511 B，SHA-256 `32d41b4f0b0aaafaa7ffbdff4da8b608f526ac70a7a36cb358a4187ab6884264`）；`scripts/release.mjs`（22,541 B，SHA-256 `e9030585addf208c9697b5cc21351a64438b8be6285352a2e2c8894af4ad9ccb`）与 `scripts/release-selftest.mjs`（35,833 B，SHA-256 `23353302b15008be1c13ee1ec34a5a3ebb95c3febaa7385b337a4be484e162d6`）同步到 `8f8986c1` 模板（发布脚本补齐目标版本树检查等发布前校验）。本仓仅共享运行时脱敏模块、发布/自测脚本与向量夹具变更，无生产业务代码改动；`shared/private-text-redaction.ts` 经 `shared/sanitize.ts`、`server/rpc-sanitize.ts`、`server/audit/audit-log.ts` 与 `server/local-daemon-connection.ts` 进入运行时代码，行为随母版收紧，需随下一次正式发版生效。测试侧仅按新母版契约适配：共享向量计数 560→1,892，`r141*` 凭据/邮箱向量移出 path-only `redactAbsolutePaths` 子集（仍由共享权威 parity 与 display/log/RPC 漏斗逐条验收），隐私 `mustNotContain` 断言零删减，`REQUIREMENTS.md` 中该夹具计数测试的绑定标题同步更新；生产业务源码零改动。
 
