@@ -8,8 +8,10 @@
  * 228-B stage 2 synced the 228-M master and advanced it to 487 (12 new d228m-* PEM
  * private-key whole-block / preserved public-block vectors). The 232 final closeout
  * synced the approved 229-1 master (`70c3f6ab…`) and its 560-vector fixture (73 new
- * d229-* U1/U2/P2/network/cap vectors); every privacy mustNotContain assertion is kept
- * verbatim and shared parity additionally checks each vector's `expectedOutput`.
+ * d229-* U1/U2/P2/network/cap vectors); R141 r15 advanced the fixture to 1,892 vectors
+ * (r141-* / r141r2..r15 URL-credential, quoted-local/e-mail and release-gate vectors).
+ * Every privacy mustNotContain assertion is kept verbatim and shared parity additionally
+ * checks each vector's `expectedOutput`.
  * `shared/private-text-redaction.ts` is the single authority for path, credential and
  * e-mail redaction (including whole PEM private-key blocks). This repo's funnels
  * (`shared/sanitize.ts`) delegate to it with the repo's own placeholders and no
@@ -18,7 +20,7 @@
  *   e-mail → `<EMAIL>`, strict 500 cap with `…[truncated]`.
  *
  * Coverage:
- *  1. fixture integrity (560 unique vectors copied inside the repo);
+ *  1. fixture integrity (1,892 unique vectors copied inside the repo);
  *  2. shared-authority parity: `redactPrivateText(input, vector.options)` satisfies
  *     every vector's mustNotContain / mustContain / expectedOutput / idempotency;
  *  3. repo pure `redactAbsolutePaths` over the path-only vectors;
@@ -56,7 +58,7 @@ const fixture = JSON.parse(
   readFileSync(new URL("./__fixtures__/path-redaction-vectors.json", import.meta.url), "utf8"),
 ) as { vectors: Vector[] };
 const vectors = fixture.vectors;
-const EXPECTED_VECTORS = 560;
+const EXPECTED_VECTORS = 1892;
 
 // This repo's placeholders differ from the shared defaults used in the fixture's
 // mustContain expectations. Only placeholder spellings are mapped; secret/path
@@ -88,7 +90,7 @@ const REPO_FUNNEL_VECTORS = vectors.filter(
 // 229-1 added 73 `d229-*` e-mail/network/cap vectors plus reversed the d213-nonemail
 // asset expectations to masking; they are covered by shared parity and the applicable
 // display/log/RPC funnels, never by the path-only function.
-const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-|d213-nonemail-|d217-|d220m-|d224-|d228m-|d229-)/;
+const NON_PATH_VECTOR = /^(?:cred-|rw1-|d144-|email-|m03-|d213-email-|d213-nonemail-|d217-|d220m-|d224-|d228m-|d229-|r141)/;
 
 // A long CJK prefix (not a secret-like ASCII run, no path start) so the path
 // straddles the 500-char display cap. Two offsets bracket the boundary.
@@ -106,7 +108,7 @@ function expectKept(text: string, expected: string[], vector: Vector, label = ""
 }
 
 describe("path-redaction vectors: fixture integrity", () => {
-test("the copied fixture carries all 560 shared vectors", () => {
+test("the copied fixture carries all 1892 shared vectors", () => {
     expect(vectors).toHaveLength(EXPECTED_VECTORS);
     expect(new Set(vectors.map((vector) => vector.id)).size).toBe(EXPECTED_VECTORS);
     // The first 20 synthetic samples from dispatch 139/140-B are the stable prefix.
