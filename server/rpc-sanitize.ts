@@ -149,9 +149,13 @@ export function handleSanitizedSubscription<C extends PluginSubscriptionContract
     input: unknown,
     context: PluginSubscriptionContext<unknown>,
   ): void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)> => {
+    // R218 / D-A6: forward the host context LOSSLESSLY (spread), overriding
+    // only the sanitizing `push` wrapper. Hand-writing `{ paseo, signal, push }`
+    // dropped 0.23.0's required `account` and `origin` (and any future host
+    // fields). The spread is valid under the 0.22.4 typings too because all
+    // known members are carried over; extra runtime fields survive untouched.
     const safeContext: PluginSubscriptionContext<SubscriptionEvent<C>> = {
-      paseo: context.paseo,
-      signal: context.signal,
+      ...context,
       push: async (event: SubscriptionEvent<C>) => {
         await context.push(redactDiagnosticFields(event));
       },

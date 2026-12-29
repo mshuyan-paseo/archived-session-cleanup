@@ -400,6 +400,7 @@ describe("R137 ASC-2 archived cleanup durable purging intent", () => {
 
   it("OperationManager exposes a recovered interrupted cleanup snapshot without pretending it is still running", async () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: NOW,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as never,

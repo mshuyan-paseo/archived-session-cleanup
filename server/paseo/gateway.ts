@@ -15,9 +15,12 @@
  *    paginator for a GIVEN API — the cross-host modules use it with the
  *    remote `hosts.client` API (whose capabilities the remote host controls;
  *    projectless entries stay an upstream boundary there, documented in
- *    OVERVIEW.md). The official `context.paseo: PaseoApi` is retained for
- *    hooks / config / hosts and single-target `refreshAgent` (a single-agent
- *    fetch is not compat-filtered, so refresh works for projectless agents).
+ *    OVERVIEW.md). The host-provided `PaseoApi` (`context.paseo` / 0.23.0+
+ *    `server.paseo`) is retained for RPC work (config / hosts / single-target
+ *    `refreshAgent`; a single-agent fetch is not compat-filtered, so refresh
+ *    works for projectless agents). R218: on 0.23.0+ RPC `context.paseo` is
+ *    caller-scoped and only valid inside that handler; background tasks use
+ *    the long-lived `server.paseo` resolved once in `index.server.ts`.
  *  - `deleteAgent` fills a documented SDK gap: the high-level `PaseoApi` does
  *    not yet expose it. It uses ONE managed local lean host client
  *    (`createLeanHostClient` from `@getpaseo/client/node/lean`; lazy connect
@@ -44,9 +47,11 @@
  *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
  *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
  *    `GatewayDaemonEvent` types are unchanged. Background work that needs a
- *    `PaseoApi` (the cross-host reclaimer's hosts.list / hosts.client) reuses
- *    the official `context.paseo` handed to the `agent.archive.after` hook
- *    instead of a second API instance.
+ *    `PaseoApi` (the cross-host reclaimer's hosts.list / hosts.client,
+ *    operation-manager audit/repair/cleanup tasks) uses the long-lived service
+ *    API resolved once in `contribute()` — `server.paseo` on 0.23.0+, or the
+ *    transitional 0.22.4 legacy capture when `server.paseo` is absent — never
+ *    a stored RPC/hook `context.paseo` from a 0.23.0+ host.
  *  - `resolveWorkspaceStatuses` (W3, Paseo 0.21.3+) replaces the former
  *    read-only `projects/workspaces.json` projection: active membership comes
  *    from a fully paginated official `paseo.workspaces.list` (background

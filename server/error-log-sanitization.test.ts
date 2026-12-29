@@ -157,11 +157,12 @@ describe("89-A R3-G1-03 display/result error exits converge on redact + cap", ()
 
   test("operation-manager failed snapshot.error is redacted, never the raw engine error", async () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as never,
       createCleanupDependencies: () =>
         ({ gateway: { listLocalAgents: async () => { throw new Error(SECRET_CLI); } } as never, engine: {} as never }) as never,
     });
-    const snap = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const snap = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     let cur = manager.status(snap.id)!;
     while (cur.status === "running") {
       await new Promise((resolve) => setTimeout(resolve, 5));

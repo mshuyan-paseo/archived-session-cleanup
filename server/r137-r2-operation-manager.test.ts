@@ -95,6 +95,7 @@ function makeManager(engineOverride?: { cleanupArchived: (record: ArchivedRecord
     cleanupArchived: vi.fn(async (record: ArchivedRecord) => deletedReceipt(record.id)),
   };
   return createOperationManager({
+    getPaseo: () => ({}) as never,
     now: NOW,
     createAuditDependencies: () => ({}) as AuditDependencies,
     createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -108,7 +109,7 @@ function makeManager(engineOverride?: { cleanupArchived: (record: ArchivedRecord
 describe("R137 r2 / R137-1 operation generation blocks late recovery overwrite", () => {
   it("a startup recovery arriving AFTER a new cleanup reached a terminal snapshot never clobbers cleanupResults/cleanupSummary", async () => {
     const manager = makeManager();
-    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     const done = await waitTerminal(manager, started.id);
     expect(done.status).toBe("completed");
     expect(done.cleanupResults).toHaveLength(1);
@@ -146,7 +147,7 @@ describe("R137 r2 / R137-1 operation generation blocks late recovery overwrite",
       }),
     });
     // The service contains engine exceptions defensively and still completes with a failed row.
-    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     const done = await waitTerminal(manager, started.id);
     expect(done.status).toBe("completed");
     expect(done.cleanupResults?.[0]).toMatchObject({ agentId: "a1", status: "provider_failed" });
@@ -157,7 +158,7 @@ describe("R137 r2 / R137-1 operation generation blocks late recovery overwrite",
     expect(manager.status()?.archivedCleanupRecovery).toBeUndefined();
 
     // A rejected/invalid start was NOT accepted and therefore must not lock recovery out.
-    expect(() => manager.start({ kind: "cleanup", agentIds: [] }, {} as never)).toThrow();
+    expect(() => manager.start({ kind: "cleanup", agentIds: [] })).toThrow();
   });
 
   it("recovery is accepted only before any real operation was accepted in this process", () => {
@@ -175,7 +176,7 @@ describe("R137 r2 / R137-1 operation generation blocks late recovery overwrite",
     expect(manager.status()?.archivedCleanupRecovery?.operationId).toBe("op-early-recovery");
     // A real operation is accepted afterwards and replaces the synthetic snapshot;
     // a duplicate late recovery can never overwrite it later.
-    const next = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const next = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     expect(manager.status()?.id).toBe(next.id);
     expect(manager.status()?.status).not.toBe("interrupted");
     maybeReport.call(manager, recoveryFor("op-early-recovery"));
@@ -211,6 +212,7 @@ describe("R137 r2 / R137-5 OperationManager terminal settlement hook (production
   it("onOperationSettled is invoked exactly once with a terminal snapshot for real completed work", async () => {
     const settled = vi.fn();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: NOW,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -220,7 +222,7 @@ describe("R137 r2 / R137-5 OperationManager terminal settlement hook (production
       }),
       onOperationSettled: settled,
     });
-    const started = manager.start({ kind: "cleanup", agentIds: ["not-found"] }, {} as never);
+    const started = manager.start({ kind: "cleanup", agentIds: ["not-found"] });
     const done = await waitTerminal(manager, started.id);
     expect(done.status).toBe("completed");
     expect(settled).toHaveBeenCalledTimes(1);
@@ -238,6 +240,7 @@ describe("R137 r2 / R137-5 OperationManager terminal settlement hook (production
       throw new Error("hook failed Bearer top-secret-r137 token=raw-secret");
     });
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: NOW,
       createAuditDependencies: () => {
         throw new Error("audit deps failure");
@@ -245,7 +248,7 @@ describe("R137 r2 / R137-5 OperationManager terminal settlement hook (production
       createCleanupDependencies: () => ({}) as never,
       onOperationSettled: settled,
     });
-    const started = manager.start({ kind: "audit" }, {} as never);
+    const started = manager.start({ kind: "audit" });
     const done = await waitTerminal(manager, started.id);
     expect(done.status).toBe("failed");
     expect(settled).toHaveBeenCalledTimes(1);

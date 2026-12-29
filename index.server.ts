@@ -90,6 +90,32 @@ async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
 }
 
 export default function contribute(server: PluginServerContext) {
+  // R218 / D-A5 / S-A1: resolve the plugin's long-lived service identity ONCE.
+  // Paseo 0.23.0+ exposes it as `server.paseo` for the whole contribution;
+  // a handler's `context.paseo` is caller-scoped and disposed when that RPC
+  // returns, so it may only be used for awaited work INSIDE the handler. On
+  // 0.22.4 (no `server.paseo`) keep the original plugin-level singleton as a
+  // transitional fallback: prefer the archive hook's long-lived API, or the
+  // legacy RPC context captured once when no hook has fired yet.
+  const servicePaseo: PaseoApi | undefined = (server as PluginServerContext & { paseo?: PaseoApi }).paseo;
+  let legacyHookPaseo: PaseoApi | null = null;
+  let legacyRpcPaseo: PaseoApi | null = null;
+  const captureLegacyHookPaseo = (contextPaseo: PaseoApi): void => {
+    if (servicePaseo) return;
+    legacyHookPaseo = contextPaseo;
+  };
+  const captureLegacyRpcPaseo = (contextPaseo: PaseoApi): void => {
+    if (servicePaseo || legacyRpcPaseo) return;
+    legacyRpcPaseo = contextPaseo;
+  };
+  const resolveBackgroundPaseo = (
+    missingMessage = "Paseo service API is not available (server.paseo is missing and no legacy context was captured)",
+  ): PaseoApi => {
+    const api = servicePaseo ?? legacyHookPaseo ?? legacyRpcPaseo;
+    if (!api) throw new Error(missingMessage);
+    return api;
+  };
+
   const gateway = createPaseoGateway();
   // 229-5: the ONLY residual store is the committed v2 ledger. The old
   // v1 queue store and its in-memory generation tokens are gone.
@@ -99,14 +125,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const guard = createArchiveGuard();
 
-  let hookApi: PaseoApi | null = null;
   const reclaimer = createCrossHostReclaimer({
-    getLocalApi: async () => {
-      if (!hookApi) {
-        throw new Error("agent.archive.after hook has not provided a Paseo API yet");
-      }
-      return hookApi;
-    },
+    getLocalApi: async () =>
+      resolveBackgroundPaseo("agent.archive.after hook has not provided a Paseo API yet"),
     gateway,
     guard,
   });
@@ -174,7 +195,9 @@ export default function contribute(server: PluginServerContext) {
       return undefined;
     }),
     server.addHook("agent.archive.after", async ({ agent }, context) => {
-      hookApi = context.paseo;
+      // 0.22.4 transitional only: on 0.23.0+ `server.paseo` is authoritative
+      // and the hook's caller-scoped API is never stored for background use.
+      if (!servicePaseo) captureLegacyHookPaseo(context.paseo);
       void reclaimer.reclaimChildrenOfArchivedParent(agent.id).catch((error) =>
         console.warn("[archived-session-cleanup] cross-host reclaim failed", agent.id, sanitizeErrorForLog(error)),
       );
@@ -217,6 +240,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const operationManager = createOperationManager({
+    getPaseo: () => resolveBackgroundPaseo(),
     onOperationSettled: () => convergence.notifyBatchSettled(),
     createAuditDependencies: ({ paseo, signal, onProgress }) => ({
       paseo,
@@ -298,6 +322,7 @@ export default function contribute(server: PluginServerContext) {
   })();
 
   handleSanitized(server, listArchivedSessions, async (_input, context) => ({
+    // Allowed: awaited service read inside the handler lifetime; never stored.
     items: await listArchivedSessionsService(context.paseo, gateway),
   }));
 
@@ -307,9 +332,12 @@ export default function contribute(server: PluginServerContext) {
     return { receipt };
   });
 
-  handleSanitized(server, startOperationRpc, async (input, context) => ({
-    operation: operationManager.start(input, context.paseo),
-  }));
+  handleSanitized(server, startOperationRpc, async (input, context) => {
+    // 0.22.4 transitional capture only; 0.23.0+ never forwards this scoped API
+    // to the background manager (which resolves server.paseo itself).
+    if (!servicePaseo) captureLegacyRpcPaseo(context.paseo);
+    return { operation: operationManager.start(input) };
+  });
 
   handleSanitized(server, getOperationStatusRpc, async ({ operationId }) => ({
     operation: operationManager.status(operationId),

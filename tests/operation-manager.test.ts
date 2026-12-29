@@ -109,6 +109,7 @@ afterEach(async () => {
 describe("232-B operation manager", () => {
   it("validates the residual confirmation gate at start (no snapshot is created on refusal)", () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
@@ -116,7 +117,6 @@ describe("232-B operation manager", () => {
     expect(() =>
       manager.start(
         { kind: "repair", categories: ["uncleanedNativeResiduals"], dryRun: false },
-        paseo,
       ),
     ).toThrow(HARD_DELETE_CONFIRM_ERROR);
     expect(() =>
@@ -127,7 +127,6 @@ describe("232-B operation manager", () => {
           dryRun: false,
           confirmTargetIds: ["agent-a"],
         },
-        paseo,
       ),
     ).toThrow(RESIDUAL_CONFIRMATION_REQUIRED_ERROR);
     expect(manager.status()).toBeNull();
@@ -135,29 +134,30 @@ describe("232-B operation manager", () => {
 
   it("rejects empty / over-limit cleanup target lists", () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
-    expect(() => manager.start({ kind: "cleanup", agentIds: [] }, {} as never)).toThrow();
+    expect(() => manager.start({ kind: "cleanup", agentIds: [] })).toThrow();
     expect(() =>
-      manager.start({ kind: "cleanup", agentIds: Array.from({ length: 2001 }, (_, i) => `a${i}`) }, {} as never),
+      manager.start({ kind: "cleanup", agentIds: Array.from({ length: 2001 }, (_, i) => `a${i}`) }),
     ).toThrow(/不能超过/);
   });
 
   it("240-J-r2: rejects missing or empty confirmTargetIds for every irreversible category at start", () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
     const paseo = {} as never;
     for (const category of ["ephemeralOrphans", "uncleanedNativeResiduals"] as const) {
       expect(() =>
-        manager.start({ kind: "repair", categories: [category], dryRun: false } as never, paseo),
+        manager.start({ kind: "repair", categories: [category], dryRun: false } as never),
       ).toThrow(HARD_DELETE_CONFIRM_ERROR);
       expect(() =>
         manager.start(
           { kind: "repair", categories: [category], dryRun: false, confirmTargetIds: [] } as never,
-          paseo,
         ),
       ).toThrow(HARD_DELETE_CONFIRM_ERROR);
     }
@@ -166,7 +166,6 @@ describe("232-B operation manager", () => {
     expect(() =>
       manager.start(
         { kind: "repair", categories: ["uncleanedNativeResiduals"], dryRun: false, confirmTargetIds: ["agent-a"] },
-        paseo,
       ),
     ).toThrow(RESIDUAL_CONFIRMATION_REQUIRED_ERROR);
     expect(manager.status()).toBeNull();
@@ -174,6 +173,7 @@ describe("232-B operation manager", () => {
 
   it("240-J-r2: rejects malformed residual refs and out-of-range generations at start before any snapshot", () => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
@@ -195,7 +195,7 @@ describe("232-B operation manager", () => {
     ];
     for (const confirmResidualRefs of invalidRefs) {
       expect(() =>
-        manager.start({ ...base, confirmResidualRefs } as never, paseo),
+        manager.start({ ...base, confirmResidualRefs } as never),
       ).toThrow(/valid confirmResidualRefs/);
       expect(manager.status()).toBeNull();
     }
@@ -209,7 +209,6 @@ describe("232-B operation manager", () => {
           dryRun: true,
           confirmResidualRefs: [{ recordId: "r-1", generation: 0 }],
         } as never,
-        paseo,
       ),
     ).toThrow(/valid confirmResidualRefs/);
     expect(manager.status()).toBeNull();
@@ -229,6 +228,7 @@ describe("232-B operation manager", () => {
     ],
   ])("240-J-r2: rejects over-limit repair %s directly at start", (field, makeArray) => {
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
@@ -240,7 +240,7 @@ describe("232-B operation manager", () => {
       confirmResidualRefs: [{ recordId: "r-1", generation: 1 }],
       [field]: makeArray(),
     };
-    expect(() => manager.start(input as never, {} as never)).toThrow(/不能超过/);
+    expect(() => manager.start(input as never)).toThrow(/不能超过/);
     expect(manager.status()).toBeNull();
   });
 
@@ -248,6 +248,7 @@ describe("232-B operation manager", () => {
     const { ledger, cleanup } = await tempLedger();
     cleanupLog.push(cleanup);
     const manage = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: isoClock().now,
       createAuditDependencies: (): AuditDependencies => ({
         paseo: {} as never,
@@ -266,7 +267,7 @@ describe("232-B operation manager", () => {
     const op = manage.start({
       kind: "repair",
       categories: ["orphanWorkspaceAgents"],
-    } as never, {} as never);
+    } as never);
     expect(op.dryRun).toBe(true);
     for (let i = 0; i < 30 && manage.status(op.id)!.status === "running"; i += 1) {
       await new Promise((resolve) => setImmediate(resolve));
@@ -290,6 +291,7 @@ describe("232-B operation manager", () => {
     };
     const clock = isoClock();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: clock.now,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -298,10 +300,10 @@ describe("232-B operation manager", () => {
         signal,
       }),
     });
-    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const started = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     expect(started).toMatchObject({ kind: "cleanup", status: "running", agentIds: ["a1"] });
     expect(manager.start.bind(manager)).toBeInstanceOf(Function);
-    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(OPERATION_BUSY_ERROR);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] })).toThrow(OPERATION_BUSY_ERROR);
     // status returns a deep copy.
     const snapshot = manager.status(started.id)!;
     snapshot.cancelRequested = true;
@@ -346,6 +348,7 @@ describe("232-B operation manager", () => {
     });
     const clock = isoClock();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: clock.now,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -354,7 +357,7 @@ describe("232-B operation manager", () => {
         signal,
       }),
     });
-    const op = manager.start({ kind: "cleanup", agentIds: ["a1", "a2"] }, {} as never);
+    const op = manager.start({ kind: "cleanup", agentIds: ["a1", "a2"] });
     // codex is the serial external-CLI lane: the first item reaches the engine
     // and waits there; the second has not been started yet.
     await flush();
@@ -389,6 +392,7 @@ describe("232-B operation manager", () => {
       }),
     };
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: isoClock().now,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -397,7 +401,7 @@ describe("232-B operation manager", () => {
         signal,
       }),
     });
-    const op = manager.start({ kind: "cleanup", agentIds: ids }, {} as never);
+    const op = manager.start({ kind: "cleanup", agentIds: ids });
     await flush();
     // dsh/claude/no-persistence targets share the bounded pool (4 active max).
     expect(started).toEqual(["a1", "a2", "a3", "a4"]);
@@ -433,6 +437,7 @@ describe("232-B operation manager", () => {
       }),
     };
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: isoClock().now,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -441,7 +446,7 @@ describe("232-B operation manager", () => {
         signal,
       }),
     });
-    const op = manager.start({ kind: "cleanup", agentIds: ids }, {} as never);
+    const op = manager.start({ kind: "cleanup", agentIds: ids });
     await flush();
     expect(started).toEqual(["a1", "a2", "a3", "a4"]);
     let disposed = false;
@@ -460,7 +465,7 @@ describe("232-B operation manager", () => {
     expect(engine.cleanupArchived).toHaveBeenCalledTimes(4);
     expect(done.cleanupResults?.map((row) => row.agentId)).toEqual(["a1", "a2", "a3", "a4"]);
     expect(done.cleanupResults?.every((row) => row.status === "deleted")).toBe(true);
-    expect(() => manager.start({ kind: "cleanup", agentIds: ["late"] }, {} as never)).toThrow(/插件已停止/);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["late"] })).toThrow(/插件已停止/);
   });
 
   it("240-J-r2 cancel during background residual repair: the admitted target settles truthfully, later confirmed refs never start", async () => {
@@ -480,6 +485,7 @@ describe("232-B operation manager", () => {
     });
     const cleanupEphemeral = vi.fn();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: isoClock().now,
       createAuditDependencies: ({ signal, onProgress }): AuditDependencies => ({
         paseo: {} as never,
@@ -503,7 +509,6 @@ describe("232-B operation manager", () => {
         confirmTargetIds: ["agent-0", "agent-1", "agent-2"],
         confirmResidualRefs: refs,
       },
-      {} as never,
     );
     for (let i = 0; i < 50 && started.length === 0; i += 1) {
       await new Promise((resolve) => setImmediate(resolve));
@@ -547,6 +552,7 @@ describe("232-B operation manager", () => {
       return receipt(`agent-${index}`, { ref: { recordId, generation }, paseoDeleted: false });
     });
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: isoClock().now,
       createAuditDependencies: ({ signal, onProgress }): AuditDependencies => ({
         paseo: {} as never,
@@ -570,7 +576,6 @@ describe("232-B operation manager", () => {
         confirmTargetIds: ["agent-0", "agent-1", "agent-2"],
         confirmResidualRefs: refs,
       },
-      {} as never,
     );
     for (let i = 0; i < 50 && started.length === 0; i += 1) {
       await new Promise((resolve) => setImmediate(resolve));
@@ -604,7 +609,6 @@ describe("232-B operation manager", () => {
           confirmTargetIds: ["agent-0"],
           confirmResidualRefs: [refs[0]!],
         },
-        {} as never,
       ),
     ).toThrow(/插件已停止/);
   });
@@ -617,6 +621,7 @@ describe("232-B operation manager", () => {
     const clock = isoClock();
     let seenRefs: unknown;
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: clock.now,
       createAuditDependencies: (): AuditDependencies => ({
         paseo: {} as never,
@@ -645,7 +650,6 @@ describe("232-B operation manager", () => {
         categories: ["uncleanedNativeResiduals"],
         dryRun: true,
       },
-      {} as never,
     );
     for (let i = 0; i < 30 && manager.status(op.id)!.status === "running"; i += 1) {
       await new Promise((resolve) => setImmediate(resolve));
@@ -672,6 +676,7 @@ describe("232-B operation manager", () => {
     };
     const clock = isoClock();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: clock.now,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -680,9 +685,9 @@ describe("232-B operation manager", () => {
         signal,
       }),
     });
-    const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+    const op = manager.start({ kind: "cleanup", agentIds: ["a1"] });
     await flush();
-    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(OPERATION_BUSY_ERROR);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] })).toThrow(OPERATION_BUSY_ERROR);
     let disposed = false;
     const pending = manager.dispose().then(() => {
       disposed = true;
@@ -697,7 +702,7 @@ describe("232-B operation manager", () => {
       status: "deleted",
       receipt: { status: "deleted" },
     });
-    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never)).toThrow(/插件已停止/);
+    expect(() => manager.start({ kind: "cleanup", agentIds: ["a1"] })).toThrow(/插件已停止/);
   });
 
   it("dispose waits at most OPERATION_DISPOSE_WAIT_MS for committed work; timeout leaves the task truthful, never faked", async () => {
@@ -717,6 +722,7 @@ describe("232-B operation manager", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       const manager = createOperationManager({
+        getPaseo: () => ({}) as never,
         now: clock.now,
         createAuditDependencies: () => ({}) as AuditDependencies,
         createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -725,7 +731,7 @@ describe("232-B operation manager", () => {
           signal,
           }),
       });
-      const op = manager.start({ kind: "cleanup", agentIds: ["a1"] }, {} as never);
+      const op = manager.start({ kind: "cleanup", agentIds: ["a1"] });
       await vi.advanceTimersByTimeAsync(0);
       let disposed = false;
       const disposedPromise = manager.dispose().then(() => {
@@ -759,6 +765,7 @@ describe("232-B operation manager", () => {
     cleanupLog.push(cleanup);
     const clock = isoClock();
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: clock.now,
       createAuditDependencies: (): AuditDependencies => ({
         paseo: {} as never,
@@ -774,7 +781,7 @@ describe("232-B operation manager", () => {
       }),
       createCleanupDependencies: () => ({}) as CleanupSessionsDependencies,
     });
-    const op = manager.start({ kind: "audit" }, {} as never);
+    const op = manager.start({ kind: "audit" });
     for (let i = 0; i < 30 && manager.status(op.id)!.status === "running"; i += 1) {
       await new Promise((resolve) => setImmediate(resolve));
     }

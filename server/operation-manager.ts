@@ -6,11 +6,17 @@
  * every plugin RPC at 30 seconds and never sends a cancellation signal to the
  * plugin, so a long synchronous repair/cleanup RPC was rejected by the host
  * while the plugin kept deleting in the background (false failure + unbounded
- * runaway). The verified long-lived platform contract is that `context.paseo`
- * handed to `server.handle` points at the plugin-level singleton
- * `createPaseoApi(daemonClient)` which stays alive after a single RPC returns
- * until the plugin is unloaded — so the plugin server can host the long work
- * itself:
+ * runaway). The plugin server hosts the long work itself on a LONG-LIVED
+ * service identity PaseoApi:
+ *  - Paseo 0.23.0+: `server.paseo` (the plugin's service-account API, alive
+ *    for the whole contribution). A handler's `context.paseo` is CALLER-SCOPED
+ *    and is disposed as soon as the RPC handler promise settles — it must
+ *    never be stored or handed to a background task (R218 / D-A5 / S-A1).
+ *  - Paseo 0.22.4 (transitional, no `server.paseo`): the original plugin-level
+ *    singleton captured once from the long-lived archive hook / legacy RPC
+ *    context is kept until every host is upgraded.
+ * The manager resolves its service API through `getPaseo` (injected by
+ * `index.server.ts`) and `start` accepts NO caller API at all:
  *
  *  - `start` validates input + the single-flight mutex, creates the
  *    AbortController and the initial `running` snapshot, kicks off the async
@@ -76,6 +82,7 @@ export { OPERATION_TARGETS_ERROR, RESIDUAL_REF_INVALID_ERROR };
 export const OPERATION_DISPOSE_WAIT_MS = 5_000;
 
 export interface OperationExecutionContext {
+  /** Long-lived service API resolved by the manager for this background task. */
   paseo: PaseoApi;
   signal: AbortSignal;
   onProgress: (update: Partial<OperationProgress>) => void;
@@ -84,6 +91,12 @@ export interface OperationExecutionContext {
 }
 
 export interface OperationManagerOptions {
+  /**
+   * R218 / D-A5 / S-A1: resolves the long-lived plugin service API for the
+   * background task (`server.paseo` on 0.23.0+, the transitional 0.22.4
+   * capture when absent). Never an RPC caller-scoped `context.paseo`.
+   */
+  getPaseo: () => PaseoApi;
   /**
    * Builds the audit/repair engine dependencies for one task (gateway,
    * pendingStore, guarded archiveAgent, launchResolver, env…). Supplied by
@@ -110,7 +123,7 @@ export interface OperationManagerOptions {
 
 export interface OperationManager {
   /** Synchronous <50ms registration; returns a deep copy of the snapshot. */
-  start(input: OperationStartRequest, paseo: PaseoApi): OperationSnapshot;
+  start(input: OperationStartRequest): OperationSnapshot;
   /** Current/latest snapshot; omitted id returns it, unknown id returns null. */
   status(operationId?: string): OperationSnapshot | null;
   /** Cooperative cancel; terminal snapshots are returned unchanged, no throw. */
@@ -164,7 +177,6 @@ export function createOperationManager(options: OperationManagerOptions): Operat
   async function execute(
     entry: OperationEntry,
     input: OperationStartRequest,
-    paseo: PaseoApi,
   ): Promise<void> {
     const { signal } = entry.controller;
     const snapshot = entry.snapshot;
@@ -172,6 +184,9 @@ export function createOperationManager(options: OperationManagerOptions): Operat
       Object.assign(snapshot.progress, update);
     };
     try {
+      // Resolved from the long-lived service identity, never from the caller's
+      // short-lived RPC handler context.
+      const paseo = options.getPaseo();
       if (input.kind === "audit") {
         const report = await runConsistencyAudit(
           options.createAuditDependencies({ paseo, signal, onProgress, operationId: snapshot.id }),
@@ -234,7 +249,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     }
   }
 
-  function start(input: OperationStartRequest, paseo: PaseoApi): OperationSnapshot {
+  function start(input: OperationStartRequest): OperationSnapshot {
     if (disposed) throw new Error("插件已停止，无法启动新任务");
     if (current && current.snapshot.status === "running") {
       throw new Error(OPERATION_BUSY_ERROR);
@@ -309,7 +324,7 @@ export function createOperationManager(options: OperationManagerOptions): Operat
     };
     const entry: OperationEntry = { snapshot, controller, settled: Promise.resolve() };
     // execute() never rejects; the settled promise is awaited by dispose().
-    entry.settled = execute(entry, input, paseo);
+    entry.settled = execute(entry, input);
     current = entry;
     return copy(snapshot);
   }

@@ -336,6 +336,7 @@ describe("R137 ASC-1 archived cleanup: provider already deleted, Paseo finish di
       listLocalAgents: vi.fn(async () => [paseoRecord("arch-1"), paseoRecord("arch-2")]),
     };
     const manager = createOperationManager({
+      getPaseo: () => ({}) as never,
       now: NOW,
       createAuditDependencies: () => ({}) as AuditDependencies,
       createCleanupDependencies: ({ signal }): CleanupSessionsDependencies => ({
@@ -344,7 +345,7 @@ describe("R137 ASC-1 archived cleanup: provider already deleted, Paseo finish di
         signal,
       }),
     });
-    const started = manager.start({ kind: "cleanup", agentIds: ["arch-1", "arch-2"] }, {} as never);
+    const started = manager.start({ kind: "cleanup", agentIds: ["arch-1", "arch-2"] });
     let done: OperationSnapshot | null = null;
     for (let i = 0; i < 100; i += 1) {
       done = manager.status(started.id);
