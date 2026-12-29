@@ -46,7 +46,7 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
-### Unreleased（R223 Wave 2B，2026-12-30，目标版本 v0.8.0，当前 package version 保持 0.7.20）
+### Unreleased
 
 - **SDK 与宿主底线对齐真实 Paseo 0.23.0**：`@getpaseo/plugin`、`@getpaseo/client`、`@getpaseo/protocol` 由精确 `0.22.4` 升至精确 `0.23.0`（lockfile 传递 `@getpaseo/relay` 同步 `0.23.0`），`paseo-plugin.json requirements.paseo` 抬升 `>=0.23.0`，保留 `ws` / `@types/ws` 供托管 lean gateway 使用；`package.json` 的 `version` 保持 `0.7.20`（不提前 bump，由发版脚本统一写入 `0.8.0`），`scripts/**` 零改动，不发版、不推 `main`/`dev`。
 - **S-A4 暂缓（一手源码反证）**：撤回「退役自管 opted-in lean 客户端」动作并完整保留 `server/paseo/gateway.ts` 的 `capabilities: { projectless_workspaces: true }` 通道。真实本机 0.23.0 `app.asar` 与 npm 0.23.0 运行时代码逐字节一致：`@getpaseo/server` 的 `plugin-process.js` 为插件 `server.paseo` 固定 `capabilities: SDK_CLIENT_CAPABILITIES`，而 `@getpaseo/client@0.23.0` 的 `SDK_CLIENT_CAPABILITIES` 只有 `workspaceArchiveWarnings` / `providerSubagentArchive`，不含 `projectless_workspaces`；宿主 `session.js` 据此在 `fetch_agents` / `fetch_workspaces` / `workspace.archive.list` / 订阅事件及 exact-id `fetch_agent` 五个入口过滤 projectless。`server.paseo` 虽具备 `agents.list({subscribe})`、`agents.ref(id).delete()`、`workspaces.listArchived()` 等 0.23.0 公开能力，但在缺少 `projectless_workspaces` 时无法观测 projectless 工作区/会话（单 id `refresh()` 亦返回 `null`），强退会击穿共享原生数据保护与体检/清理可见性。重评条件：Paseo 上游将 `projectless_workspaces` 纳入插件 `SDK_CLIENT_CAPABILITIES` 或开放公开能力 opt-in；届时再评估 S-A4。
