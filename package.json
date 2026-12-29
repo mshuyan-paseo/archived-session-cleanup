@@ -1,7 +1,7 @@
 {
   "name": "paseo-archived-cleanup",
   "private": true,
-  "version": "0.7.19",
+  "version": "0.7.20",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",

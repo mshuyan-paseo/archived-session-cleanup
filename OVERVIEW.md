@@ -46,7 +46,7 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
-### Unreleased
+### v0.7.20（2026-12-29）
 
 - **R218（Wave 2A，`archived-session-cleanup` 0.23.0 后台作业改用 `server.paseo` 与上下文透传；目标下一版 `v0.7.20`，本轮仅开发测试推送分支、不发版；版本保持 `0.7.19`，`@getpaseo/*` 锁与 `paseo-plugin.json requirements.paseo >=0.22.4` 不动，自管 lean gateway 不退役，`scripts/**`、`package-lock.json`、共享模板零改动）**：
   - **D-A5 后台服务身份根治**：`index.server.ts` 在 `contribute(server)` 最外层一次性解析长生命周期 API——0.23.0+ 直接使用 `server.paseo`；仅当 `server.paseo` 不存在（0.22.4 过渡）才保留原插件级单点捕获，优先 `agent.archive.after` hook 的长命或旧 RPC `context.paseo`。`OperationManager.start` 不再接收调用者 `paseo` 参数，改为在构造时注入 `getPaseo`，后台 audit/repair/cleanup 与跨主机回收只消费该长命服务 API；RPC handler 的 `context.paseo` 仅用于 handler 返回前 awaited 的只读调用，一旦 `server.paseo` 存在绝不再传入/写入后台任务或 `hookApi` 缓存。旧代码红基线 `logs/red-unit.log`：`5 failed | 2 passed (7)`（0.23.0 作用域销毁后 audit/repair/cleanup/archive hook 四条与订阅字段一条必红，0.22.4 两条回退为绿）；修复后 `logs/green-unit.log` 全绿。
