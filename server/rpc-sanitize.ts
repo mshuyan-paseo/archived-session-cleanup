@@ -58,6 +58,14 @@ const DIAGNOSTIC_STRING_KEYS = new Set(["error", "detail", "lastError", "message
 /** Diagnostic string-array fields (e.g. audit/scan warnings rendered verbatim). */
 const DIAGNOSTIC_ARRAY_KEYS = new Set(["warnings"]);
 
+/**
+ * R223 / D-A6: the minimal typed `handle` surface this sanitizing boundary
+ * uses (the host's exact 0.23.0 registration signature). `PluginServerContext`
+ * satisfies it directly; tests can pass a minimal typed host without
+ * duplicating the full context.
+ */
+export type SanitizedRegistrationHost = Pick<PluginServerContext, "handle">;
+
 function sanitizeDiagnosticText(text: string): string {
   return sanitizeDisplayText(text);
 }
@@ -108,7 +116,7 @@ export function redactDiagnosticFields(value: unknown): unknown {
  * diagnostic fields and is marked with SANITIZED_RPC.
  */
 export function handleSanitized<C extends PluginRpcContract>(
-  server: PluginServerContext,
+  server: SanitizedRegistrationHost,
   contract: C,
   handler: (input: RpcInput<C>, context: PluginHandlerContext) => RpcOutput<C> | Promise<RpcOutput<C>>,
 ): void {
@@ -122,12 +130,7 @@ export function handleSanitized<C extends PluginRpcContract>(
     return redactDiagnosticFields(result);
   };
   Object.defineProperty(wrapped, SANITIZED_RPC, { value: true, enumerable: false });
-  // The loose registration signature accepts the unknown-typed wrapper; the
-  // handler above keeps the precise contract input/output types.
-  (server.handle as (c: PluginRpcContract, h: (i: unknown, ctx: PluginHandlerContext) => unknown) => void)(
-    contract,
-    wrapped,
-  );
+  server.handle(contract, wrapped);
 }
 
 /**
@@ -138,7 +141,7 @@ export function handleSanitized<C extends PluginRpcContract>(
  * mutations; the recovery signal only asks the client to refresh op.status.
  */
 export function handleSanitizedSubscription<C extends PluginSubscriptionContract>(
-  server: PluginServerContext,
+  server: SanitizedRegistrationHost,
   contract: C,
   handler: (
     input: SubscriptionInput<C>,
@@ -149,11 +152,13 @@ export function handleSanitizedSubscription<C extends PluginSubscriptionContract
     input: unknown,
     context: PluginSubscriptionContext<unknown>,
   ): void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)> => {
-    // R218 / D-A6: forward the host context LOSSLESSLY (spread), overriding
-    // only the sanitizing `push` wrapper. Hand-writing `{ paseo, signal, push }`
-    // dropped 0.23.0's required `account` and `origin` (and any future host
-    // fields). The spread is valid under the 0.22.4 typings too because all
-    // known members are carried over; extra runtime fields survive untouched.
+    // R218 / R223 / D-A6: under @getpaseo/plugin 0.23.0 the subscription
+    // context is caller-scoped and carries required `account` and `origin`
+    // beside `paseo` / `signal` / `push`. Forward it LOSSLESSLY (spread),
+    // overriding only the sanitizing `push` wrapper: hand-writing
+    // `{ paseo, signal, push }` would drop `account`, `origin` and any future
+    // host fields. The explicit 0.23.0 annotation below is checked by strict
+    // `tsc --noEmit`; extra runtime fields survive untouched.
     const safeContext: PluginSubscriptionContext<SubscriptionEvent<C>> = {
       ...context,
       push: async (event: SubscriptionEvent<C>) => {
@@ -173,8 +178,5 @@ export function handleSanitizedSubscription<C extends PluginSubscriptionContract
     }
   };
   Object.defineProperty(wrapped, SANITIZED_SUBSCRIPTION, { value: true, enumerable: false });
-  (server.handle as (
-    c: PluginSubscriptionContract,
-    h: (i: unknown, ctx: PluginSubscriptionContext<unknown>) => unknown,
-  ) => void)(contract, wrapped);
+  server.handle(contract, wrapped);
 }

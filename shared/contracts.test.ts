@@ -11,8 +11,10 @@ import {
   getOperationStatusRpc,
   isResidualRef,
   isManualOnlyOrphanReason,
+  listArchivedSessions,
   MANUAL_ONLY_ORPHAN_REASONS,
   MAX_OPERATION_TARGETS,
+  operationRecoverySubscription,
   operationSnapshotSchema,
   recordReceiptSchema,
   recheckResidualRpc,
@@ -24,6 +26,45 @@ import {
 } from "./contracts";
 
 /** Task G module 5 + task K: the 4-category contract and the RPC-input hard-delete gate. */
+
+describe("R223 explicit daemon.manage permissions on every RPC and subscription contract", () => {
+  const declaredContracts = [
+    listArchivedSessions,
+    recheckResidualRpc,
+    startOperationRpc,
+    getOperationStatusRpc,
+    cancelOperationRpc,
+    operationRecoverySubscription,
+  ];
+
+  test.each(declaredContracts.map((contract) => [contract.name, contract] as const))(
+    "%s explicitly declares permissions: [daemon.manage]",
+    (_name, contract) => {
+      expect(contract.permissions).toEqual(["daemon.manage"]);
+    },
+  );
+
+  test("no exported RPC or subscription contract relies on the host's implicit Owner-only default", () => {
+    const isContract = (value: unknown): value is { name: string; permissions?: unknown } =>
+      value !== null &&
+      typeof value === "object" &&
+      typeof (value as { name?: unknown }).name === "string" &&
+      "input" in value &&
+      ("output" in value || "event" in value);
+    const exported: Array<{ name: string; permissions?: unknown }> = [];
+    for (const value of Object.values(contracts)) {
+      if (isContract(value)) exported.push(value);
+    }
+    expect(exported.map((contract) => contract.name).sort()).toEqual(
+      declaredContracts.map((contract) => contract.name).sort(),
+    );
+    for (const contract of exported) {
+      expect(contract.permissions, `${contract.name} must declare its permissions explicitly`).toEqual([
+        "daemon.manage",
+      ]);
+    }
+  });
+});
 
 describe("auditCategorySchema", () => {
   test("converges to exactly four categories", () => {

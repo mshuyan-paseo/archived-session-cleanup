@@ -15,14 +15,20 @@
  *    paginator for a GIVEN API — the cross-host modules use it with the
  *    remote `hosts.client` API (whose capabilities the remote host controls;
  *    projectless entries stay an upstream boundary there, documented in
- *    OVERVIEW.md). The host-provided `PaseoApi` (`context.paseo` / 0.23.0+
+ *    OVERVIEW.md). The host-provided `PaseoApi` (`context.paseo` /
  *    `server.paseo`) is retained for RPC work (config / hosts / single-target
- *    `refreshAgent`; a single-agent fetch is not compat-filtered, so refresh
- *    works for projectless agents). R218: on 0.23.0+ RPC `context.paseo` is
+ *    `refreshAgent`), but on Paseo 0.23.0 its plugin service client does NOT
+ *    advertise `projectless_workspaces`: the host therefore filters
+ *    projectless agents/workspaces from its lists and archive queries AND
+ *    from exact-id `fetch_agent` (a `refresh()` through that API returns
+ *    `null` for a projectless agent). R218/R223: RPC `context.paseo` is
  *    caller-scoped and only valid inside that handler; background tasks use
- *    the long-lived `server.paseo` resolved once in `index.server.ts`.
- *  - `deleteAgent` fills a documented SDK gap: the high-level `PaseoApi` does
- *    not yet expose it. It uses ONE managed local lean host client
+ *    the long-lived `server.paseo` resolved once in `index.server.ts`. The
+ *    integrity-critical local reads and observation therefore stay on the
+ *    opted-in managed connection below instead of moving to `server.paseo`;
+ *    that upstream capability gap is documented in OVERVIEW.md with the
+ *    re-evaluation condition for retiring this connection.
+ *  - `deleteAgent` uses ONE managed local lean host client
  *    (`createLeanHostClient` from `@getpaseo/client/node/lean`; lazy connect
  *    with concurrent-connect dedup, transport auto-reconnect, single client id
  *    "archived-session-cleanup-gateway"), released by `dispose()`. The lean
@@ -42,16 +48,19 @@
  *    random pipe name is always picked up; a stale ownerEndpoint falls back
  *    once to the validated local listen. Paseo 0.22.0+ daemons no longer write a
  *    local credential file, so the plugin never reads one and connects with an
- *    auth-free hello on both tracks.
- *    `DaemonClientCore` exposes the same public surface as
+ *    auth-free hello on both tracks. Paseo 0.23.0's `PaseoApi` now exposes
+ *    `agents.ref(id).delete()`, but that handle rides the plugin service
+ *    client, which lacks `projectless_workspaces`; hard deletion stays on
+ *    this same opted-in managed connection so observation, re-check and
+ *    delete share one consistent world. `DaemonClientCore` exposes the same public surface as
  *    `DaemonClient` (connect/close/subscribe/deleteAgent/listArchivedWorkspaces),
  *    so disconnect/reconnect behavior and the derived `GatewayDaemonClient` /
  *    `GatewayDaemonEvent` types are unchanged. Background work that needs a
  *    `PaseoApi` (the cross-host reclaimer's hosts.list / hosts.client,
  *    operation-manager audit/repair/cleanup tasks) uses the long-lived service
- *    API resolved once in `contribute()` — `server.paseo` on 0.23.0+, or the
- *    transitional 0.22.4 legacy capture when `server.paseo` is absent — never
- *    a stored RPC/hook `context.paseo` from a 0.23.0+ host.
+ *    API resolved once in `contribute()` — the required 0.23.0 `server.paseo`
+ *    (the 0.22.4 legacy-capture fallback was removed in R223) — never a
+ *    stored RPC/hook `context.paseo`.
  *  - `resolveWorkspaceStatuses` (W3, Paseo 0.21.3+) replaces the former
  *    read-only `projects/workspaces.json` projection: active membership comes
  *    from a fully paginated official `paseo.workspaces.list` (background
@@ -61,17 +70,22 @@
  *    `unknown`, a failed per-id archive probe marks only that id `unknown` —
  *    neither is ever reported as `missing`. This `unknown` degradation is
  *    kept as defense in depth for any host where an official query is
- *    unavailable or fails. `requirements.paseo` is `>=0.22.4` (the current
- *    fleet-unified floor, raised from the historical 0.22.0/0.22.2/0.22.3
- *    baselines); the official workspace
+ *    unavailable or fails. `requirements.paseo` is `>=0.23.0` (R223 aligned
+ *    with the real 0.23.0 host SDK); the official workspace
  *    queries the real workspace-orphan audit relies on exist since 0.21.3.
  *  - `startObservation` reuses that same underlying client through
  *    `createPaseoApi(daemonClient)` to subscribe to the full agent list and
  *    `status.server_info`, dispatching snapshots, upserts and deletion events.
+ *    This connection advertises `projectless_workspaces: true`; the plugin
+ *    SDK's 0.23.0 `SDK_CLIENT_CAPABILITIES` still does not, so `server.paseo`
+ *    cannot replace it for projectless observation/share protection.
  *
  * `deleteAgent` resolves only after the daemon answered `agent_deleted`
- * (verified in @getpaseo/client 0.20.2 daemon-client-core.js), so callers never
- * need the former 3s/100ms disk-polling existence check.
+ * (verified in @getpaseo/client 0.23.0 daemon-client-core.js), so callers never
+ * need the former 3s/100ms disk-polling existence check. The gateway uses no
+ * timeline API (`fetchAgentTimeline` / bounded timeline pages), so the 0.23.0
+ * `bounded_timeline_pages` negotiation does not change its list, observation,
+ * archive-list or delete behavior.
  */
 
 import {
@@ -278,7 +292,10 @@ export interface PaseoGateway {
    * NEVER `reload()`: reload reopens the provider session and unarchives the
    * agent. Resolves to the normalized fresh record, or null when the host
    * reports no such agent. A refresh failure propagates so the caller can
-   * fail closed before any irreversible delete.
+   * fail closed before any irreversible delete. The result inherits the
+   * capability of the passed API: on Paseo 0.23.0 a plugin service/context
+   * API without `projectless_workspaces` gets `null` for a projectless
+   * agent from the host's exact-id fetch as well.
    */
   refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
   /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
@@ -475,7 +492,10 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
    * CL-F1: the same read-only per-target refresh the archive guard uses
    * (archive-guard.ts `ref.refresh()`), exposed for the cleanup batch's
    * pre-delete live re-check. `refresh()` only fetches the current snapshot;
-   * it never reopens the session and never clears `archivedAt`.
+   * it never reopens the session and never clears `archivedAt`. On 0.23.0 the
+   * host filters exact-id fetches by the caller's `projectless_workspaces`
+   * capability, so this call only sees projectless records when `paseo` is an
+   * opted-in API (the gateway's managed lean connection is).
    */
   async function refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null> {
     const id = assertSafeId(agentId, "Paseo agent");

@@ -32,7 +32,7 @@ with `paseo plugin update`, not by copying files into the daemon home.
 Archives belong to the selected daemon, not to the viewing app. When multiple
 connected hosts run the plugin, Paseo shows a host picker; cleanup only affects
 the selected host. The daemon and every viewing app must satisfy
-`paseo-plugin.json` `requirements.paseo` (`>=0.22.4`).
+`paseo-plugin.json` `requirements.paseo` (`>=0.23.0`).
 
 ## What the user sees
 
@@ -116,14 +116,26 @@ the selected host. The daemon and every viewing app must satisfy
   validation and is admitted (running OR terminal); a late startup recovery
   report is rejected permanently after that and can never overwrite the newer
   snapshot, `cleanupResults` or `cleanupSummary`.
+  Every registered RPC and the recovery subscription explicitly declares
+  `permissions: ["daemon.manage"]` (R223). Background work always uses the
+  long-lived 0.23.0 `server.paseo` service API; the former 0.22.4 legacy
+  capture fallback is removed and a host without `server.paseo` fails closed
+  at contribution time. Handler `context.paseo` is caller-scoped and is only
+  used for awaited reads inside that handler.
 
 ### Paseo gateway and observation
 
 - `server/paseo/gateway.ts` is the single Paseo communication module. Local
   full lists and observation use the managed lean connection
-  `createLeanHostClient` (`@getpaseo/client/node/lean`, SDK pinned `0.22.4`)
+  `createLeanHostClient` (`@getpaseo/client/node/lean`, SDK pinned `0.23.0`)
   with complete pagination and the `projectless_workspaces` opt-in, so archived,
   projectless, background and active sessions are all observed consistently.
+  R223 keeps this connection deliberately: Paseo 0.23.0's plugin
+  `server.paseo` service client does not advertise `projectless_workspaces`
+  (`SDK_CLIENT_CAPABILITIES` omits it), so the host filters projectless
+  records from its lists, archive queries, subscription events and exact-id
+  fetch. Retiring the opted-in connection is deferred until upstream includes
+  that capability for plugins or exposes a public opt-in.
   `deleteAgent` uses the same managed connection and resolves only after the
   daemon's `agent_deleted` acknowledgement. Observation init retries with
   capped exponential backoff until the daemon is ready and never duplicates

@@ -132,6 +132,7 @@ export const cleanupResultSchema = z.object({
 
 export const listArchivedSessions = defineRpc({
   name: "archived-cleanup.list",
+  permissions: ["daemon.manage"],
   input: z.object({}),
   output: z.object({
     items: z.array(archivedSessionItemSchema),
@@ -330,6 +331,7 @@ export const consistencyRepairReportSchema = z.object({
  */
 export const recheckResidualRpc = defineRpc({
   name: "archived-cleanup.residual.recheck",
+  permissions: ["daemon.manage"],
   input: residualRefSchema,
   output: z.object({ receipt: recordReceiptSchema }),
 });
@@ -501,6 +503,7 @@ export const operationSnapshotSchema = z.object({
  */
 export const operationRecoverySubscription = defineSubscription({
   name: "archived-cleanup.op.recovery",
+  permissions: ["daemon.manage"],
   input: z.object({}),
   event: z.object({
     type: z.literal("recovery_available"),
@@ -564,6 +567,7 @@ const operationRepairInputSchema = z
 
 export const startOperationRpc = defineRpc({
   name: "archived-cleanup.op.start",
+  permissions: ["daemon.manage"],
   input: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("audit") }),
     operationRepairInputSchema,
@@ -577,12 +581,14 @@ export const startOperationRpc = defineRpc({
 
 export const getOperationStatusRpc = defineRpc({
   name: "archived-cleanup.op.status",
+  permissions: ["daemon.manage"],
   input: z.object({ operationId: z.string().optional() }),
   output: z.object({ operation: operationSnapshotSchema.nullable() }),
 });
 
 export const cancelOperationRpc = defineRpc({
   name: "archived-cleanup.op.cancel",
+  permissions: ["daemon.manage"],
   input: z.object({ operationId: z.string().min(1) }),
   output: z.object({ operation: operationSnapshotSchema.nullable() }),
 });

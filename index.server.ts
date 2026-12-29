@@ -89,32 +89,27 @@ async function appendCleanupResultAudit(result: CleanupResult): Promise<void> {
   }
 }
 
+/**
+ * R218 / D-A5 / S-A1 + R223: the plugin's long-lived service identity is the
+ * Paseo 0.23.0 `server.paseo` API (the plugin's own service account). A
+ * handler's `context.paseo` is caller-scoped and disposed when that RPC or
+ * subscription returns, so it is never captured for background work. The
+ * former 0.22.4 transitional capture fallback is deleted: a host without
+ * `server.paseo` fails closed here, before registering any handler/hook or
+ * starting observation.
+ */
+function requireServicePaseo(server: PluginServerContext): PaseoApi {
+  const servicePaseo = server.paseo;
+  if (!servicePaseo) {
+    throw new Error(
+      "[archived-session-cleanup] requires Paseo >=0.23.0: server.paseo service API is unavailable; refusing to fall back to caller-scoped context.paseo",
+    );
+  }
+  return servicePaseo;
+}
+
 export default function contribute(server: PluginServerContext) {
-  // R218 / D-A5 / S-A1: resolve the plugin's long-lived service identity ONCE.
-  // Paseo 0.23.0+ exposes it as `server.paseo` for the whole contribution;
-  // a handler's `context.paseo` is caller-scoped and disposed when that RPC
-  // returns, so it may only be used for awaited work INSIDE the handler. On
-  // 0.22.4 (no `server.paseo`) keep the original plugin-level singleton as a
-  // transitional fallback: prefer the archive hook's long-lived API, or the
-  // legacy RPC context captured once when no hook has fired yet.
-  const servicePaseo: PaseoApi | undefined = (server as PluginServerContext & { paseo?: PaseoApi }).paseo;
-  let legacyHookPaseo: PaseoApi | null = null;
-  let legacyRpcPaseo: PaseoApi | null = null;
-  const captureLegacyHookPaseo = (contextPaseo: PaseoApi): void => {
-    if (servicePaseo) return;
-    legacyHookPaseo = contextPaseo;
-  };
-  const captureLegacyRpcPaseo = (contextPaseo: PaseoApi): void => {
-    if (servicePaseo || legacyRpcPaseo) return;
-    legacyRpcPaseo = contextPaseo;
-  };
-  const resolveBackgroundPaseo = (
-    missingMessage = "Paseo service API is not available (server.paseo is missing and no legacy context was captured)",
-  ): PaseoApi => {
-    const api = servicePaseo ?? legacyHookPaseo ?? legacyRpcPaseo;
-    if (!api) throw new Error(missingMessage);
-    return api;
-  };
+  const servicePaseo = requireServicePaseo(server);
 
   const gateway = createPaseoGateway();
   // 229-5: the ONLY residual store is the committed v2 ledger. The old
@@ -126,8 +121,7 @@ export default function contribute(server: PluginServerContext) {
   const guard = createArchiveGuard();
 
   const reclaimer = createCrossHostReclaimer({
-    getLocalApi: async () =>
-      resolveBackgroundPaseo("agent.archive.after hook has not provided a Paseo API yet"),
+    getLocalApi: async () => servicePaseo,
     gateway,
     guard,
   });
@@ -194,10 +188,9 @@ export default function contribute(server: PluginServerContext) {
       convergence.notifyObservation();
       return undefined;
     }),
-    server.addHook("agent.archive.after", async ({ agent }, context) => {
-      // 0.22.4 transitional only: on 0.23.0+ `server.paseo` is authoritative
-      // and the hook's caller-scoped API is never stored for background use.
-      if (!servicePaseo) captureLegacyHookPaseo(context.paseo);
+    server.addHook("agent.archive.after", async ({ agent }) => {
+      // The hook's context.paseo is caller-scoped and never stored: the
+      // cross-host reclaimer resolves the long-lived server.paseo above.
       void reclaimer.reclaimChildrenOfArchivedParent(agent.id).catch((error) =>
         console.warn("[archived-session-cleanup] cross-host reclaim failed", agent.id, sanitizeErrorForLog(error)),
       );
@@ -240,7 +233,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   const operationManager = createOperationManager({
-    getPaseo: () => resolveBackgroundPaseo(),
+    getPaseo: () => servicePaseo,
     onOperationSettled: () => convergence.notifyBatchSettled(),
     createAuditDependencies: ({ paseo, signal, onProgress }) => ({
       paseo,
@@ -332,10 +325,9 @@ export default function contribute(server: PluginServerContext) {
     return { receipt };
   });
 
-  handleSanitized(server, startOperationRpc, async (input, context) => {
-    // 0.22.4 transitional capture only; 0.23.0+ never forwards this scoped API
-    // to the background manager (which resolves server.paseo itself).
-    if (!servicePaseo) captureLegacyRpcPaseo(context.paseo);
+  handleSanitized(server, startOperationRpc, async (input) => {
+    // OperationManager resolves the long-lived server.paseo directly; this
+    // handler's caller-scoped context.paseo is never captured or forwarded.
     return { operation: operationManager.start(input) };
   });
 

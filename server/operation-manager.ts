@@ -8,13 +8,13 @@
  * while the plugin kept deleting in the background (false failure + unbounded
  * runaway). The plugin server hosts the long work itself on a LONG-LIVED
  * service identity PaseoApi:
- *  - Paseo 0.23.0+: `server.paseo` (the plugin's service-account API, alive
- *    for the whole contribution). A handler's `context.paseo` is CALLER-SCOPED
+ *  - Paseo 0.23.0+ (required): `server.paseo` (the plugin's service-account
+ *    API, alive for the whole contribution). This is the ONLY service identity
+ *    the manager uses; the former 0.22.4 legacy-capture fallback was removed
+ *    in R223, and a host without `server.paseo` fails closed at contribute().
+ *    A handler's `context.paseo` is CALLER-SCOPED
  *    and is disposed as soon as the RPC handler promise settles — it must
  *    never be stored or handed to a background task (R218 / D-A5 / S-A1).
- *  - Paseo 0.22.4 (transitional, no `server.paseo`): the original plugin-level
- *    singleton captured once from the long-lived archive hook / legacy RPC
- *    context is kept until every host is upgraded.
  * The manager resolves its service API through `getPaseo` (injected by
  * `index.server.ts`) and `start` accepts NO caller API at all:
  *
@@ -92,9 +92,9 @@ export interface OperationExecutionContext {
 
 export interface OperationManagerOptions {
   /**
-   * R218 / D-A5 / S-A1: resolves the long-lived plugin service API for the
-   * background task (`server.paseo` on 0.23.0+, the transitional 0.22.4
-   * capture when absent). Never an RPC caller-scoped `context.paseo`.
+   * R218 / D-A5 / S-A1 + R223: resolves the long-lived plugin service API for
+   * the background task — always the 0.23.0 `server.paseo` injected by
+   * `index.server.ts`. Never an RPC caller-scoped `context.paseo`.
    */
   getPaseo: () => PaseoApi;
   /**

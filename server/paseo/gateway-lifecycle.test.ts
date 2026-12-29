@@ -10,7 +10,7 @@ import { createPaseoGateway, type GatewayClientConfig, type GatewayDaemonClient 
 /**
  * ASC-02 (dispatch 207-D): observation shutdown must own its SDK lifecycle.
  *
- * These tests drive the REAL `@getpaseo/client` 0.22.x `createPaseoApi` over a
+ * These tests drive the REAL `@getpaseo/client` 0.23.0 `createPaseoApi` over a
  * fake daemon client whose agent/event observation handles have delayed or
  * rejecting `release()` implementations. They reproduce the reporter-class
  * stop race: the old gateway handed `abort.signal` to the SDK and aborted it
@@ -51,17 +51,31 @@ function makeSdkDaemon(agentsPlan: ReleasePlan, eventsPlan: ReleasePlan): FakeSd
   let closeSawReleased = -1;
   let closeCalls = 0;
 
-  const makeRelease = (label: string, plan: ReleasePlan) =>
+  const makeRelease = (label: string, plan: ReleasePlan, onClosed: () => void) =>
     vi.fn(async () => {
       releaseCalls += 1;
       events.push(`${label}:release-start`);
-      await new Promise((resolve) => setTimeout(resolve, plan.delayMs));
-      if (plan.hold) await plan.hold;
-      releaseSettled += 1;
-      events.push(`${label}:release-settled`);
-      if (plan.error) throw plan.error;
+      try {
+        await new Promise((resolve) => setTimeout(resolve, plan.delayMs));
+        if (plan.hold) await plan.hold;
+        releaseSettled += 1;
+        events.push(`${label}:release-settled`);
+        if (plan.error) throw plan.error;
+      } finally {
+        // 0.23.0 OwnedSubscription.closed never rejects; it settles after the
+        // teardown attempt, even when release() rejected.
+        onClosed();
+      }
     });
 
+  const closedSignal = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((settle) => {
+      resolve = settle;
+    });
+    return { promise, resolve };
+  };
+  const agentsClosed = closedSignal();
   const agentsHandle = {
     subscriptionId: "sub-agents",
     ready: Promise.resolve({
@@ -71,7 +85,14 @@ function makeSdkDaemon(agentsPlan: ReleasePlan, eventsPlan: ReleasePlan): FakeSd
       pageInfo: { prevCursor: null, hasMore: false, nextCursor: null },
     }),
     subscribe: vi.fn(() => () => {}),
-    release: makeRelease("agents", agentsPlan),
+    closed: agentsClosed.promise,
+    release: makeRelease("agents", agentsPlan, agentsClosed.resolve),
+  };
+  const eventsClosed = closedSignal();
+  const eventsHandle = {
+    subscribe: vi.fn(() => () => {}),
+    closed: eventsClosed.promise,
+    release: makeRelease("events", eventsPlan, eventsClosed.resolve),
   };
 
   const daemon: Record<string, unknown> = {
@@ -89,10 +110,7 @@ function makeSdkDaemon(agentsPlan: ReleasePlan, eventsPlan: ReleasePlan): FakeSd
     subscribe: vi.fn(() => () => {}),
     deleteAgent: vi.fn(async (_agentId: string) => {}),
     observeAgents: vi.fn(() => agentsHandle),
-    observeEvents: vi.fn(() => ({
-      subscribe: vi.fn(() => () => {}),
-      release: makeRelease("events", eventsPlan),
-    })),
+    observeEvents: vi.fn(() => eventsHandle),
     getLastServerInfoMessage: vi.fn(() => null),
   };
 

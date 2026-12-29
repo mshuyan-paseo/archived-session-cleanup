@@ -1,23 +1,27 @@
 /**
  * Dispatch 100-A G1-05: projectless opt-in consistency design.
  *
- * The host double faithfully replicates COMPAT(projectlessWorkspaces)
- * (server/workspace-projectless-compat.js, added v0.22.0): for a client that
+ * The host double faithfully replicates the Paseo 0.23.0
+ * COMPAT(projectlessWorkspaces) gates (server/session.js): for a client that
  * did NOT advertise `projectless_workspaces`,
  *  - fetch_agents_response / fetch_workspaces_response entries with a null
  *    project are filtered out;
  *  - workspace.archive.list.response rows with projectId === null are filtered;
  *  - an agent_update upsert whose payload.project === null is DOWNGRADED to
  *    kind:"remove";
- *  - a single-agent fetch (refresh) is NOT filtered.
+ *  - exact-id `fetch_agent_response` also returns `agent: null` for a
+ *    projectless agent (0.23.0 `handleFetchAgent`), so `refresh()` through a
+ *    non-opted-in API cannot see it either.
  * An opted-in client receives everything intact.
  *
  * The gateway's managed lean connection must opt in, and the integrity-critical
  * LOCAL reads (full active agent list + workspace membership) must route through
  * that SAME opted-in connection — otherwise a projectless session is "observable
- * but not re-checkable/cleanable" (the asymmetry trap). context.paseo stays for
- * hooks/config/hosts/single-target refresh. Remote hosts.client reads keep the
- * host-controlled upstream boundary (documented, not worked around).
+ * but not re-checkable/cleanable" (the asymmetry trap). context.paseo /
+ * server.paseo stay for hooks/config/hosts; `gateway.refreshAgent` delegates to
+ * whichever API it is given, so projectless visibility follows that API's
+ * capability. Remote hosts.client reads keep the host-controlled upstream
+ * boundary (documented, not worked around).
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -328,7 +332,7 @@ describe("G1-05: managed connection opt-in and consistent local reads", () => {
     await gateway.dispose();
   });
 
-  test("refreshAgent keeps using the passed context API (single-target fetch is not compat-filtered)", async () => {
+  test("refreshAgent delegates to the passed API (projectless visibility follows that API's capability)", async () => {
     const state: HostState = { agents: [], activeWorkspaces: [], archivedWorkspaces: [] };
     const { gateway } = makeProjectlessGateway(state);
     const projectless = agentSnapshot("a-projectless", {

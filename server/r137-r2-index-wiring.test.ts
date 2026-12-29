@@ -18,6 +18,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { PaseoApi } from "@getpaseo/client";
 import { defaultArchivedCleanupIntentPath } from "../server/cleanup/archived-intent";
 import type { PaseoAgentRecord } from "../server/paseo/gateway";
 
@@ -135,6 +136,9 @@ async function mountContribution(gateway: FakeGateway) {
       handlers.set(contract.name, handler);
     }),
     addHook: vi.fn((_name: string, _handler: unknown) => () => {}),
+    // R223: contribute() requires the long-lived 0.23.0 server.paseo service
+    // API at the composition root; this wiring test never calls it.
+    paseo: {} as PaseoApi,
   };
   const mod = await import("../index.server");
   const cleanup = mod.default(server as never);

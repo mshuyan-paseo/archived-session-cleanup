@@ -1,29 +1,41 @@
 /**
- * R218 (Wave 2A) — red-first regressions for Paseo 0.23.0 scoped
- * `context.paseo` disposal:
+ * R218 (Wave 2A) + R223 (Wave 2B) — regressions for Paseo 0.23.0 scoped
+ * `context.paseo` disposal and the explicit `server.paseo` service identity:
  *
  *  - `createScopedPaseo()` mirrors the 0.23.0 caller-scoped API: every call is
  *    valid while the RPC handler runs, then `dispose()` makes every later
  *    property read / method call throw the exact host error
  *    `Caller-scoped context.paseo cannot be used after its handler returned; use the current handler's context.paseo or server.paseo.`
- *  - `contribute()` must resolve the long-lived service API once: 0.23.0+
- *    uses `server.paseo`, 0.22.4 (no `server.paseo`) keeps the transitional
- *    plugin-level capture (archive hook or legacy RPC context). Background
- *    audit / repair / cleanup must keep working after the triggering RPC's
- *    scoped API was disposed, and cleanup protection must still refuse a
- *    target that was restored (unarchived) mid-flight.
+ *  - `contribute()` must resolve the long-lived service API once directly
+ *    from the 0.23.0 `server.paseo` property. The former 0.22.4 transitional
+ *    hook/RPC capture fallback is deleted (R223): a host without
+ *    `server.paseo` fails closed at contribution time with an explicit
+ *    Paseo >=0.23.0 error, before registering any handler/hook or touching
+ *    the gateway. Background audit / repair / cleanup must keep working
+ *    after the triggering RPC's scoped API was disposed, and cleanup
+ *    protection must still refuse a target restored mid-flight.
  *  - `handleSanitizedSubscription` must forward the host context losslessly
  *    (0.23.0 added required `account` and `origin`), never rebuilding a narrow
- *    `{ paseo, signal, push }` literal that drops them.
+ *    `{ paseo, signal, push }` literal that drops them. R223 pins the strict
+ *    0.23.0 handler context types (`account`/`origin`) and the typed
+ *    registration host surface used by the sanitizing boundary.
  */
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { PluginSubscriptionContract } from "@getpaseo/plugin";
+import type {
+  PluginAccount,
+  PluginCallOrigin,
+  PluginHandlerContext,
+  PluginSubscriptionContext,
+} from "@getpaseo/plugin/server";
 import {
   SANITIZED_SUBSCRIPTION,
   handleSanitizedSubscription,
+  type SanitizedRegistrationHost,
 } from "../server/rpc-sanitize";
 import { operationRecoverySubscription } from "../shared/contracts";
 import type { PaseoApi } from "@getpaseo/client";
@@ -194,7 +206,35 @@ const ENV_KEYS = [
 let tempHome: string | null = null;
 let cleanupContribution: (() => Promise<void>) | null = null;
 
-async function mountContribution(gateway: FakeGateway, servicePaseo?: PaseoApi) {
+async function mountContribution(gateway: FakeGateway, servicePaseo: PaseoApi) {
+  hoisted.gateway = gateway as unknown as Record<string, unknown>;
+  hoisted.convergence = null;
+  const handlers = new Map<string, Handler>();
+  const hooks = new Map<string, HookHandler>();
+  const server: Record<string, unknown> = {
+    handle: vi.fn((contract: { name: string }, handler: Handler) => {
+      handlers.set(contract.name, handler);
+    }),
+    addHook: vi.fn((name: string, handler: HookHandler) => {
+      hooks.set(name, handler);
+      return () => {
+        hooks.delete(name);
+      };
+    }),
+    paseo: servicePaseo,
+  };
+  const mod = await import("../index.server");
+  const cleanup = mod.default(server as never);
+  cleanupContribution = cleanup as () => Promise<void>;
+  return { handlers, hooks, cleanup: cleanup as () => Promise<void>, server };
+}
+
+/**
+ * R223: a host without the 0.23.0 `server.paseo` service API must be rejected
+ * explicitly at contribution time. `includeUndefinedProperty` covers both a
+ * missing property (pre-0.23 shape) and an explicit `paseo: undefined`.
+ */
+async function mountMissingServicePaseo(gateway: FakeGateway, includeUndefinedProperty: boolean) {
   hoisted.gateway = gateway as unknown as Record<string, unknown>;
   hoisted.convergence = null;
   const handlers = new Map<string, Handler>();
@@ -210,13 +250,15 @@ async function mountContribution(gateway: FakeGateway, servicePaseo?: PaseoApi) 
       };
     }),
   };
-  // 0.23.0+ hosts expose the long-lived service API on PluginServerContext;
-  // 0.22.4 hosts do not have this property at all.
-  if (servicePaseo !== undefined) server.paseo = servicePaseo;
+  if (includeUndefinedProperty) server.paseo = undefined;
   const mod = await import("../index.server");
-  const cleanup = mod.default(server as never);
-  cleanupContribution = cleanup as () => Promise<void>;
-  return { handlers, hooks, cleanup: cleanup as () => Promise<void>, server };
+  const contribute = mod.default;
+  return {
+    handlers,
+    hooks,
+    server,
+    contribute: () => contribute(server as never),
+  };
 }
 
 async function callStatus(handlers: Map<string, Handler>, operationId?: string) {
@@ -544,95 +586,78 @@ describe("R218 D-A5: 0.23.0 server.paseo keeps background tasks alive after scop
   });
 });
 
-describe("R218 0.22.4 fallback: no server.paseo keeps the transitional plugin-level capture", () => {
-  it("startOperationRpc captures the legacy long-lived context.paseo once and runs cleanup through it", async () => {
-    const gate = deferred<void>();
-    const archivedAt = "2026-12-20T00:00:00.000Z";
-    const archOk = agentRecord("arch-ok", { archivedAt, persistence: null });
-    const archRestored = agentRecord("arch-restored", { archivedAt, persistence: null });
-    const refreshed: Record<string, PaseoAgentRecord> = {
-      "arch-ok": { ...archOk, archivedAt },
-      "arch-restored": { ...archRestored, archivedAt: null },
-    };
-    const handles = new Map<string, { refresh: ReturnType<typeof vi.fn> }>();
-    const ref = vi.fn((id: string) => {
-      const handle = { refresh: vi.fn(async () => ({ agent: refreshed[id] })) };
-      handles.set(id, handle);
-      return handle;
-    });
-    // On 0.22.4 the RPC/hook context.paseo is the plugin-level singleton and
-    // stays usable after the RPC returns.
-    const legacyPaseo = { agents: { ref, list: vi.fn() } } as unknown as PaseoApi;
-    const gateway = makeGateway([archOk, archRestored]);
-    gateway.listLocalAgents = vi.fn(async () => {
-      await gate.promise;
-      return [archOk, archRestored];
-    });
-    const { handlers, server } = await mountContribution(gateway);
-    expect(server.paseo).toBeUndefined();
-
-    const start = handlers.get("archived-cleanup.op.start")!;
-    const started = (await start(
-      { kind: "cleanup", agentIds: ["arch-ok", "arch-restored"] },
-      { paseo: legacyPaseo },
-    )) as { operation: { id: string; status: string } };
-    expect(started.operation.status).toBe("running");
-    gate.resolve();
-
-    const done = await waitForStatus(
-      handlers,
-      (op) => op?.id === started.operation.id && op.status === "completed",
+describe("R223: server.paseo is mandatory — the 0.22.4 legacy capture fallback is removed", () => {
+  async function expectFailClosed(includeUndefinedProperty: boolean): Promise<void> {
+    const gateway = makeGateway([]);
+    const missing = await mountMissingServicePaseo(gateway, includeUndefinedProperty);
+    expect(() => missing.contribute()).toThrow(
+      /requires Paseo >=0\.23\.0.*server\.paseo|server\.paseo.*Paseo >=0\.23\.0/i,
     );
-    const results = done.cleanupResults as Array<Record<string, unknown>>;
-    expect(results.find((row) => row.agentId === "arch-ok")).toMatchObject({
-      status: "deleted",
-      paseoDeleted: true,
-      error: null,
-    });
-    expect(results.find((row) => row.agentId === "arch-restored")).toMatchObject({
-      status: "not_archived",
-      paseoDeleted: false,
-      error: "目标已不再归档",
-    });
-    expect(ref).toHaveBeenCalledWith("arch-ok");
-    expect(ref).toHaveBeenCalledWith("arch-restored");
-    expect(handles.get("arch-ok")?.refresh).toHaveBeenCalled();
-    expect(gateway.deleteAgent).toHaveBeenCalledTimes(1);
-    expect(gateway.deleteAgent).toHaveBeenCalledWith("arch-ok");
+    // Fail-fast at the top of contribute(): no RPC/hook registration, no
+    // observation start, no background cleanup fallback through a later
+    // caller-scoped context.paseo.
+    expect(missing.handlers.size).toBe(0);
+    expect(missing.hooks.size).toBe(0);
+    expect(gateway.startObservation).not.toHaveBeenCalled();
+    expect(gateway.dispose).not.toHaveBeenCalled();
+  }
+
+  it("contribute() fails closed on a host with missing property server.paseo before registering anything", async () => {
+    await expectFailClosed(false);
   });
 
-  it("agent.archive.after hook still supplies the legacy API to the cross-host reclaimer when server.paseo is absent", async () => {
-    const legacyPaseo = {
-      hosts: { list: vi.fn(async () => ({ self: { serverId: "local-host" }, hosts: [] })), client: vi.fn() },
-      agents: { ref: vi.fn(), list: vi.fn() },
-    } as unknown as PaseoApi;
-    const gateway = makeGateway([]);
-    const { hooks, server } = await mountContribution(gateway);
-    expect(server.paseo).toBeUndefined();
-    const archiveHook = hooks.get("agent.archive.after");
-    expect(typeof archiveHook).toBe("function");
-    await archiveHook!({ agent: { id: "parent-1" } }, { paseo: legacyPaseo });
+  it("contribute() fails closed on a host with explicit undefined server.paseo before registering anything", async () => {
+    await expectFailClosed(true);
+  });
 
-    await waitFor(() => (legacyPaseo.hosts.list as ReturnType<typeof vi.fn>).mock.calls.length > 0);
-    expect((legacyPaseo.hosts.list as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+  it("index.server.ts no longer contains any 0.22.4 capture or background fallback path", async () => {
+    const source = await readFile(new URL("../index.server.ts", import.meta.url), "utf8");
+    for (const forbidden of [
+      "legacyHookPaseo",
+      "legacyRpcPaseo",
+      "captureLegacyHookPaseo",
+      "captureLegacyRpcPaseo",
+      "resolveBackgroundPaseo",
+    ]) {
+      expect(source).not.toContain(forbidden);
+    }
+    expect(source).toContain("server.paseo");
+    expect(source).toContain("Paseo >=0.23.0");
   });
 });
 
-describe("R218 D-A6: sanitized subscription context is forwarded losslessly", () => {
-  it("preserves account, origin and every other host context field, while still redacting pushed events", async () => {
-    const registered: Array<{ handler: Handler }> = [];
+describe("R223 D-A6: strict 0.23.0 sanitized subscription context is forwarded losslessly", () => {
+  type RecoveryEvent = { type: "recovery_available"; operationId: string };
+  type TypedSubscriptionHandler = (
+    input: unknown,
+    context: PluginSubscriptionContext<RecoveryEvent>,
+  ) => unknown;
+
+  it("preserves typed account, origin and every other host context field, while still redacting pushed events", async () => {
+    const registered: Array<{ contract: PluginSubscriptionContract; handler: TypedSubscriptionHandler }> = [];
     const fakeServer = {
-      handle: vi.fn((_contract: unknown, handler: Handler) => {
-        registered.push({ handler });
-      }),
+      handle(contract: PluginSubscriptionContract, handler: TypedSubscriptionHandler) {
+        registered.push({ contract, handler });
+      },
     };
     const outerPush = vi.fn(async (_event: unknown) => {});
     const signal = new AbortController().signal;
     const scopedPaseo = { marker: "paseo-identity" } as unknown as PaseoApi;
-    const account = { id: "account-1", displayName: "Owner", permissions: ["daemon.manage"] };
-    const origin = { kind: "subscription", requestId: "sub-1" };
+    const account: PluginAccount = {
+      id: "account-1",
+      service: false,
+      label: "Owner",
+      permissions: ["daemon.manage"],
+      metadata: { tier: "owner" },
+    };
+    const origin: PluginCallOrigin = {
+      sessionId: "session-r223",
+      agentId: "agent-r223",
+      scheduleId: "schedule-r223",
+      transport: "local_ipc",
+    };
     const extra = { featureFlag: true, nested: { keep: "verbatim" } };
-    const hostContext = {
+    const hostContext: PluginSubscriptionContext<RecoveryEvent> & { extra: typeof extra } = {
       paseo: scopedPaseo,
       signal,
       push: outerPush,
@@ -640,11 +665,20 @@ describe("R218 D-A6: sanitized subscription context is forwarded losslessly", ()
       origin,
       extra,
     };
-    let received: Record<string, unknown> | null = null;
-    handleSanitizedSubscription(fakeServer as never, operationRecoverySubscription, (_input, context) => {
-      received = context as unknown as Record<string, unknown>;
+    let received: (PluginSubscriptionContext<RecoveryEvent> & { extra: typeof extra }) | null = null;
+    handleSanitizedSubscription(fakeServer as unknown as SanitizedRegistrationHost, operationRecoverySubscription, (_input, context) => {
+      // Strict 0.23.0 type assertions: the sanitized handler context exposes
+      // the required `account` and `origin` members with their real types.
+      const typed: PluginHandlerContext = context;
+      const accountId: string = typed.account.id;
+      const originSession: string | undefined = typed.origin.sessionId;
+      expect(accountId).toBe(account.id);
+      expect(originSession).toBe(origin.sessionId);
+      received = context as PluginSubscriptionContext<RecoveryEvent> & { extra: typeof extra };
     });
     expect(registered).toHaveLength(1);
+    expect(registered[0]!.contract).toBe(operationRecoverySubscription);
+    expect(registered[0]!.contract.permissions).toEqual(["daemon.manage"]);
     expect(
       (registered[0]!.handler as unknown as Record<symbol, unknown>)[SANITIZED_SUBSCRIPTION],
     ).toBe(true);
@@ -655,18 +689,21 @@ describe("R218 D-A6: sanitized subscription context is forwarded losslessly", ()
     // 0.23.0 PluginHandlerContext added required account + origin; any extra
     // host-provided field must survive the sanitizing boundary too.
     expect(safe.account).toBe(account);
+    expect(safe.account.permissions).toEqual(["daemon.manage"]);
+    expect(safe.account.metadata).toEqual({ tier: "owner" });
     expect(safe.origin).toBe(origin);
+    expect(safe.origin.agentId).toBe("agent-r223");
     expect(safe.extra).toBe(extra);
     expect(safe.paseo).toBe(scopedPaseo);
     expect(safe.signal).toBe(signal);
     expect(safe.push).not.toBe(outerPush);
 
     // The push wrapper still redacts diagnostic fields before leaving.
-    await (safe.push as (event: unknown) => Promise<void>)({
+    await safe.push({
       type: "recovery_available",
       operationId: "op-1",
       error: "failure at C:\\Users\\privuser\\secret-dir\\state.json",
-    });
+    } as RecoveryEvent & { error: string });
     expect(outerPush).toHaveBeenCalledTimes(1);
     const pushed = outerPush.mock.calls[0]![0] as Record<string, unknown>;
     expect(pushed.operationId).toBe("op-1");
