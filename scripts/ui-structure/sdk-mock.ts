@@ -2,12 +2,15 @@
  * @getpaseo/plugin root-entry stand-in — canonical-v3 G2 core (v3-r2).
  *
  * PROVENANCE: behavior mirrors @getpaseo/plugin@0.20.3 dist/{rpc,settings,attachments,icons}.js
- * VERBATIM (the root entry's dist JS is a real implementation, not a stub). The export
- * surface is exactly the 9 runtime value exports of dist/index.d.ts; `definePlugin`
+ * VERBATIM (the root entry's dist JS is a real implementation, not a stub); `definePlugin`
  * (present in earlier drafts) does NOT exist in SDK 0.20.3 and was removed.
- * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
  * 0.21.3 upgrade (W3): export surface re-verified against the installed SDK — unchanged
- * (still exactly the 9 runtime value exports); behavior provenance above carries over.
+ * (9 runtime value exports).
+ * 0.23.0 upgrade (R223): export surface re-verified against the installed SDK's
+ * dist/index.d.ts and dist/index.js — exactly 10 runtime value exports. The new
+ * `DirectoryFieldValueSchema` re-export from @getpaseo/protocol/provider-config is
+ * copied verbatim below; the earlier behavior provenance above carries over.
+ * The alignment guard (alignment-guard.mjs) verifies this surface against the installed SDK.
  */
 import { z } from "zod";
 
@@ -83,6 +86,12 @@ export const PluginAttachmentItemSchema = z.object({
 export const PluginAttachmentSearchPayloadSchema = z.object({
   items: z.array(PluginAttachmentItemSchema),
 });
+
+// --- @getpaseo/protocol/provider-config.js (re-exported by @getpaseo/plugin dist/index.js at 0.23.0) ---
+export const DirectoryFieldValueSchema = z.discriminatedUnion("mode", [
+    z.object({ mode: z.literal("managed") }),
+    z.object({ mode: z.literal("custom"), path: z.string().trim().min(1) }),
+]);
 
 // --- dist/icons.js ---
 export const PLUGIN_SVG_ICON_MAX_BYTES = 64 * 1024;
