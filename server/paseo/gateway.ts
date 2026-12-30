@@ -560,10 +560,18 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   }
 
   /**
-   * Complete active-workspace id set over a GIVEN API (production: the opted-in
-   * managed connection, G1-05). `includeBackground: true` (top level AND filter)
-   * keeps background workspaces in the membership set; the same pagination
+   * Batched active-workspace id scan over a GIVEN API (production: the
+   * opted-in managed connection, G1-05). `includeBackground: true` (top level
+   * AND filter) keeps background workspaces in the scan; the same pagination
    * guards as `listAgents` apply (stalled cursor / runaway page count throw).
+   *
+   * R237 R2 F01: real Paseo 0.23.1 `workspaces.list` has NO immutable sort key
+   * (`workspace-directory.js:11-16` allows only mutable `status_priority`,
+   * `activity_at`, `name`, `project_id`; default `activity_at DESC`). A
+   * workspace whose mutable sort value jumps ahead of the cursor mid-scan is
+   * therefore missed by this batch path; `resolveWorkspaceStatuses` reconciles
+   * every miss with the exact read-only `fetch_workspace_request` below before
+   * it can be classified `missing`.
    */
   async function paginateActiveWorkspaceIds(api: PaseoApi, signal?: AbortSignal): Promise<Set<string>> {
     const ids = new Set<string>();
@@ -603,10 +611,11 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     if (uniqueIds.length === 0) return { statuses, warnings };
     if (signal?.aborted) return { statuses, warnings };
 
-    // Fail-safe gate: without a COMPLETE active list, membership cannot be
+    // Fail-safe gate: without a paginated active scan, membership cannot be
     // verified — no id may be classified (least of all as `missing`).
-    // G1-05: BOTH the active list and the archive probes ride the SAME
-    // opted-in managed connection, so a projectless workspace is never
+    // G1-05: the active list, the exact single-workspace recheck and the
+    // archive probes all ride the SAME opted-in managed connection, so a
+    // projectless/background workspace is never
     // "invisible active + filtered archive => false missing". The `paseo`
     // parameter is retained for contract compatibility only.
     let activeWorkspaceIds: Set<string>;
@@ -634,9 +643,58 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         statuses.set(id, "active");
         continue;
       }
+      // R237 R2 F01: the batched scan missed this id (or it truly is not
+      // active). Because 0.23.1 `workspaces.list` cannot pin an immutable sort
+      // key, a mutable sort value (activity_at default, name/status/project)
+      // may have moved this ACTIVE workspace across the keyset cursor. Before
+      // any archive probe or `missing` verdict, ask the host for this exact id
+      // through the read-only `fetch_workspace_request` on the same opted-in
+      // managed connection. Only a clean `null` (confirmed not active) may
+      // continue to the archive list probe.
+      let daemon: GatewayDaemonClient | null = null;
       try {
         assertSafeId(id, "Paseo workspace");
-        const daemon = await ensureClient();
+        daemon = await ensureClient();
+        const exact = await daemon.fetchWorkspace(id);
+        if (signal?.aborted) break;
+        if (exact !== null) {
+          // FetchWorkspacesEntry is the active-descriptor type (no archivedAt
+          // in its public TS surface); read it defensively at runtime so a
+          // host/descriptor that somehow carries an archive marker still fails
+          // closed instead of being classified active.
+          const archivedMarker = (exact as { archivedAt?: string | null }).archivedAt;
+          if (exact.id === id && !archivedMarker) {
+            statuses.set(id, "active");
+            continue;
+          }
+          // The exact RPC is expected to return either the matching active
+          // descriptor or null; anything else is unverifiable -> fail closed.
+          statuses.set(id, "unknown");
+          warnings.push(
+            `exact workspace query returned an unexpected descriptor for ${id}; membership unknown (not repairable)`,
+          );
+          continue;
+        }
+      } catch (error) {
+        if (signal?.aborted) break;
+        // Exact-probe failure is UNKNOWN, never missing: an active workspace
+        // must never be offered for orphan-workspace repair/archival because
+        // its recheck RPC failed.
+        statuses.set(id, "unknown");
+        warnings.push(
+          `exact workspace query failed for ${id}: ${sanitizeDisplayError(error, "unknown error")}; membership unknown (not repairable)`,
+        );
+        continue;
+      }
+      if (signal?.aborted) break;
+      if (daemon === null) {
+        statuses.set(id, "unknown");
+        warnings.push(
+          `exact workspace query failed for ${id}: gateway unavailable; membership unknown (not repairable)`,
+        );
+        continue;
+      }
+      try {
         const result = await daemon.listArchivedWorkspaces({
           workspaceId: id,
           limit: 1,
@@ -674,7 +732,9 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
    * seenCursors, page cap, transport failure) THROWS so observation never
    * emits a truncated snapshot as if it were complete. Warnings are kept for
    * the stalled/page-cap diagnostics while the error propagates to onError /
-   * the bounded init retry.
+   * the bounded retry path (init, resync and reconnect restore share it).
+   * R237 R2 F06: `first` is already page 1, so the page counter starts at 1 —
+   * total fetched pages (first included) never exceed MAX_PAGES.
    */
   async function collectRemainingPages(
     api: PaseoApi,
@@ -683,7 +743,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   ): Promise<void> {
     const seenCursors = new Set<string>();
     let pageInfo = first.pageInfo;
-    let pagesFetched = 0;
+    let pagesFetched = 1; // `first` (already supplied by the caller) is page 1
     while (true) {
       if (!pageInfo.hasMore) return;
       const requestCursor = pageInfo.nextCursor;
@@ -731,6 +791,11 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     let initAttempt = 0;
     // R16 B1-1: bounded backoff state, reset on success; retries are unlimited.
     let retryDelayMs = retryBaseDelayMs;
+    // R237 R2 F03: resync / reconnect-snapshot failures reuse the same bounded
+    // exponential backoff (base/max from observationRetry) with unlimited
+    // retries; a successful resync or complete reconnect snapshot resets it.
+    let resyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let resyncRetryDelayMs = retryBaseDelayMs;
 
     const emitSnapshot = async (api: PaseoApi, first: PaseoAgentListResult): Promise<void> => {
       const records = first.entries.map((entry) => agentRecordFromSnapshot(entry.agent));
@@ -738,13 +803,39 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       if (!stopped) callbacks.onSnapshot(records);
     };
 
-    const resync = (api: PaseoApi): void => {
+    function clearResyncRetry(): void {
+      if (resyncRetryTimer !== null) {
+        clearTimeout(resyncRetryTimer);
+        resyncRetryTimer = null;
+      }
+    }
+
+    /** Schedule the next resync with bounded backoff; returns the delay used. */
+    function armResyncRetry(api: PaseoApi): number {
+      const delay = resyncRetryDelayMs;
+      resyncRetryDelayMs = Math.min(resyncRetryDelayMs * 2, retryMaxDelayMs);
+      if (resyncRetryTimer !== null) clearTimeout(resyncRetryTimer);
+      resyncRetryTimer = setTimeout(() => {
+        resyncRetryTimer = null;
+        if (stopped) return;
+        resync(api);
+      }, delay);
+      return delay;
+    }
+
+    function resetResyncBackoff(): void {
+      clearResyncRetry();
+      resyncRetryDelayMs = retryBaseDelayMs;
+    }
+
+    function resync(api: PaseoApi): void {
       if (stopped || resyncInFlight) return;
       resyncInFlight = true;
       void (async () => {
         try {
           const first = await api.agents.list(fullAgentListOptions());
           await emitSnapshot(api, first);
+          if (!stopped) resetResyncBackoff();
         } catch (error) {
           if (!stopped) {
             // G1-06: a throwing onError must not escape the void async IIFE as
@@ -754,15 +845,18 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
             } catch {
               // best-effort callback; the resync log below still runs
             }
-            log.warn(
-              `[archived-session-cleanup] gateway observation resync failed: ${sanitizeErrorForLog(error)}`,
-            );
+            if (!stopped) {
+              const delay = armResyncRetry(api);
+              log.warn(
+                `[archived-session-cleanup] gateway observation resync failed: ${sanitizeErrorForLog(error)}; retrying in ${delay}ms (bounded backoff)`,
+              );
+            }
           }
         } finally {
           resyncInFlight = false;
         }
       })();
-    };
+    }
 
     const releaseLocalUnsubscribers = (): void => {
       for (const unsubscribe of unsubscribers.splice(0)) {
@@ -828,16 +922,30 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       listed.subscription.subscribe({
         snapshot: (snapshot) => {
           // Reconnect restore: a fresh (possibly partial) full snapshot.
-          void emitSnapshot(api, snapshot).catch((error) => {
-            if (!stopped) {
-              // G1-06: contain a throwing onError (same pattern as runAttempt).
-              try {
-                callbacks.onError?.(error);
-              } catch {
-                // best-effort callback; never an unhandledRejection
+          void emitSnapshot(api, snapshot)
+            .then(() => {
+              // A complete reconnect snapshot proves the observation index is
+              // current again: cancel any pending resync retry and reset backoff.
+              if (!stopped) resetResyncBackoff();
+            })
+            .catch((error) => {
+              if (!stopped) {
+                // G1-06: contain a throwing onError (same pattern as runAttempt).
+                try {
+                  callbacks.onError?.(error);
+                } catch {
+                  // best-effort callback; never an unhandledRejection
+                }
+                // R237 R2 F03: never sit idle until another server_info event.
+                // Reuse the bounded resync backoff to restore a complete snapshot.
+                if (!stopped) {
+                  const delay = armResyncRetry(api);
+                  log.warn(
+                    `[archived-session-cleanup] gateway observation snapshot restore failed: ${sanitizeErrorForLog(error)}; retrying in ${delay}ms (bounded backoff)`,
+                  );
+                }
               }
-            }
-          });
+            });
         },
         update: (message) => {
           if (stopped || message.type !== "agent_update") return;
@@ -935,6 +1043,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
         clearTimeout(retryTimer);
         retryTimer = null;
       }
+      clearResyncRetry();
       releaseLocalUnsubscribers();
       const api = observationApi;
       observationApi = null;

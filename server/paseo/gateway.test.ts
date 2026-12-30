@@ -78,6 +78,10 @@ function makeFakeDaemon() {
       client.isConnected = false;
     }),
     deleteAgent: vi.fn(async (_agentId: string) => {}),
+    // R237 R2 F01: exact read-only `fetch_workspace_request`. Default fixture
+    // has no active workspace outside the batched list, so the exact probe
+    // cleanly reports null and the archive/missing path proceeds.
+    fetchWorkspace: vi.fn(async (_workspaceId: string) => null),
     listArchivedWorkspaces: vi.fn(
       async (_options: {
         limit: number;

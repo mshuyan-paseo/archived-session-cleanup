@@ -56,7 +56,10 @@ const harness = vi.hoisted(() => {
       archivedAt: string;
     }>;
     listCalls: number;
-    listOptions: { filter?: Record<string, unknown> } | null;
+    listOptions: {
+      filter?: Record<string, unknown>;
+      sort?: Array<{ key: string; direction: string }>;
+    } | null;
     listOverride: null | (() => Promise<{ items: Array<{ agentId: string; provider: string; title: string | null; cwd: string; archivedAt: string }> }>);
     emitUpdate: ((message: unknown) => void) | null;
     emitSnapshot: ((snapshot: unknown) => void) | null;
@@ -239,7 +242,10 @@ const harness = vi.hoisted(() => {
   };
   const paseo = {
     agents: {
-      list: async (options?: { filter?: Record<string, unknown> }) => {
+      list: async (options?: {
+        filter?: Record<string, unknown>;
+        sort?: Array<{ key: string; direction: string }>;
+      }) => {
         state.listOptions = options ?? null;
         return { entries: [], subscription };
       },
@@ -541,13 +547,14 @@ test("routine streaming updates of ACTIVE sessions never reload the archived lis
   await act(async () => renderer.unmount());
 });
 
-test("the live subscription observes archived AND background sessions (FULL_AGENT_FILTER alignment)", async () => {
+test("R237 R2 F02: the live subscription observes archived AND background sessions with immutable created_at ASC sort (FULL_AGENT_FILTER alignment)", async () => {
   const renderer = await renderScreen();
   expect(harness.state.listOptions?.filter).toEqual({
     includeArchived: true,
     includeBackground: true,
     includeInternal: false,
   });
+  expect(harness.state.listOptions?.sort).toEqual([{ key: "created_at", direction: "asc" }]);
   await act(async () => renderer.unmount());
 });
 

@@ -169,6 +169,20 @@ function makeFakeDaemon(state: HostState) {
       client.isConnected = false;
     }),
     deleteAgent: vi.fn(async (_agentId: string) => {}),
+    // R237 R2 F01: exact read-only `fetch_workspace_request` (getWorkspace).
+    // Active background/projectless workspaces are returned by exact id for
+    // the opted-in managed connection; archived/missing return null.
+    fetchWorkspace: vi.fn(async (workspaceId: string) => {
+      const active = state.activeWorkspaces.find((workspace) => workspace.id === workspaceId);
+      if (!active) return null;
+      return {
+        id: active.id,
+        projectId: active.projectId,
+        background: active.background,
+        archivedAt: null,
+        name: active.id,
+      };
+    }),
     // Host compat: workspace.archive.list.response filters projectId === null
     // for a non-opted-in client.
     listArchivedWorkspaces: vi.fn(async (options: { workspaceId?: string }) => {

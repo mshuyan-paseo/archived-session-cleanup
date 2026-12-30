@@ -417,6 +417,11 @@ export function ArchivedCleanupScreen({
         // sessions must both be observed, or a background session's archive
         // transition would never refresh the open screen.
         filter: { includeArchived: true, includeBackground: true, includeInternal: false },
+        // R237 R2 F02: Paseo 0.23.1 keyset-paginates agents by mutable
+        // updated_at unless an explicit sort is supplied; mirror the server's
+        // immutable FULL_AGENT_SORT (created_at ASC with id ASC tie-break) so
+        // this observation subscription sees the same stable full world.
+        sort: [{ key: "created_at", direction: "asc" }],
         subscribe: {},
         signal: lifetime.signal,
       })

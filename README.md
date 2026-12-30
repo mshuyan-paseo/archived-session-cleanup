@@ -9,9 +9,9 @@ audit with preview-and-confirm repairs.
 
 The plugin only deletes native provider data and Paseo records. It never
 deletes a working directory and never restores/unarchives a session (Paseo core
-owns unarchiving). This document describes the current `0.7.16` architecture.
-Historical changes and retired components are kept only in the clearly marked
-section at the end.
+owns unarchiving). This document describes the current architecture (see
+`OVERVIEW.md` Version notes for release history). Historical changes and
+retired components are kept only in the clearly marked section at the end.
 
 ## Install and update (Git-managed)
 
@@ -142,7 +142,16 @@ the selected host. The daemon and every viewing app must satisfy
   `created_at ASC` (`id ASC` tie-break) on every full-agent page because the
   0.23.1 keyset pager defaults to mutable `updated_at DESC`; incomplete
   pagination (missing/repeated cursor, page cap, transport failure) fails
-  closed instead of feeding a partial list to cleanup/share protection.
+  closed instead of feeding a partial list to cleanup/share protection, and
+  the `MAX_PAGES` cap counts the first page (no 1001st-page fetch). Because
+  0.23.1 `workspaces.list` exposes no immutable sort key (only mutable
+  `status_priority`/`activity_at`/`name`/`project_id`), workspace membership
+  keeps the batched active scan and rechecks every requested id it did not
+  hit with the exact read-only `fetch_workspace_request`
+  (`daemon.fetchWorkspace(id)`) on the same managed connection before any
+  archive probe or `missing` verdict; an exact failure or unexpected
+  descriptor is fail-closed `unknown`. Observation `resync` and reconnect
+  snapshot failures reuse the same bounded exponential backoff retry.
   `deleteAgent` uses the same managed connection and resolves only after the
   daemon's `agent_deleted` acknowledgement. Observation init retries with
   capped exponential backoff until the daemon is ready and never duplicates
