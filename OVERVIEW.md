@@ -46,7 +46,7 @@ R137 r3 closes the last real production-chain gap in R137-2. `describeArchivedNa
 
 ## Version notes
 
-### Unreleased
+### v0.8.1（2026-12-30）
 
 - **R237（`archived-session-cleanup`：D-B1/S-B1 保护类③ + D-B2 保护类⑤ + SDK 0.23.1 对齐 + D-B5.1 文档措辞；版本保持 `0.8.0`，不发版、不打 tag、仅推送功能分支）**：
   - **D-B1/S-B1**：`server/paseo/gateway.ts` 新增唯一 opted-in 本地读面 `refreshLocalAgent(agentId)`（与 `listLocalAgents` 同一 `projectless_workspaces: true` 受管 lean 客户端；`agents.ref(id).refresh()` 只读 `fetch_agent_request`，绝不 `reload()`，`finally` 统一 `api.dispose()`）；`server/cleanup.ts` 的 `recheckLiveBeforeDelete` 与 `server/cleanup/runtime.ts` 的 `createLiveArchivedGuard` 改为只消费 `gateway.refreshLocalAgent + gateway.listLocalAgents`，删除 `paseo`/`hasRef` 双路径与旧 `refreshAgent(paseo, id)`；`index.server.ts` 的清理引擎接线不再传入 `server.paseo`（`SessionEngineOptions.paseo` 仅保留为引擎不读取的过渡兼容签名）；`server.paseo` 仍用于配置/主机/跨机回收/provider launch、以及归档修复（`archiveAgentSafely` 的 refresh/archive 等长命服务账号作用域）等路径，但清理前完整性链（refresh + 全量列表 + 删除）不再消费它。真实 0.23.1 宿主 `session.js:7441-7476` 的 `handleFetchAgent` 对无 `projectless_workspaces` 能力的客户端 projectless exact-id 返回 `{agent:null}`；`refresh()` 走只读 `fetch_agent_request`，而 `reload()` 才是会 `unarchiveAgentState` 的 `refresh_agent_request`（`session.js:4782-4853`）。
