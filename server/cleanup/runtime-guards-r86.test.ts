@@ -97,13 +97,12 @@ describe("243-R86 real archived guard negative branches", () => {
   const frozen = { provider: "dsh", nativeSessionId: UUID, cwd: "C:\\fixture" };
 
   function makeGuard(refreshed: PaseoAgentRecord | null, listed: () => Promise<PaseoAgentRecord[]>) {
-    const paseo = { agents: { ref: vi.fn() } } as never;
-    const refreshAgent = vi.fn(async () => refreshed);
+    const refreshLocalAgent = vi.fn(async (_agentId: string) => refreshed);
     const gateway = {
-      refreshAgent,
+      refreshLocalAgent,
       listLocalAgents: listed,
-    } as unknown as Pick<PaseoGateway, "refreshAgent" | "listLocalAgents">;
-    return { guard: createLiveArchivedGuard({ paseo, gateway }), refreshAgent };
+    } as unknown as Pick<PaseoGateway, "refreshLocalAgent" | "listLocalAgents">;
+    return { guard: createLiveArchivedGuard({ gateway }), refreshLocalAgent };
   }
 
   it("allows the normal archived-unshared case and refuses unarchive, vanish, refresh/list failures, canonical sharing and identity drift", async () => {
@@ -111,9 +110,10 @@ describe("243-R86 real archived guard negative branches", () => {
 
     // Happy path control: still archived, no sharer, identity unchanged.
     {
-      const { guard, refreshAgent } = makeGuard(archivedRecord, async () => [archivedRecord]);
+      const { guard, refreshLocalAgent } = makeGuard(archivedRecord, async () => [archivedRecord]);
       await expect(guard(archived, "purge", frozen)).resolves.toEqual({ ok: true });
-      expect(refreshAgent).toHaveBeenCalledTimes(1);
+      expect(refreshLocalAgent).toHaveBeenCalledTimes(1);
+      expect(refreshLocalAgent).toHaveBeenCalledWith(archived.id);
     }
     // Unarchived while cleanup is in flight → not_archived.
     {
@@ -127,14 +127,13 @@ describe("243-R86 real archived guard negative branches", () => {
     }
     // Refresh throws → fail_closed, never optimistic allow.
     {
-      const paseo = { agents: { ref: vi.fn() } } as never;
       const gateway = {
-        refreshAgent: vi.fn(async () => {
+        refreshLocalAgent: vi.fn(async () => {
           throw new Error("synthetic refresh outage");
         }),
         listLocalAgents: vi.fn(async () => [archivedRecord]),
-      } as unknown as Pick<PaseoGateway, "refreshAgent" | "listLocalAgents">;
-      const guard = createLiveArchivedGuard({ paseo, gateway });
+      } as unknown as Pick<PaseoGateway, "refreshLocalAgent" | "listLocalAgents">;
+      const guard = createLiveArchivedGuard({ gateway });
       await expect(guard(archived, "purge", frozen)).resolves.toEqual({ ok: false, status: "failed", reason: "fail_closed" });
     }
     // Live list unavailable → fail_closed.

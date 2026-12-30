@@ -1,5 +1,3 @@
-import type { PaseoApi } from "@getpaseo/client";
-
 import { sanitizeDisplayError, sanitizeDisplayText } from "../shared/sanitize";
 import { extractNativeSessionId, resolveProviderFamily, sameNativeSessionId } from "./adapters/registry";
 import type { LiveListReader } from "./live-list";
@@ -138,12 +136,14 @@ export type LiveDeleteRecheckOutcome =
  * a batch-head snapshot goes stale (any client can unarchive a session by
  * prompting it, or create a new record sharing the same native session).
  *
- * Production guard: when the official API exposes `agents.ref`, a live
- * `gateway.refreshAgent` (public read-only `ref.refresh()` — NEVER `reload()`,
- * which unarchives) is MANDATORY; a refresh failure, a vanished record or a
- * cleared `archivedAt` fails closed. Legacy unit fixtures without `agents.ref`
- * skip only that per-target refresh; the real-time full-list re-check below
- * still applies to them.
+ * R237 / D-B1 / S-B1: the per-target refresh is ALWAYS performed through the
+ * gateway's single opted-in local read face `gateway.refreshLocalAgent`
+ * (public read-only `ref.refresh()` — NEVER `reload()`, which unarchives).
+ * There is no `hasRef`/caller-API bypass anymore: `server.paseo` lacks
+ * `projectless_workspaces` and the real 0.23.x host returns `null` from its
+ * exact-id path, which previously marked every archived projectless target
+ * `not_found`. A refresh failure, a vanished record or a cleared `archivedAt`
+ * fails closed.
  *
  * The real-time full list is then re-read through `gateway.listLocalAgents`
  * (G1-05: the opted-in managed connection, so projectless sharers count) and
@@ -153,8 +153,7 @@ export type LiveDeleteRecheckOutcome =
  * session and the Paseo record.
  */
 export async function recheckLiveBeforeDelete(input: {
-  paseo: PaseoApi;
-  gateway: Pick<PaseoGateway, "refreshAgent" | "listLocalAgents">;
+  gateway: Pick<PaseoGateway, "refreshLocalAgent" | "listLocalAgents">;
   record: ArchivedAgentRecord;
   /**
    * Fix-ASC-Speedup §3: optional gated live-list reader shared across the batch.
@@ -164,28 +163,25 @@ export async function recheckLiveBeforeDelete(input: {
    */
   liveList?: LiveListReader;
 }): Promise<LiveDeleteRecheckOutcome> {
-  const { paseo, gateway, record } = input;
-  const hasRef = typeof paseo.agents?.ref === "function";
-  if (hasRef) {
-    let refreshed;
-    try {
-      refreshed = await gateway.refreshAgent(paseo, record.id);
-    } catch (error) {
-      return {
-        ok: false,
-        result: result(record, "provider_failed", {
-          error: `Pre-delete live refresh failed; refusing delete (fail-closed): ${errorMessage(error, "unknown error")}`,
-        }),
-      };
-    }
-    if (!refreshed) {
-      return { ok: false, result: result(record, "not_found") };
-    }
-    if (!refreshed.archivedAt) {
-      // Unarchived elsewhere (e.g. the user prompted the session) after the
-      // batch snapshot: the native data now belongs to a live session.
-      return { ok: false, result: result(refreshed, "not_archived") };
-    }
+  const { gateway, record } = input;
+  let refreshed;
+  try {
+    refreshed = await gateway.refreshLocalAgent(record.id);
+  } catch (error) {
+    return {
+      ok: false,
+      result: result(record, "provider_failed", {
+        error: `Pre-delete live refresh failed; refusing delete (fail-closed): ${errorMessage(error, "unknown error")}`,
+      }),
+    };
+  }
+  if (!refreshed) {
+    return { ok: false, result: result(record, "not_found") };
+  }
+  if (!refreshed.archivedAt) {
+    // Unarchived elsewhere (e.g. the user prompted the session) after the
+    // batch snapshot: the native data now belongs to a live session.
+    return { ok: false, result: result(refreshed, "not_archived") };
   }
   let liveRecords;
   try {

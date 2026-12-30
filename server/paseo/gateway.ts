@@ -16,16 +16,17 @@
  *    remote `hosts.client` API (whose capabilities the remote host controls;
  *    projectless entries stay an upstream boundary there, documented in
  *    OVERVIEW.md). The host-provided `PaseoApi` (`context.paseo` /
- *    `server.paseo`) is retained for RPC work (config / hosts / single-target
- *    `refreshAgent`), but on Paseo 0.23.0 its plugin service client does NOT
+ *    `server.paseo`) is retained for RPC work (config / hosts / archive
+ *    repair), but on Paseo 0.23.x its plugin service client does NOT
  *    advertise `projectless_workspaces`: the host therefore filters
  *    projectless agents/workspaces from its lists and archive queries AND
  *    from exact-id `fetch_agent` (a `refresh()` through that API returns
- *    `null` for a projectless agent). R218/R223: RPC `context.paseo` is
+ *    `null` for a projectless agent). R218/R223/R237: RPC `context.paseo` is
  *    caller-scoped and only valid inside that handler; background tasks use
  *    the long-lived `server.paseo` resolved once in `index.server.ts`. The
- *    integrity-critical local reads and observation therefore stay on the
- *    opted-in managed connection below instead of moving to `server.paseo`;
+ *    integrity-critical local reads (`listLocalAgents`, `refreshLocalAgent`)
+ *    and observation therefore stay on the opted-in managed connection below
+ *    instead of moving to `server.paseo`;
  *    that upstream capability gap is documented in OVERVIEW.md with the
  *    re-evaluation condition for retiring this connection.
  *  - `deleteAgent` uses ONE managed local lean host client
@@ -91,6 +92,7 @@
 import {
   createPaseoApi,
   type PaseoAgent,
+  type PaseoAgentListOptions,
   type PaseoAgentListResult,
   type PaseoApi,
   type PaseoWorkspaceListResult,
@@ -188,6 +190,18 @@ export const FULL_AGENT_FILTER = {
   includeBackground: true,
   includeInternal: false,
 } as const;
+
+/**
+ * R237 / D-B2: the immutable full-agent ordering every complete enumeration
+ * pins on the Paseo 0.23.1 keyset pager. `created_at` never changes for an
+ * existing record (activity only moves `updated_at`/`last_activity_at`), and
+ * the host breaks equal timestamps by ascending `id`. A sharer that becomes
+ * active during pagination therefore stays in its original page, and a newly
+ * created sharer sorts after the cursor and is picked up by a later page.
+ */
+export const FULL_AGENT_SORT: NonNullable<PaseoAgentListOptions["sort"]> = [
+  { key: "created_at", direction: "asc" },
+];
 
 const PAGE_LIMIT = 200;
 /** Deterministic runaway guard: no legitimate daemon has 200k agents. */
@@ -287,17 +301,21 @@ export interface PaseoGateway {
    */
   listLocalAgents(): Promise<PaseoAgentRecord[]>;
   /**
-   * CL-F1: read-only live refresh of ONE agent through the public
-   * `paseo.agents.ref(id).refresh()` contract (the SDK's fetchAgent path).
-   * NEVER `reload()`: reload reopens the provider session and unarchives the
-   * agent. Resolves to the normalized fresh record, or null when the host
-   * reports no such agent. A refresh failure propagates so the caller can
-   * fail closed before any irreversible delete. The result inherits the
-   * capability of the passed API: on Paseo 0.23.0 a plugin service/context
-   * API without `projectless_workspaces` gets `null` for a projectless
-   * agent from the host's exact-id fetch as well.
+   * R237 / D-B1 / S-B1: read-only live refresh of ONE agent through the SAME
+   * opted-in managed connection as `listLocalAgents` — the single local
+   * integrity read face (`capabilities: { projectless_workspaces: true }`).
+   * Calls the public `agents.ref(id).refresh()` contract only (the SDK's
+   * read-only `fetch_agent_request`); NEVER `reload()`, which is the separate
+   * host `refresh_agent_request` that reopens the provider session and
+   * unarchives the agent. The per-call API scope is always disposed in
+   * `finally`. Resolves to the normalized fresh record, or null when the host
+   * reports no such agent; a refresh failure propagates so callers fail
+   * closed before any irreversible delete. A plugin service/context API
+   * without the capability (`server.paseo` / `context.paseo`) is never used
+   * here because the real 0.23.x host returns `null` for projectless records
+   * from that blind exact-id path.
    */
-  refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null>;
+  refreshLocalAgent(agentId: string): Promise<PaseoAgentRecord | null>;
   /** Managed-connection hard delete; resolves after the `agent_deleted` ack. */
   deleteAgent(agentId: string): Promise<void>;
   /**
@@ -449,21 +467,52 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     return instance;
   }
 
+  /**
+   * R237 / D-B2: the ONE query shape for every full-agent enumeration. The
+   * immutable sort is sent on the FIRST and EVERY follow-up page so the host
+   * keyset cursor keeps seeking in `created_at ASC, id ASC` order.
+   */
+  function fullAgentListOptions(cursor: string | null = null): PaseoAgentListOptions {
+    return {
+      filter: { ...FULL_AGENT_FILTER },
+      sort: FULL_AGENT_SORT.map((spec) => ({ ...spec })),
+      page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+    };
+  }
+
+  /**
+   * R237 / D-B2: fail-closed cursor validation shared by complete-list
+   * pagination and observation snapshots. `hasMore` with no cursor, any
+   * repeated cursor (self-loop or multi-cursor cycle), and the page cap are
+   * all hard errors so a truncated result is never mistaken for completeness.
+   */
+  function nextFullAgentCursor(
+    pageInfo: PaseoAgentListResult["pageInfo"],
+    seenCursors: Set<string>,
+  ): string | null {
+    if (!pageInfo.hasMore) return null;
+    const next = pageInfo.nextCursor;
+    if (!next) {
+      throw new Error("Paseo agent list pagination incomplete: hasMore without nextCursor");
+    }
+    if (seenCursors.has(next)) {
+      throw new Error("Paseo agent list pagination stalled: repeated nextCursor");
+    }
+    return next;
+  }
+
   /** The ONE pagination loop every full-agent query in this gateway uses. */
   async function paginateAgents(api: PaseoApi): Promise<PaseoAgentRecord[]> {
     const records: PaseoAgentRecord[] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
-      const result: PaseoAgentListResult = await api.agents.list({
-        filter: { ...FULL_AGENT_FILTER },
-        page: { limit: PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
-      });
+      const result: PaseoAgentListResult = await api.agents.list(fullAgentListOptions(cursor));
       for (const entry of result.entries) records.push(agentRecordFromSnapshot(entry.agent));
-      if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return records;
-      if (result.pageInfo.nextCursor === cursor) {
-        throw new Error("Paseo agent list pagination stalled: repeated nextCursor");
-      }
-      cursor = result.pageInfo.nextCursor;
+      const next = nextFullAgentCursor(result.pageInfo, seenCursors);
+      if (next === null) return records;
+      seenCursors.add(next);
+      cursor = next;
     }
     throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
   }
@@ -489,18 +538,25 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   }
 
   /**
-   * CL-F1: the same read-only per-target refresh the archive guard uses
-   * (archive-guard.ts `ref.refresh()`), exposed for the cleanup batch's
-   * pre-delete live re-check. `refresh()` only fetches the current snapshot;
-   * it never reopens the session and never clears `archivedAt`. On 0.23.0 the
-   * host filters exact-id fetches by the caller's `projectless_workspaces`
-   * capability, so this call only sees projectless records when `paseo` is an
-   * opted-in API (the gateway's managed lean connection is).
+   * R237 / D-B1 / S-B1: read-only per-target refresh through the SAME
+   * opted-in managed connection (and per-call API scope lifecycle) as
+   * `listLocalAgents`. The SDK's `agents.ref(id).refresh()` sends the host's
+   * read-only `fetch_agent_request`; it never calls `reload()`
+   * (`refresh_agent_request`, which unarchives and reloads the provider
+   * session). Because this connection advertises `projectless_workspaces`,
+   * real 0.23.x hosts return projectless archived records here instead of the
+   * blind `{agent:null}` result a non-opted-in `server.paseo` would get.
    */
-  async function refreshAgent(paseo: PaseoApi, agentId: string): Promise<PaseoAgentRecord | null> {
+  async function refreshLocalAgent(agentId: string): Promise<PaseoAgentRecord | null> {
     const id = assertSafeId(agentId, "Paseo agent");
-    const refreshed = await paseo.agents.ref(id).refresh();
-    return refreshed?.agent ? agentRecordFromSnapshot(refreshed.agent) : null;
+    const daemon = await ensureClient();
+    const api = apiFactory(daemon, new AbortController().signal);
+    try {
+      const refreshed = await api.agents.ref(id).refresh();
+      return refreshed?.agent ? agentRecordFromSnapshot(refreshed.agent) : null;
+    } finally {
+      await api.dispose().catch(() => {});
+    }
   }
 
   /**
@@ -511,6 +567,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
    */
   async function paginateActiveWorkspaceIds(api: PaseoApi, signal?: AbortSignal): Promise<Set<string>> {
     const ids = new Set<string>();
+    const seenCursors = new Set<string>();
     let cursor: string | null = null;
     for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
       if (signal?.aborted) return ids;
@@ -521,11 +578,16 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       });
       if (signal?.aborted) return ids;
       for (const workspace of result.entries) ids.add(workspace.id);
-      if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return ids;
-      if (result.pageInfo.nextCursor === cursor) {
+      if (!result.pageInfo.hasMore) return ids;
+      const next = result.pageInfo.nextCursor;
+      if (!next) {
+        throw new Error("Paseo workspace list pagination incomplete: hasMore without nextCursor");
+      }
+      if (seenCursors.has(next)) {
         throw new Error("Paseo workspace list pagination stalled: repeated nextCursor");
       }
-      cursor = result.pageInfo.nextCursor;
+      seenCursors.add(next);
+      cursor = next;
     }
     throw new Error(`Paseo workspace list pagination exceeded ${MAX_PAGES} pages`);
   }
@@ -606,36 +668,50 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
     await daemon.deleteAgent(id);
   }
 
-  /** Merge the remaining pages after a (possibly partial) first page. */
+  /**
+   * R237 / D-B2: merge the remaining pages after a (possibly partial) first
+   * page. Any incomplete shape (missing cursor, repeated cursor via
+   * seenCursors, page cap, transport failure) THROWS so observation never
+   * emits a truncated snapshot as if it were complete. Warnings are kept for
+   * the stalled/page-cap diagnostics while the error propagates to onError /
+   * the bounded init retry.
+   */
   async function collectRemainingPages(
     api: PaseoApi,
     first: PaseoAgentListResult,
     into: PaseoAgentRecord[],
   ): Promise<void> {
+    const seenCursors = new Set<string>();
     let pageInfo = first.pageInfo;
-    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex += 1) {
-      if (!pageInfo.hasMore || !pageInfo.nextCursor) return;
-      const next = await api.agents.list({
-        filter: { ...FULL_AGENT_FILTER },
-        page: { limit: PAGE_LIMIT, cursor: pageInfo.nextCursor },
-      });
-      for (const entry of next.entries) into.push(agentRecordFromSnapshot(entry.agent));
-      if (next.pageInfo.nextCursor === pageInfo.nextCursor) {
-        // P2-D: a stalled cursor truncates the snapshot. Surface it (aligned
-        // with listAgents, which throws) instead of silently dropping pages;
-        // layers 2/3 still backstop shared-session safety at delete time.
+    let pagesFetched = 0;
+    while (true) {
+      if (!pageInfo.hasMore) return;
+      const requestCursor = pageInfo.nextCursor;
+      if (!requestCursor) {
+        throw new Error("Paseo agent list pagination incomplete: hasMore without nextCursor");
+      }
+      if (seenCursors.has(requestCursor)) {
+        // P2-D: a stalled cursor truncates the snapshot — surface it and fail
+        // closed instead of delivering a partial list as the full snapshot.
         log.warn(
           "[archived-session-cleanup] observation pagination stalled: repeated nextCursor; snapshot may be incomplete",
         );
-        return;
+        throw new Error("Paseo agent list pagination stalled: repeated nextCursor");
       }
+      if (pagesFetched >= MAX_PAGES) {
+        // Dispatch 51-A G1-12: exhausting the page cap with more pages
+        // remaining truncates the snapshot — surface it and fail closed.
+        log.warn(
+          `[archived-session-cleanup] observation pagination reached the ${MAX_PAGES}-page cap; snapshot may be incomplete`,
+        );
+        throw new Error(`Paseo agent list pagination exceeded ${MAX_PAGES} pages`);
+      }
+      seenCursors.add(requestCursor);
+      const next = await api.agents.list(fullAgentListOptions(requestCursor));
+      pagesFetched += 1;
+      for (const entry of next.entries) into.push(agentRecordFromSnapshot(entry.agent));
       pageInfo = next.pageInfo;
     }
-    // Dispatch 51-A G1-12: exhausting the page cap with more pages remaining truncates the snapshot —
-    // surface it (aligned with the stalled-cursor warning) instead of silently dropping the tail.
-    log.warn(
-      `[archived-session-cleanup] observation pagination reached the ${MAX_PAGES}-page cap; snapshot may be incomplete`,
-    );
   }
 
   function startObservation(callbacks: GatewayObservationCallbacks): () => Promise<void> {
@@ -667,7 +743,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       resyncInFlight = true;
       void (async () => {
         try {
-          const first = await api.agents.list({ filter: { ...FULL_AGENT_FILTER } });
+          const first = await api.agents.list(fullAgentListOptions());
           await emitSnapshot(api, first);
         } catch (error) {
           if (!stopped) {
@@ -736,10 +812,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
       }
       observationApi = api;
 
-      const listed = await api.agents.list({
-        filter: { ...FULL_AGENT_FILTER },
-        subscribe: {},
-      });
+      const listed = await api.agents.list({ ...fullAgentListOptions(), subscribe: {} });
       if (stopped) {
         // stop() already awaits the API disposal that releases this handle.
         return;
@@ -902,7 +975,7 @@ export function createPaseoGateway(options: PaseoGatewayOptions = {}): PaseoGate
   return {
     listAgents,
     listLocalAgents,
-    refreshAgent,
+    refreshLocalAgent,
     resolveWorkspaceStatuses,
     deleteAgent,
     startObservation,

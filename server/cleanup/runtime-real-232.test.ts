@@ -69,7 +69,7 @@ function agentRecord(id: string, provider: string, sessionId: string): PaseoAgen
 function fakeGateway(records: PaseoAgentRecord[]): PaseoGateway & { deleteAgent: ReturnType<typeof vi.fn> } {
   return {
     listLocalAgents: vi.fn(async () => records),
-    refreshAgent: vi.fn(async (_paseo: unknown, id: string) => records.find((record) => record.id === id) ?? null),
+    refreshLocalAgent: vi.fn(async (id: string) => records.find((record) => record.id === id) ?? null),
     deleteAgent: vi.fn(async (id: string) => {
       const index = records.findIndex((record) => record.id === id);
       if (index >= 0) records.splice(index, 1);

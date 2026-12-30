@@ -61,7 +61,7 @@ interface FakeGateway {
   startObservation: ReturnType<typeof vi.fn>;
   dispose: ReturnType<typeof vi.fn>;
   deleteAgent: ReturnType<typeof vi.fn>;
-  refreshAgent: ReturnType<typeof vi.fn>;
+  refreshLocalAgent: ReturnType<typeof vi.fn>;
   resolveWorkspaceStatuses: ReturnType<typeof vi.fn>;
 }
 
@@ -71,7 +71,7 @@ function makeGateway(listImpl: () => Promise<PaseoAgentRecord[]>): FakeGateway {
     startObservation: vi.fn(() => () => {}),
     dispose: vi.fn(async () => {}),
     deleteAgent: vi.fn(async () => {}),
-    refreshAgent: vi.fn(async () => null),
+    refreshLocalAgent: vi.fn(async () => null),
     resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] })),
   };
 }
@@ -232,7 +232,7 @@ describe("R137 r2 / R137-4 real index.server.ts startup recovery IIFE", () => {
     // Read-only proof: only listLocalAgents was used; no delete/refresh, intent bytes untouched.
     expect(gateway.listLocalAgents).toHaveBeenCalled();
     expect(gateway.deleteAgent).not.toHaveBeenCalled();
-    expect(gateway.refreshAgent).not.toHaveBeenCalled();
+    expect(gateway.refreshLocalAgent).not.toHaveBeenCalled();
     expect(await readFile(intentPath, "utf8")).toBe(rawBefore);
     // R137-7: an accepted recovery (report returned true) logs restoration.
     const acceptedLogs = vi

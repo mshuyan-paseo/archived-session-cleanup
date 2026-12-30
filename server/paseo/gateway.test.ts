@@ -9,6 +9,7 @@ import {
   agentRecordFromSnapshot,
   createPaseoGateway,
   FULL_AGENT_FILTER,
+  FULL_AGENT_SORT,
   type GatewayClientConfig,
   type GatewayDaemonClient,
   type PaseoAgentRecord,
@@ -147,7 +148,18 @@ describe("agentRecordFromSnapshot", () => {
   });
 });
 
-describe("refreshAgent (CL-F1 read-only live refresh)", () => {
+describe("refreshLocalAgent (R237 CL-F1 read-only opted-in live refresh)", () => {
+  function gatewayWithManagedApi(api: PaseoApi) {
+    const daemon = makeFakeDaemon();
+    const createApi = vi.fn(() => api);
+    const gateway = createPaseoGateway({
+      paseoHome: home,
+      createDaemonClient: () => daemon as unknown as GatewayDaemonClient,
+      createApi,
+    });
+    return { gateway, daemon };
+  }
+
   test("maps the refreshed snapshot and never calls reload()", async () => {
     const reload = vi.fn();
     const refresh = vi.fn(async () => ({
@@ -158,9 +170,10 @@ describe("refreshAgent (CL-F1 read-only live refresh)", () => {
       project: null,
     }));
     const ref = vi.fn(() => ({ refresh, reload }));
-    const paseo = { agents: { ref } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    const record = await gateway.refreshAgent(paseo, "a1");
+    const dispose = vi.fn(async () => {});
+    const api = { agents: { ref }, dispose } as unknown as PaseoApi;
+    const { gateway, daemon } = gatewayWithManagedApi(api);
+    const record = await gateway.refreshLocalAgent("a1");
     expect(record).toMatchObject({
       id: "a1",
       archivedAt: "2026-11-01T00:00:00.000Z",
@@ -169,14 +182,18 @@ describe("refreshAgent (CL-F1 read-only live refresh)", () => {
     expect(ref).toHaveBeenCalledWith("a1");
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(reload).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(daemon.connect).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
   test("a null refresh result (no such agent) maps to null", async () => {
     const refresh = vi.fn(async () => null);
-    const paseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    expect(await gateway.refreshAgent(paseo, "a1")).toBeNull();
+    const dispose = vi.fn(async () => {});
+    const api = { agents: { ref: () => ({ refresh }) }, dispose } as unknown as PaseoApi;
+    const { gateway } = gatewayWithManagedApi(api);
+    expect(await gateway.refreshLocalAgent("a1")).toBeNull();
+    expect(dispose).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
@@ -184,20 +201,25 @@ describe("refreshAgent (CL-F1 read-only live refresh)", () => {
     const refresh = vi.fn(async () => {
       throw new Error("daemon offline");
     });
-    const paseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    await expect(gateway.refreshAgent(paseo, "a1")).rejects.toThrow("daemon offline");
+    const dispose = vi.fn(async () => {});
+    const api = { agents: { ref: () => ({ refresh }) }, dispose } as unknown as PaseoApi;
+    const { gateway } = gatewayWithManagedApi(api);
+    await expect(gateway.refreshLocalAgent("a1")).rejects.toThrow("daemon offline");
+    expect(dispose).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });
 
   test("an unsafe agent id is refused before any RPC", async () => {
     const ref = vi.fn();
-    const paseo = { agents: { ref } } as unknown as PaseoApi;
-    const gateway = createPaseoGateway({ paseoHome: home });
-    await expect(gateway.refreshAgent(paseo, "../evil")).rejects.toThrow(
+    const dispose = vi.fn(async () => {});
+    const api = { agents: { ref }, dispose } as unknown as PaseoApi;
+    const { gateway, daemon } = gatewayWithManagedApi(api);
+    await expect(gateway.refreshLocalAgent("../evil")).rejects.toThrow(
       /Refusing unsafe Paseo agent ID/,
     );
     expect(ref).not.toHaveBeenCalled();
+    expect(daemon.connect).not.toHaveBeenCalled();
+    expect(dispose).not.toHaveBeenCalled();
     await gateway.dispose();
   });
 });
@@ -213,7 +235,11 @@ describe("listAgents pagination", () => {
       }),
     ];
     const list = vi.fn(
-      async (_options?: { filter?: unknown; page?: { limit: number; cursor?: string } }) =>
+      async (_options?: {
+        filter?: unknown;
+        sort?: Array<{ key: string; direction: string }>;
+        page?: { limit: number; cursor?: string };
+      }) =>
         pages.shift()!,
     );
     const paseo = { agents: { list } } as unknown as PaseoApi;
@@ -224,7 +250,14 @@ describe("listAgents pagination", () => {
     expect(records.map((record) => record.id)).toEqual(["a1", "a2", "a3"]);
     expect(records[2]!.archivedAt).toBe("2026-11-01T00:00:00.000Z");
     expect(list).toHaveBeenCalledTimes(3);
-    expect(list.mock.calls[0]![0]).toMatchObject({ filter: FULL_AGENT_FILTER });
+    expect(list.mock.calls[0]![0]).toMatchObject({
+      filter: FULL_AGENT_FILTER,
+      sort: FULL_AGENT_SORT,
+    });
+    expect(FULL_AGENT_SORT).toEqual([{ key: "created_at", direction: "asc" }]);
+    for (const call of list.mock.calls) {
+      expect(call[0]!.sort).toEqual([{ key: "created_at", direction: "asc" }]);
+    }
     expect(list.mock.calls[0]![0]!.page).toEqual({ limit: 200 });
     expect(list.mock.calls[1]![0]!.page).toEqual({ limit: 200, cursor: "c1" });
     expect(list.mock.calls[2]![0]!.page).toEqual({ limit: 200, cursor: "c2" });
@@ -247,13 +280,13 @@ describe("listAgents pagination", () => {
     await gateway.dispose();
   });
 
-  test("hasMore without a nextCursor terminates instead of looping", async () => {
+  test("R237: hasMore without a nextCursor fails closed instead of returning a partial list", async () => {
     const list = vi.fn(async () =>
       listResult([agentSnapshot("a1")], { hasMore: true, nextCursor: null }),
     );
     const paseo = { agents: { list } } as unknown as PaseoApi;
     const gateway = createPaseoGateway({ paseoHome: home });
-    expect((await gateway.listAgents(paseo)).map((r) => r.id)).toEqual(["a1"]);
+    await expect(gateway.listAgents(paseo)).rejects.toThrow(/incomplete|nextCursor/i);
     expect(list).toHaveBeenCalledTimes(1);
     await gateway.dispose();
   });

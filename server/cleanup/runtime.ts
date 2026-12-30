@@ -134,8 +134,14 @@ export function toEngineArchivedRecord(record: ArchivedAgentRecord): ArchivedRec
 }
 
 export interface LiveArchivedGuardOptions {
-  paseo: PaseoApi;
-  gateway: Pick<PaseoGateway, "refreshAgent" | "listLocalAgents">;
+  /**
+   * R237 / D-B1 / S-B1: the guard consumes ONLY the gateway's opted-in local
+   * read face (`refreshLocalAgent` + `listLocalAgents`). It no longer takes a
+   * caller `PaseoApi`: `server.paseo` / `context.paseo` lack the
+   * `projectless_workspaces` capability and their exact-id refresh returns
+   * `null` for projectless records on the real 0.23.x host.
+   */
+  gateway: Pick<PaseoGateway, "refreshLocalAgent" | "listLocalAgents">;
   liveList?: LiveListReader;
 }
 
@@ -157,7 +163,6 @@ export function createLiveArchivedGuard(
     let fresh;
     try {
       fresh = await recheckLiveBeforeDelete({
-        paseo: options.paseo,
         gateway: options.gateway,
         record: record as unknown as ArchivedAgentRecord,
         liveList: options.liveList,
@@ -494,6 +499,12 @@ export interface SessionEngineObserver {
 
 export interface SessionEngineOptions {
   ledger: ResidualLedger;
+  /**
+   * @deprecated R237 / S-B1 compatibility only: accepted but NEVER read by the
+   * engine. All integrity-critical local reads (refresh + full list + delete)
+   * ride the gateway's single opted-in connection; `server.paseo` remains for
+   * provider launch/config and cross-host service-account work.
+   */
   paseo?: PaseoApi;
   gateway?: PaseoGateway;
   liveListGuard?: LiveListGuard;
@@ -511,9 +522,9 @@ export interface SessionEngineOptions {
 /**
  * Build a RecordEngine for one RPC/task with the real adapters, live guards,
  * observer memory state and persistent audit sink wired consistently.
- * Read-only users (startup recovery, recheck) simply omit paseo/gateway; they
- * can never reach a purge or Paseo delete because no guard/delete is wired and
- * those methods do not call them.
+ * Read-only users (startup recovery, recheck) simply omit gateway; the legacy
+ * `paseo` option is ignored. They can never reach a purge or Paseo delete
+ * because no guard/delete is wired and those methods do not call them.
  */
 export function createSessionEngine(options: SessionEngineOptions): RecordEngine {
   const now = options.now ?? (() => new Date());
@@ -534,8 +545,8 @@ export function createSessionEngine(options: SessionEngineOptions): RecordEngine
     ...(options.paseoHome ? { paseoHome: options.paseoHome } : {}),
     ...(options.persistentAudit !== undefined ? { persistentAudit: options.persistentAudit } : {}),
   };
-  if (options.paseo && gateway) {
-    deps.guardArchived = createLiveArchivedGuard({ paseo: options.paseo, gateway, liveList });
+  if (gateway) {
+    deps.guardArchived = createLiveArchivedGuard({ gateway, liveList });
   } else if (options.getAdapter && !options.ephemeral) {
     // Test doubles may supply their own guard hooks via onAudit/getAdapter only.
   }

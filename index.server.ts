@@ -221,7 +221,6 @@ export default function contribute(server: PluginServerContext) {
     const adapterDependencies = adapterDependenciesFor(paseo);
     const options: Parameters<typeof createSessionEngine>[0] = {
       ledger,
-      paseo,
       gateway,
       adapterDependencies,
       ephemeral: createEphemeralExecutor(adapterDependencies),

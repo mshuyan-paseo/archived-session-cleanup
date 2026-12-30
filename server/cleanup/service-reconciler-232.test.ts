@@ -96,7 +96,7 @@ function gatewayOf(records: PaseoAgentRecord[]): PaseoGateway {
   return {
     listLocalAgents: vi.fn(async () => records),
     listAgents: vi.fn(async () => records),
-    refreshAgent: vi.fn(async (_paseo: unknown, id: string) => records.find((r) => r.id === id) ?? null),
+    refreshLocalAgent: vi.fn(async (id: string) => records.find((r) => r.id === id) ?? null),
     deleteAgent: vi.fn(async () => {}),
     resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] })),
   } as unknown as PaseoGateway;

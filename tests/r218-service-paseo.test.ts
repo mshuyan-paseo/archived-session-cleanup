@@ -161,7 +161,7 @@ interface FakeGateway {
   startObservation: ReturnType<typeof vi.fn>;
   dispose: ReturnType<typeof vi.fn>;
   deleteAgent: ReturnType<typeof vi.fn>;
-  refreshAgent: ReturnType<typeof vi.fn>;
+  refreshLocalAgent: ReturnType<typeof vi.fn>;
   listAgents: ReturnType<typeof vi.fn>;
   resolveWorkspaceStatuses: ReturnType<typeof vi.fn>;
 }
@@ -176,10 +176,7 @@ function makeGateway(snapshot: PaseoAgentRecord[]): FakeGateway {
     }),
     dispose: vi.fn(async () => {}),
     deleteAgent: vi.fn(async () => {}),
-    refreshAgent: vi.fn(async (api: PaseoApi, agentId: string) => {
-      const refreshed = await api.agents.ref(agentId).refresh();
-      return refreshed?.agent ?? null;
-    }),
+    refreshLocalAgent: vi.fn(async (agentId: string) => snapshot.find((record) => record.id === agentId) ?? null),
     listAgents: vi.fn(async (api: PaseoApi) => {
       const result = await api.agents.list({
         filter: { includeArchived: true, includeBackground: true, includeInternal: false },
@@ -474,7 +471,7 @@ describe("R218 D-A5: 0.23.0 server.paseo keeps background tasks alive after scop
     expect(archive).toHaveBeenCalledTimes(1);
   });
 
-  it("cleanup: deletes the still-archived target via server.paseo and still refuses a mid-flight restored target (fail-closed)", async () => {
+  it("cleanup: refreshes and deletes the still-archived target via the opted-in gateway read face and still refuses a mid-flight restored target (fail-closed)", async () => {
     const gate = deferred<void>();
     const archivedAt = "2026-12-20T00:00:00.000Z";
     const archOk = agentRecord("arch-ok", { archivedAt, persistence: null });
@@ -483,16 +480,16 @@ describe("R218 D-A5: 0.23.0 server.paseo keeps background tasks alive after scop
       "arch-ok": { ...archOk, archivedAt },
       "arch-restored": { ...archRestored, archivedAt: null },
     };
-    const handles = new Map<string, { refresh: ReturnType<typeof vi.fn> }>();
-    const ref = vi.fn((id: string) => {
-      const handle = { refresh: vi.fn(async () => ({ agent: refreshed[id] })) };
-      handles.set(id, handle);
-      return handle;
-    });
+    const ref = vi.fn();
     const servicePaseo = {
       agents: { ref, list: vi.fn() },
     } as unknown as PaseoApi;
     const gateway = makeGateway([archOk, archRestored]);
+    const refreshedCalls: string[] = [];
+    gateway.refreshLocalAgent = vi.fn(async (agentId: string) => {
+      refreshedCalls.push(agentId);
+      return refreshed[agentId] ?? null;
+    });
     gateway.listLocalAgents = vi.fn(async () => {
       await gate.promise;
       return [archOk, archRestored];
@@ -543,10 +540,12 @@ describe("R218 D-A5: 0.23.0 server.paseo keeps background tasks alive after scop
     for (const row of results) {
       expect(String(row.error ?? "")).not.toContain("Caller-scoped");
     }
-    expect(ref).toHaveBeenCalledWith("arch-ok");
-    expect(ref).toHaveBeenCalledWith("arch-restored");
-    expect(handles.get("arch-ok")?.refresh).toHaveBeenCalled();
-    expect(handles.get("arch-restored")?.refresh).toHaveBeenCalled();
+    // R237 / S-B1: the guard refresh rides the gateway's opted-in local read
+    // face, never the blind server.paseo exact-id path.
+    expect(gateway.refreshLocalAgent).toHaveBeenCalledWith("arch-ok");
+    expect(gateway.refreshLocalAgent).toHaveBeenCalledWith("arch-restored");
+    expect([...refreshedCalls].sort()).toEqual(["arch-ok", "arch-restored"]);
+    expect(ref).not.toHaveBeenCalled();
     expect(gateway.deleteAgent).toHaveBeenCalledTimes(1);
     expect(gateway.deleteAgent).toHaveBeenCalledWith("arch-ok");
     expect(done.cleanupSummary).toMatchObject({

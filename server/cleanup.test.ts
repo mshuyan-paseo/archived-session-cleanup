@@ -7,8 +7,6 @@
  */
 import { describe, expect, test, vi } from "vitest";
 
-import type { PaseoApi } from "@getpaseo/client";
-
 import {
   isSharedNativeSession,
   recheckLiveBeforeDelete,
@@ -92,11 +90,9 @@ describe("232-B isSharedNativeSession (shared-session protection input)", () => 
 });
 
 describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", () => {
-  const paseo = { agents: { ref: vi.fn() } } as unknown as PaseoApi;
-
   function gateway(overrides: Partial<Record<keyof PaseoGateway, unknown>> = {}): PaseoGateway {
     return {
-      refreshAgent: vi.fn(async (_api: PaseoApi, id: string) => (id === "agent-1" ? live(record()) : null)),
+      refreshLocalAgent: vi.fn(async (id: string) => (id === "agent-1" ? live(record()) : null)),
       listLocalAgents: vi.fn(async () => [live(record())]),
       ...overrides,
     } as unknown as PaseoGateway;
@@ -107,7 +103,6 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
     const fresh = live(record({ archivedAt: "2026-10-23T00:00:00.000Z" }));
     const other = live(record({ id: "other", persistence: { provider: "codex", sessionId: "thread-2" } }));
     const outcome = await recheckLiveBeforeDelete({
-      paseo,
       gateway: gateway({ listLocalAgents: vi.fn(async () => [fresh, other]) }),
       record: target,
     });
@@ -120,9 +115,8 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
 
   test("refresh failure → provider_failed fail-closed", async () => {
     const outcome = await recheckLiveBeforeDelete({
-      paseo,
       gateway: gateway({
-        refreshAgent: vi.fn(async () => {
+        refreshLocalAgent: vi.fn(async () => {
           throw new Error("refresh exploded");
         }),
       }),
@@ -137,15 +131,13 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
 
   test("null refresh → not_found; unarchived refresh → not_archived", async () => {
     const missing = await recheckLiveBeforeDelete({
-      paseo,
-      gateway: gateway({ refreshAgent: vi.fn(async () => null) }),
+      gateway: gateway({ refreshLocalAgent: vi.fn(async () => null) }),
       record: record(),
     });
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.result.status).toBe("not_found");
     const unarchived = await recheckLiveBeforeDelete({
-      paseo,
-      gateway: gateway({ refreshAgent: vi.fn(async () => live(record({ archivedAt: null }))) }),
+      gateway: gateway({ refreshLocalAgent: vi.fn(async () => live(record({ archivedAt: null }))) }),
       record: record(),
     });
     expect(unarchived.ok).toBe(false);
@@ -154,7 +146,6 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
 
   test("live-list failure → provider_failed fail-closed", async () => {
     const outcome = await recheckLiveBeforeDelete({
-      paseo,
       gateway: gateway({
         listLocalAgents: vi.fn(async () => {
           throw new Error("list exploded");
@@ -171,7 +162,6 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
 
   test("target missing from the live list → not_found", async () => {
     const outcome = await recheckLiveBeforeDelete({
-      paseo,
       gateway: gateway({ listLocalAgents: vi.fn(async () => []) }),
       record: record(),
     });
@@ -179,12 +169,15 @@ describe("232-B recheckLiveBeforeDelete (read-only pre-delete live re-check)", (
     if (!outcome.ok) expect(outcome.result.status).toBe("not_found");
   });
 
-  test("without agents.ref the refresh is skipped but the live list still gates", async () => {
-    const noRef = {} as unknown as PaseoApi;
-    const gatewayMock = gateway({ listLocalAgents: vi.fn(async () => [live(record({ archivedAt: null }))]) });
-    const outcome = await recheckLiveBeforeDelete({ paseo: noRef, gateway: gatewayMock, record: record() });
+  test("R237: the opted-in per-target refresh is always mandatory; a null refresh refuses not_found even when the list still shows the target", async () => {
+    const gatewayMock = gateway({
+      refreshLocalAgent: vi.fn(async () => null),
+      listLocalAgents: vi.fn(async () => [live(record())]),
+    });
+    const outcome = await recheckLiveBeforeDelete({ gateway: gatewayMock, record: record() });
     expect(outcome.ok).toBe(false);
-    if (!outcome.ok) expect(outcome.result.status).toBe("not_archived");
-    expect(gatewayMock.refreshAgent).not.toHaveBeenCalled();
+    if (!outcome.ok) expect(outcome.result.status).toBe("not_found");
+    expect(gatewayMock.refreshLocalAgent).toHaveBeenCalledWith("agent-1");
+    expect(gatewayMock.listLocalAgents).not.toHaveBeenCalled();
   });
 });

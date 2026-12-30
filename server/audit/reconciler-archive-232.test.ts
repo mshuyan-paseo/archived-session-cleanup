@@ -49,7 +49,7 @@ function deps(
   const gateway = {
     listLocalAgents: vi.fn(async () => agents),
     resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(Object.entries(statuses)), warnings: [] as string[] })),
-    refreshAgent: vi.fn(async (_p: unknown, id: string) => agents.find((a) => a.id === id) ?? null),
+    refreshLocalAgent: vi.fn(async (id: string) => agents.find((a) => a.id === id) ?? null),
   } as unknown as PaseoGateway;
   return {
     paseo: {} as never,

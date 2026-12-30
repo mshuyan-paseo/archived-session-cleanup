@@ -351,12 +351,10 @@ describe("93 R4-A-01: CleanupResult.error exit-boundary guard (batch + prefix + 
       persistence: { provider: "antigravity", sessionId: "22222222-3333-4444-5555-666666666666" },
     } as ArchivedAgentRecord;
     const outcome = await recheckLiveBeforeDelete({
-      paseo: { agents: { ref: () => ({ refresh: async () => null }) } } as never,
       gateway: {
-        refreshAgent: async () => {
+        refreshLocalAgent: async () => {
           throw new Error(SECRET_LONG);
         },
-        listAgents: async () => [rec],
         listLocalAgents: async () => [rec],
       } as never,
       record: rec,

@@ -1,7 +1,7 @@
 /**
  * Dispatch 100-A G1-05: projectless opt-in consistency design.
  *
- * The host double faithfully replicates the Paseo 0.23.0
+ * The host double faithfully replicates the Paseo 0.23.1
  * COMPAT(projectlessWorkspaces) gates (server/session.js): for a client that
  * did NOT advertise `projectless_workspaces`,
  *  - fetch_agents_response / fetch_workspaces_response entries with a null
@@ -10,7 +10,7 @@
  *  - an agent_update upsert whose payload.project === null is DOWNGRADED to
  *    kind:"remove";
  *  - exact-id `fetch_agent_response` also returns `agent: null` for a
- *    projectless agent (0.23.0 `handleFetchAgent`), so `refresh()` through a
+ *    projectless agent (0.23.1 `handleFetchAgent`), so `refresh()` through a
  *    non-opted-in API cannot see it either.
  * An opted-in client receives everything intact.
  *
@@ -18,10 +18,11 @@
  * LOCAL reads (full active agent list + workspace membership) must route through
  * that SAME opted-in connection — otherwise a projectless session is "observable
  * but not re-checkable/cleanable" (the asymmetry trap). context.paseo /
- * server.paseo stay for hooks/config/hosts; `gateway.refreshAgent` delegates to
- * whichever API it is given, so projectless visibility follows that API's
- * capability. Remote hosts.client reads keep the host-controlled upstream
- * boundary (documented, not worked around).
+ * server.paseo stay for hooks/config/hosts; R237 makes the per-target refresh
+ * a gateway-owned opted-in read too (`refreshLocalAgent`, which uses the same
+ * managed connection as `listLocalAgents`), so the live archived guard never
+ * calls the blind exact-id path. Remote hosts.client reads keep the
+ * host-controlled upstream boundary (documented, not worked around).
  */
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -126,8 +127,23 @@ function makeCompatApi(state: HostState, optedIn: boolean) {
       : state.activeWorkspaces.filter((workspace) => workspace.projectId !== null),
     pageInfo: { prevCursor: null, hasMore: false, nextCursor: null },
   }));
+  const ref = vi.fn((agentId: string) => {
+    const reload = vi.fn(async () => {
+      throw new Error("reload() must never be called by a read-only refresh");
+    });
+    const refresh = vi.fn(async () => {
+      const entry = state.agents.find((candidate) => candidate.agent.id === agentId);
+      if (!entry) return null;
+      // Faithful 0.23.1 `handleFetchAgent` exact-id gate: a projectless record
+      // is reported as `{agent:null}` (SDK `fetchAgent` maps that to `null`)
+      // to any client lacking `projectless_workspaces`.
+      if (entry.project === null && !optedIn) return null;
+      return { agent: entry.agent, project: entry.project };
+    });
+    return { refresh, reload };
+  });
   const api = {
-    agents: { list, ref: vi.fn(() => ({ refresh: vi.fn(async () => null) })) },
+    agents: { list, ref },
     workspaces: { list: workspacesList },
     observeEvents: vi.fn(() => ({ release: vi.fn(async () => {}), subscribe: vi.fn() })),
     dispose: vi.fn(async () => {}),
@@ -139,7 +155,7 @@ function makeCompatApi(state: HostState, optedIn: boolean) {
         : { type: "agent_update", payload: { kind: "upsert", agent: entry.agent, project: entry.project } };
     handlers.update?.(message);
   };
-  return { api, subscription, pushAgentUpdate, list, workspacesList };
+  return { api, subscription, pushAgentUpdate, list, ref, workspacesList };
 }
 
 function makeFakeDaemon(state: HostState) {
@@ -332,20 +348,53 @@ describe("G1-05: managed connection opt-in and consistent local reads", () => {
     await gateway.dispose();
   });
 
-  test("refreshAgent delegates to the passed API (projectless visibility follows that API's capability)", async () => {
-    const state: HostState = { agents: [], activeWorkspaces: [], archivedWorkspaces: [] };
-    const { gateway } = makeProjectlessGateway(state);
+  test("R237: a non-opted-in server.paseo exact-id refresh faithfully returns null for a projectless archived record", async () => {
     const projectless = agentSnapshot("a-projectless", {
       workspaceId: "ws-pl",
       archivedAt: "2026-12-01T00:00:00.000Z",
     });
-    const refresh = vi.fn(async () => ({ agent: projectless, project: null }));
-    const contextPaseo = { agents: { ref: () => ({ refresh }) } } as unknown as PaseoApi;
+    const state: HostState = {
+      agents: [
+        { agent: projectless, project: null },
+        { agent: agentSnapshot("a-project"), project: { projectId: "proj-1" } },
+      ],
+      activeWorkspaces: [],
+      archivedWorkspaces: [],
+    };
+    const legacy = makeCompatApi(state, false);
 
-    const refreshed = await gateway.refreshAgent(contextPaseo, "a-projectless");
+    // The real host filters exact-id fetch for non-opted-in clients, so a
+    // refresh through server.paseo/context.paseo cannot see the projectless
+    // archived target (SDK fetchAgent maps `{agent:null}` to null).
+    expect(await legacy.api.agents.ref("a-projectless").refresh()).toBeNull();
+    // A regular project-scoped record is still visible through the same API.
+    const regular = await legacy.api.agents.ref("a-project").refresh();
+    expect(regular?.agent.id).toBe("a-project");
+  });
 
-    expect(refreshed).toMatchObject({ id: "a-projectless", workspaceId: "ws-pl" });
-    expect(refresh).toHaveBeenCalledTimes(1);
+  test("R237: refreshLocalAgent reads the archived projectless record through the opted-in managed connection", async () => {
+    const projectless = agentSnapshot("a-projectless", {
+      workspaceId: "ws-pl",
+      archivedAt: "2026-12-01T00:00:00.000Z",
+      status: "closed",
+    });
+    const state: HostState = {
+      agents: [{ agent: projectless, project: null }],
+      activeWorkspaces: [],
+      archivedWorkspaces: [],
+    };
+    const { gateway, getCompat } = makeProjectlessGateway(state);
+
+    const refreshed = await gateway.refreshLocalAgent("a-projectless");
+
+    expect(refreshed).toMatchObject({
+      id: "a-projectless",
+      workspaceId: "ws-pl",
+      archivedAt: "2026-12-01T00:00:00.000Z",
+    });
+    expect(getCompat().ref).toHaveBeenCalledWith("a-projectless");
+    // Same world/model the blind service API cannot see remains null there.
+    expect(await makeCompatApi(state, false).api.agents.ref("a-projectless").refresh()).toBeNull();
     await gateway.dispose();
   });
 });
@@ -362,19 +411,36 @@ function makeAsymmetricGateway(fullRecords: PaseoAgentRecord[]) {
   const isProjectless = (r: PaseoAgentRecord) => r.workspaceId === "ws-pl";
   const contextList = vi.fn(async () => fullRecords.filter((r) => !isProjectless(r)));
   const leanList = vi.fn(async () => [...fullRecords]);
+  // Faithful non-opted-in service API: exact-id refresh returns {agent:null}
+  // for projectless records. After R237 the guard never calls this blind path
+  // (it consumes gateway.refreshLocalAgent instead).
+  const contextRef = vi.fn((agentId: string) => {
+    const found = fullRecords.find((r) => r.id === agentId) ?? null;
+    return {
+      refresh: vi.fn(async () => {
+        if (!found) return null;
+        if (isProjectless(found)) return { agent: null, project: null };
+        return { agent: found, project: { projectId: "proj-1" } };
+      }),
+      reload: vi.fn(async () => {
+        throw new Error("reload() must never be called by a read-only refresh");
+      }),
+    };
+  });
+  const refreshLocalAgent = vi.fn(async (agentId: string) =>
+    fullRecords.find((r) => r.id === agentId) ?? null,
+  );
   const gateway = {
     listAgents: contextList,
     listLocalAgents: leanList,
     resolveWorkspaceStatuses: vi.fn(async () => ({ statuses: new Map(), warnings: [] as string[] })),
-    refreshAgent: vi.fn(async (_paseo: PaseoApi, agentId: string) =>
-      fullRecords.find((r) => r.id === agentId) ?? null,
-    ),
+    refreshLocalAgent,
     deleteAgent: vi.fn(async () => {}),
     startObservation: vi.fn(() => () => {}),
     dispose: vi.fn(async () => {}),
   } as unknown as PaseoGateway;
-  const paseo = { agents: { ref: () => ({ refresh: vi.fn() }) } } as unknown as PaseoApi;
-  return { gateway, paseo, contextList, leanList };
+  const paseo = { agents: { ref: contextRef } } as unknown as PaseoApi;
+  return { gateway, paseo, contextList, leanList, contextRef, refreshLocalAgent };
 }
 
 describe("G1-05: projectless sessions under the three-layer protection and cleanup", () => {
@@ -387,7 +453,7 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       workspaceId: "ws-pl",
       persistence: { provider: "antigravity", sessionId: "shared-native" },
     });
-    const { gateway, paseo } = makeAsymmetricGateway([target, projectlessSharer]);
+    const { gateway, paseo, contextRef, refreshLocalAgent } = makeAsymmetricGateway([target, projectlessSharer]);
     const purge = vi.fn(async () => ({}));
     const adapter: EngineAdapter = {
       id: "antigravity",
@@ -411,6 +477,10 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
     expect(outcome.results[0]!.receipt).toMatchObject({ status: "skipped", reason: "provider_shared", providerDeleted: false, paseoDeleted: false });
     expect(purge).not.toHaveBeenCalled();
     expect(gateway.deleteAgent).not.toHaveBeenCalled();
+    // R237: the guard refreshed through the opted-in gateway read face, not
+    // the blind service-context API that would drop a projectless target.
+    expect(refreshLocalAgent).toHaveBeenCalledWith("archived-target");
+    expect(contextRef).not.toHaveBeenCalled();
   });
 
   test("an archived PROJECTLESS session is observable and cleanable", async () => {
@@ -418,7 +488,7 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
       workspaceId: "ws-pl",
       archivedAt: "2026-12-01T00:00:00.000Z",
     });
-    const { gateway, paseo } = makeAsymmetricGateway([projectlessArchived]);
+    const { gateway, paseo, contextRef, refreshLocalAgent } = makeAsymmetricGateway([projectlessArchived]);
 
     const listed = await listArchivedSessions(paseo, gateway);
     expect(listed.map((item) => item.agentId)).toEqual(["pl-archived"]);
@@ -449,6 +519,8 @@ describe("G1-05: projectless sessions under the three-layer protection and clean
     expect(outcome.results[0]!.receipt).toMatchObject({ status: "deleted", providerDeleted: true, paseoDeleted: true });
     expect(purge).toHaveBeenCalledTimes(1);
     expect(gateway.deleteAgent).toHaveBeenCalledWith("pl-archived");
+    expect(refreshLocalAgent).toHaveBeenCalledWith("pl-archived");
+    expect(contextRef).not.toHaveBeenCalled();
   });
 
   test("repair withholds a residual shared by a PROJECTLESS active agent (layer 2, queue intact)", async () => {

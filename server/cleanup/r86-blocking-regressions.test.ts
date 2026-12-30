@@ -103,7 +103,7 @@ function fakeLifecycleAdapter() {
 function emptyGateway(): PaseoGateway {
   return {
     listLocalAgents: vi.fn(async () => []),
-    refreshAgent: vi.fn(async () => null),
+    refreshLocalAgent: vi.fn(async () => null),
   } as unknown as PaseoGateway;
 }
 
@@ -210,7 +210,7 @@ describe("243-R86 blocking regressions", () => {
         }
         return [archived];
       }),
-      refreshAgent: vi.fn(async () => archived),
+      refreshLocalAgent: vi.fn(async () => archived),
     } as unknown as PaseoGateway;
     const deletePaseoAgent = vi.fn(async () => {});
     const engine = createSessionEngine({
